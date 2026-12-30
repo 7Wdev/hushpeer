@@ -4,6 +4,8 @@ account || s_id || state. Version 2: SYNC_VERSION is 3, and "the header stays", 
 ops that a decoder must refuse ("R." rows), each with the one rule that it breaks. Version 3,
 orch's rulings on v2: `public` says whether the copy counts as public, so a key of kind public
 always has 1; a kind above 1 is refused; `again` is 0 or 1; two marks of a Mark are distinct.
+Version 4 (orch, 2026-12-31): HeardAhead (kind 28) goes, so its row and its op in section 11 too;
+with HP_HEARD_AHEAD=1 they come back (v3, e51a4cae).
 
     python layout_vectors.py [results_path]
 
@@ -27,6 +29,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "session"))
 import prims  # noqa: E402
 
+HEARD_AHEAD = os.environ.get("HP_HEARD_AHEAD") == "1"
 SYNC_VERSION = 0x03                  # M5c-layouts s.4 and s.7; M5a's header otherwise
 
 INVITE_KEY_LISTEN = "hushpeer/v1/invite/key-listen"
@@ -369,9 +372,10 @@ def ops(s, words, ms):
         sync_op(f"4.27.DoorOpened_{name}", 27, body, body,
                 dict(group="32 zero bytes" if g == bytes(32) else "GROUP_ID", at_ms="AT_MS"))
     body = u8(5) + u64(COUNTER) + DEVICE_A + u64(AT_MS - 3600000)
-    sync_op("4.28.HeardAhead", 28, body, u8(5) + u64(COUNTER) + DEVICE_A + DEVICE_B,
-            dict(kind=5, counter="COUNTER", device_id="DEVICE_A", heard_ms="AT_MS - 3600000",
-                 maker="DEVICE_B (the header's device)"), device=DEVICE_B, counter=7)
+    if HEARD_AHEAD:
+        sync_op("4.28.HeardAhead", 28, body, u8(5) + u64(COUNTER) + DEVICE_A + DEVICE_B,
+                dict(kind=5, counter="COUNTER", device_id="DEVICE_A", heard_ms="AT_MS - 3600000",
+                     maker="DEVICE_B (the header's device)"), device=DEVICE_B, counter=7)
     until = [DAY + 730 - (i % 90) for i in range(128)]
     body = b"".join(m + u32(t) for m, t in zip(ms, until))
     sync_op("4.29.DoorList", 29, body, bytes(1),
@@ -461,8 +465,8 @@ def backup():
     inp(row, layout="section (1) = 3 || count (2) || entries (M5a s.6.2)")
     out(row, "bytes", section(3, [e for _, e in entries]))
     keep = ["4.23.Came_key", "4.23.Came_friend", "4.24.Mark_2", "4.24.Mark_1", "4.27.DoorOpened_open_now",
-            "4.27.DoorOpened_group", "4.28.HeardAhead", "4.29.DoorList", "4.31.BlockedBy_stands",
-            "4.31.BlockedBy_ended"]
+            "4.27.DoorOpened_group"] + (["4.28.HeardAhead"] if HEARD_AHEAD else []) + [
+            "4.29.DoorList", "4.31.BlockedBy_stands", "4.31.BlockedBy_ended"]
     by_row = dict(zip(ROWS, OPS))
     chosen = sorted((by_row[r][0], by_row[r][1], r, by_row[r][2]) for r in keep)
     keys = [(k, key) for k, key, _, _ in chosen]
@@ -480,7 +484,8 @@ def main():
     ops(s, words, ms)
     refusals()
     backup()
-    head = ["# M5c-layouts s.1 to s.4 and s.6's backup sections 3 and 11, a65adaa8, with orch's rulings on v2. Vectors with their inputs, v3.",
+    head = ["# M5c-layouts s.1 to s.4 and s.6's backup sections 3 and 11, a65adaa8, with orch's rulings on v2"
+            + (". Vectors with their inputs, v3." if HEARD_AHEAD else ", without HeardAhead (kind 28). Vectors with their inputs, v4."),
             "# DERIVE(label, x) = BLAKE3 derive_key, 32 B; KEYED = BLAKE3 keyed, 32 B; [..n] the first n bytes.",
             "# Sync ops: M5a header ver 0x03 (SYNC_VERSION 3) || kind || counter (8) || device_id (16) || len (4) || body;",
             "# key_hash = BLAKE3 keyed(sync_hash_key, u8(kind) || key)[..8] (M5a s.4.4). Long values: 'len <n> sha256 <hex>'.",

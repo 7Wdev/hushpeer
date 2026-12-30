@@ -51,7 +51,8 @@ Readings (each a field of Readings; the defaults are mine):
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, replace
 
 MS = 1
 HOUR = 3_600_000
@@ -86,6 +87,10 @@ class Readings:
     # words of the same ms: those earlier in the order of the accounts' ids are "before it"
     # ("order", Exactly), or none is ("skip")
     same_ms: str = "order"
+    # ... and that order among words of the same ms (also for a friend's rests): the accounts'
+    # ids ("account", Exactly), or the op ids ("id", orch 2026-12-31: the order in which V's
+    # devices said them)
+    same_ms_by: str = "account"
     # friends, groups, and which public copies lead to the door: any standing word ("all", as
     # rule.py), or only a "word" as Exactly defines it, of an account that came by a public copy
     # at or before it ("public")
@@ -101,6 +106,15 @@ class Readings:
     # with knew: words that hadn't seen each other are in the chain's order by their times
     # ("order"), or each gives the other a term, to a fixed point ("both")
     concurrent: str = "order"
+    # a friend's rests, "from the second time on": the account came by the friend after an
+    # earlier word if that Came (at or before its own word) is at or after the word's time
+    # ("time"), or also if its counter is at least the word's ("counter_any", rule 3 for rests)
+    intro_after: str = "time"
+    # which public Cames of a blocked account count as "at or before" its word (for whether the
+    # word is one at the door, and for rule 3): those at or before the word's time ("time"); also
+    # those whose op id is below the word's block's (orch's cure A, "id_below"); every Came of the
+    # account, whatever its time (cure B, "any"). A Came that counts so has the word's time at most
+    came_before_block: str = "time"
 
 
 TEXT = Readings()
@@ -158,6 +172,14 @@ def halve(w, dt, cfg=TEXT, times=1):
     return (times * w * f) >> (30 + k)
 
 
+_OVERLAY = tuple(tuple(p.split("=", 1)) for p in os.environ.get("HP_DOOR_CFG", "").split(",") if p)
+
+
+def _overlay(cfg):
+    """HP_DOOR_CFG="field=value,...": readings laid over whatever a caller gives (experiments)."""
+    return replace(cfg, **dict(_OVERLAY)) if _OVERLAY else cfg
+
+
 def answer(ops, now, cfg=TEXT, knew=None):
     """{key: answer} for every key that some op names, at the time `now` (ms).
 
@@ -166,6 +188,7 @@ def answer(ops, now, cfg=TEXT, knew=None):
     terms are all words before it in that order, an account came "after" a word unless the word's
     maker had seen its Came, and an Open now or a Let members ends exactly the words its maker had
     seen."""
+    cfg = _overlay(cfg)
     seen, L = set(), []
     for o in sorted(ops, key=lambda o: (o[0], o[1])):
         if o[1] in seen:
@@ -208,14 +231,29 @@ def answer(ops, now, cfg=TEXT, knew=None):
             dead = any(k in keys_of(a) for a in who)
             out[k] = ("new key",) if dead else ("in",)
     # the door: the chain of words
-    def pub_before(acc, t):
-        cs = [c for c, k in came.get(acc, []) if k[0] == "public" and c <= t]
+    def pubs(w):
+        """(time, id) of the public Cames that count as at or before word w."""
+        acc, t, wid = w[3], w[0], w[1]
+        out = []
+        for ct, k, i in came_ids.get(acc, []):
+            if k[0] != "public":
+                continue
+            if ct <= t or cfg.came_before_block == "any" or (
+                    cfg.came_before_block == "id_below" and tuple(i[:2]) < tuple(wid[:2])):
+                out.append((min(ct, t), i))
+        return out
+
+    def pub_before(w):
+        cs = [c for c, _ in pubs(w)]
         return max(cs) if cs else None
 
     chain = [w for w in words if (cfg.chain == "all" and cfg.came != "public_before")
-             or (cfg.came == "public_before" and pub_before(w[3], w[0]) is not None)
+             or (cfg.came == "public_before" and pub_before(w) is not None)
              or (cfg.came != "public_before" and any(k[0] == "public" for k in keys_of(w[3])))]
-    chain.sort(key=lambda w: (w[0], str(w[3]), w[1]))
+    def ms_key(w):
+        return (w[0], str(w[3]), w[1]) if cfg.same_ms_by == "account" else (w[0], w[1])
+
+    chain.sort(key=ms_key)
     if knew is not None:                      # a linear extension of "had seen", else by time
         rest, ordered = list(chain), []
         while rest:
@@ -225,7 +263,7 @@ def answer(ops, now, cfg=TEXT, knew=None):
             rest.remove(nxt)
         chain = ordered
     if cfg.fg_words == "public":
-        fg = [w for w in words if pub_before(w[3], w[0]) is not None]
+        fg = [w for w in words if pub_before(w) is not None]
     else:
         fg = words
     used_pub = {k for w in words for k in keys_of(w[3]) if k[0] == "public"}
@@ -237,9 +275,8 @@ def answer(ops, now, cfg=TEXT, knew=None):
         t, acc = wo[0], wo[3]
         arr = [c for c, _ in came.get(acc, [])]
         if cfg.came == "public_before":
-            c = pub_before(acc, t)
-            cid = max((i for ct, k, i in came_ids.get(acc, []) if k[0] == "public" and ct == c),
-                      default=None) if c is not None else None
+            c = pub_before(wo)
+            cid = max((i for ct, i in pubs(wo) if ct == c), default=None) if c is not None else None
         elif not arr:
             c = None
         else:
@@ -253,10 +290,10 @@ def answer(ops, now, cfg=TEXT, knew=None):
             if cfg.came_after == "counter" and c is not None and not after:
                 after = cid[0] >= wjid[0]
             if cfg.came_after == "counter_any" and c is not None and not after:
-                after = max(i[0] for ct, k, i in came_ids[acc] if k[0] == "public" and ct <= t) >= wjid[0]
+                after = max(i[0] for _, i in pubs(wo)) >= wjid[0]
             times = DOOR_FACTOR if after else 1
             if knew is not None and c is not None:
-                cid_ = max(i for ct, k, i in came_ids[acc] if k[0] == "public" and ct == c)
+                cid_ = max(i for ct, i in pubs(wo) if ct == c)
                 times = 1 if knew(wjid, cid_) else DOOR_FACTOR
             best = max(best, halve(wj, max(0, t - tj), cfg, times))
         w = min(DOOR_MAX, max(DOOR_FIRST, best))
@@ -352,7 +389,7 @@ def answer(ops, now, cfg=TEXT, knew=None):
         if friend in person_of:
             out[k] = ("new key",)
             continue
-        hits = sorted((w for w in fg if k in keys_of(w[3])), key=lambda w: (w[0], str(w[3]), w[1]))
+        hits = sorted((w for w in fg if k in keys_of(w[3])), key=ms_key)
         until = None
         for w in hits:
             # "for a year from the second time on": a year if an earlier word (about another
@@ -362,6 +399,9 @@ def answer(ops, now, cfg=TEXT, knew=None):
                 c = max(cs) if cs else -1
                 me = hits.index(w)
                 again = any(c >= h[0] for h in hits[:me])
+                if cfg.intro_after == "counter_any" and not again:
+                    cn = [i[0] for ct, q, i in came_ids.get(w[3], []) if q == k and ct <= w[0]]
+                    again = bool(cn) and any(max(cn) >= h[1][0] for h in hits[:me])
             elif cfg.intro_count == "person":
                 again = any(h[0] < w[0] and person_of[h[3]] != person_of[w[3]] for h in hits)
             else:

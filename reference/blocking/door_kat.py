@@ -1,7 +1,8 @@
 """Cases for the door under RIDC (orch, 2026-12-30), with op ids, so that door.rs can be checked:
 hand cases (door_time.py's a1, a2, a3, d1, d2, seed 98, and two devices that let the same account
-in, the later one with a lower counter) and random histories (door_laws_ridc.py's), each asked at
-several moments. Answers by door.py with RIDC.
+in, the later one with a lower counter, and orch's hole of 2026-12-31: a Came dated after its own
+account's word, with both orders of the counters) and random histories (door_laws_ridc.py's), each
+asked at several moments. Answers by door.py with RIDC.
 
     python door_kat.py [inputs_path [results_path]]
         defaults: ../vectors/m5c-door-ridc-inputs.kat and ../transcripts/m5c-door/m5c-door-ridc.kat
@@ -45,7 +46,11 @@ import door_laws_ridc as R
 import door_time as T
 
 HOUR, DAY = D.HOUR, D.DAY
-CFG = replace(D.TEXT, open_tie="id", came_after="counter_any", times="whole")
+SAME_MS_BY = os.environ.get("HP_DOOR_SAME_MS_BY", "id")   # "account": the first results (e2c5f42f)
+INTRO_AFTER = os.environ.get("HP_DOOR_INTRO_AFTER", "counter_any")   # "time": 2dbd45fa
+CAME_BEFORE = os.environ.get("HP_DOOR_CAME_BEFORE", "time")           # orch's cures: id_below (A), any (B)
+CFG = replace(D.TEXT, open_tie="id", came_after="counter_any", times="whole", same_ms_by=SAME_MS_BY,
+              intro_after=INTRO_AFTER, came_before_block=CAME_BEFORE)
 
 
 def answer(ops, now):
@@ -166,6 +171,19 @@ def hand_cases():
     cases.append(("same_account_two_devices_one", ops, [4 * DAY + HOUR, 10 * DAY]))
     ops2 = ops + [(int(2.5 * DAY), (10, 0, 10), "came", "a2", pub)]
     cases.append(("same_account_two_devices_both", ops2, [4 * DAY + HOUR, 10 * DAY]))
+    # orch's hole (2026-12-31): V's laptop (device 1), a day ahead, lets Tom in by P (the Came
+    # dated tomorrow); the phone (device 0) blocks him today with the word, before the Came has
+    # come to it. Then Tom2 comes by P and is blocked with the word. Both orders of the counters
+    T0 = 10 * DAY
+    for cc, cb in ((5, 9), (9, 5)):
+        ops = [
+            (T0 + DAY, (cc, 1, 1), "came", "tom", pub),
+            (T0, (cb, 0, 2), "block", "tom", "Tom"), (T0, (cb, 0, 3), "word", "tom"),
+            (T0 + 3 * HOUR, (13, 0, 4), "came", "tom2", pub),
+            (T0 + 4 * HOUR, (14, 0, 5), "block", "tom2", "Tom"), (T0 + 4 * HOUR, (14, 0, 6), "word", "tom2"),
+        ]
+        cases.append((f"hole_came_{cc}_block_{cb}", ops,
+                      [T0 + HOUR, T0 + 4 * HOUR + 1, T0 + DAY + HOUR, T0 + 2 * DAY]))
     # seed 98 of door_time: device 0's store at day 16.6, two devices a day off either way
     sc = T.draw(98)
     tau = 1435533656
@@ -218,6 +236,17 @@ def main():
     fmt = ("Format," + __doc__.split("Format,")[1]).rstrip().splitlines()
     head_lines = ["# " + l.replace("\u00a7", "s.") if l else "#" for l in head + [""] + fmt]
     ins, res = list(head_lines), list(head_lines)
+    if SAME_MS_BY == "id":                    # results only, so that the inputs stay d8a1464d
+        res[1:1] = ["# Words of the same ms are in the order of their op ids, for the door and for a",
+                    "# friend's rests (orch, 2026-12-31), not of the accounts' ids."]
+    if CAME_BEFORE != "time":
+        res[1:1] = {"id_below": ["# Cure A: a Came whose op id is below that of the word's Block counts as at or",
+                                 "# before the word."],
+                    "any": ["# Cure B: every Came of a blocked account counts as at or before its word,",
+                            "# whatever its time."]}[CAME_BEFORE]
+    if INTRO_AFTER == "counter_any":
+        res[1:1] = ["# A friend's rests: an account came by the friend after an earlier word also if",
+                    "# that Came's counter is at least the word's (rule 3 for rests)."]
     n_ask = 0
     for name, ops, nows in hand_cases() + random_cases(300, 20261230):
         r = rows(ops)

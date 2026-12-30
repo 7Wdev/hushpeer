@@ -1,7 +1,8 @@
 # Cases for the door under RIDC (orch, 2026-12-30), with op ids, so that door.rs can be checked:
 # hand cases (door_time.py's a1, a2, a3, d1, d2, seed 98, and two devices that let the same account
-# in, the later one with a lower counter) and random histories (door_laws_ridc.py's), each asked at
-# several moments. Answers by door.py with RIDC.
+# in, the later one with a lower counter, and orch's hole of 2026-12-31: a Came dated after its own
+# account's word, with both orders of the counters) and random histories (door_laws_ridc.py's), each
+# asked at several moments. Answers by door.py with RIDC.
 #
 #     python door_kat.py [inputs_path [results_path]]
 #         defaults: ../vectors/m5c-door-ridc-inputs.kat and ../transcripts/m5c-door/m5c-door-ridc.kat
@@ -162,6 +163,26 @@ op 50.1 came who=a2 way=public:p at=172800000
 op 60.1 block who=a2 person=T again=1 at=345600000
 ask now=349200000
 ask now=864000000
+
+case hole_came_5_block_9
+op 5.1 came who=tom way=public:p at=950400000
+op 9.0 block who=tom person=Tom again=1 at=864000000
+op 13.0 came who=tom2 way=public:p at=874800000
+op 14.0 block who=tom2 person=Tom again=1 at=878400000
+ask now=867600000
+ask now=878400001
+ask now=954000000
+ask now=1036800000
+
+case hole_came_9_block_5
+op 5.0 block who=tom person=Tom again=1 at=864000000
+op 9.1 came who=tom way=public:p at=950400000
+op 13.0 came who=tom2 way=public:p at=874800000
+op 14.0 block who=tom2 person=Tom again=1 at=878400000
+ask now=867600000
+ask now=878400001
+ask now=954000000
+ask now=1036800000
 
 case seed_98_device_0
 op 1.0 came who=tom0 way=public:P at=90000000
