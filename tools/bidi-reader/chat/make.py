@@ -315,6 +315,32 @@ def combine(count):
     return list(dict.fromkeys(out))
 
 
+def mentions(count):
+    """A sentence about a word of the other language: what it means, how it is said, who is called
+    so. Whatever that word is, a verb too, the sentence around it decides."""
+    rng = random.Random(83)
+    of = passages(rng)
+    words = {side: [w for w in v if 1 < len(w) and not re.search(r"[\d=<>{}\\\"'`;:|]", w)] for side, v in of.items()}
+
+    def some(side, most):
+        w = rng.choice(words[side]).split()
+        at, n = rng.randrange(len(w)), rng.randint(1, most)
+        return " ".join(w[at : at + n]).strip(".,!?،؟؛…-–()[]«»“”* ")
+
+    out = []
+    while len(out) < count:
+        side = rng.randint(0, 1)
+        t = rng.choice(PHRASES["mentions"]["rtl" if side else "ltr"])
+        while "%" in t:
+            w = some(1 - side, rng.choice((1, 1, 1, 2, 3)))
+            q = rng.random()
+            t = t.replace("%", f'"{w}"' if q < 0.15 else f"({w})" if q < 0.2 else w, 1)
+        t = t.replace("~", some(side, 4), 1)
+        if RTL.search(t) and re.search(r"[A-Za-zÀ-ž]", t):
+            out.append(("mn", side, space(t)))
+    return list(dict.fromkeys(out))
+
+
 def by_hand():
     """The messages of `labels.tsv` that are learnt from."""
     texts = {}
@@ -348,6 +374,7 @@ if WHAT == "lessons":
         "greetings": greetings(9000) + begun(6000),
         "chatter": chatter(20000),
         "structures": structures(9000),
+        "mentions": mentions(9000),
     }
     for name, rows in made.items():
         write(f"{T}/{name}.tsv", rows)
@@ -363,6 +390,7 @@ if WHAT == "lessons":
     rng = random.Random(5)
     second = hand * 10 + even(rng, made["closers"], 4500) + even(rng, made["frames"], 3500)
     second += even(rng, made["chatter"], 4500) + even(rng, made["structures"], 2500)
+    second += even(rng, made["mentions"], 3000)
     second += even(rng, read(f"{T}/mix.tsv"), 3000) + even(rng, read(f"{T}/own.tsv"), 1500)
     second += even(rng, read(f"{T}/real/train.tsv"), 1200)
     rng.shuffle(second)
@@ -394,7 +422,7 @@ elif WHAT == "join":
     ]
     write(f"{T}/held.tsv", [r for i, r in sure if i % 10 == 0])
     write(f"{T}/talk.tsv", [r for i, r in sure if i % 10])
-    for name in ("judged", "greetings", "structures"):
+    for name in ("judged", "greetings", "structures", "mentions"):
         more = read(f"{T}/{name}.tsv")
         ask += [(name, y, t) for _, y, t in more]
         odds += [y for _, y, _ in more]
