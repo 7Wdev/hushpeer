@@ -49,7 +49,7 @@ For orch's question in 8201803626 (issue #1), 30 December 2026. Code: read on `o
 - **Rule:** M5a §5.3: a row ends with "its ack, its header's end, a dropped device or a block".
 - **Code:** `account::block_rows` leaves the `outbox` alone, and `Command::Block` tells the router only `DropDuty`. For a revoked *device* both are done.
 - **Tried:** a message built and stamped for B, who is off; then the block. The row stays, and the router goes on looking for a way to B. *By reading:* a set of address keys that waits goes the same way.
-- **For piece 2 or 3 of M5c,** which touches the block anyway.
+- **Cured on `claude/m5a-report-2`** (30 December 2026, orch's ruling 8205451265: it's a rule of M5a, so not with M5c). The test runs now, for a block made here and one heard from an own device.
 
 ### 7. An invite's place at an anchor lasts 3 days, not 7
 - **Rule:** M4 §15.4: 7 days (`ANCHOR_HOLD_MAX_RESERVED`).

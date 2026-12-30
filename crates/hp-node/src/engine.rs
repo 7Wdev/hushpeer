@@ -2905,6 +2905,11 @@ impl Engine {
                     return err(&self.ev, Some(id), ErrorKind::Invalid, "own account");
                 }
                 let join = live.joins_under_way();
+                // M5a §5.3: what waits for it goes with the block
+                let waiting = match account::waiting_rows(live.store.conn(), &peer) {
+                    Ok(w) => w,
+                    Err(e) => return err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}")),
+                };
                 // M5a §4.2: the own other devices block it too, by the op made in the block's own
                 // transaction (Stand-in's review of 6b, point 3)
                 if let Err(e) = hp_identity::syncstore::block_with_op(&mut live.store, live.repair.key(), &live.account, &peer, BLOCK_SOURCE_CONTACT, now, rng) {
@@ -2912,6 +2917,7 @@ impl Engine {
                 }
                 live.dev.block(peer);
                 live.end_join(&peer, &join, now, rng);
+                live.stop_sending(&peer, waiting, now, rng);
                 live.dev.link_devices.retain(|(a, _)| *a != peer);
                 live.backup_changed();
                 live.contacts.remove(&peer);
@@ -6605,12 +6611,15 @@ impl Live {
             }
             if let hp_identity::syncstore::Effect::Blocked(acc) = &f {
                 self.end_join(acc, &joins, now, rng);
+                self.stop_sending(acc, Default::default(), now, rng);
             }
             refresh |= self.sync_effect(f, ev, rng);
         }
         if !set_up.is_empty() {
             self.set_up_contacts(&set_up, now, rng);
         }
+        // M5a §5.3: and what waited for a blocked account
+        self.dropped(step.waiting, now, rng);
         // the duties first: a received set below gives the router the same whole set
         self.duty_out(duty, now, rng);
         // another own device's address key set stands here now (M5a §4.3): the router listens on
@@ -6744,8 +6753,19 @@ impl Live {
         self.dropped(r, now, rng);
     }
 
-    /// Outbox rows for own devices were dropped, or are to be built once more: what this run holds
-    /// of them goes too, in the router and of builds under way.
+    /// M5a §5.3: `acc` was blocked, and its outbox rows `waiting` went in the block's transaction.
+    /// What this run holds for it goes too: rows of this step that aren't in the outbox yet, bundles
+    /// in the router and builds under way.
+    fn stop_sending(&mut self, acc: &[u8; 32], waiting: hp_identity::own_again::Dropped, now: u64, rng: &mut dyn CryptoRng) {
+        for rows in [&mut self.out, &mut self.setup_rows, &mut self.manifest_rows, &mut self.link_rows] {
+            rows.retain(|r| r.to_account.as_ref() != Some(acc));
+        }
+        self.first_ids.remove(acc);
+        self.dropped(waiting, now, rng);
+    }
+
+    /// Outbox rows were dropped (for own devices, or for a blocked account), or are to be built once
+    /// more: what this run holds of them goes too, in the router and of builds under way.
     fn dropped(&mut self, r: hp_identity::own_again::Dropped, now: u64, rng: &mut dyn CryptoRng) {
         if r.rows.is_empty() {
             return;
@@ -9195,12 +9215,19 @@ mod binding_step_tests {
         live.dirty = true;
     }
 
-    /// M5a §5.3: what is written to a contact who is off, built and stamped, goes with a block.
+    /// M5a §5.3: what is written to a contact who is off, built and stamped, goes with a block:
+    /// one made here, or on another own device. So does what is being built, and what is not in the
+    /// outbox yet.
     #[test]
-    #[ignore = "an open fault: docs/reports/spec-audit.md, 6"]
     fn a_block_drops_what_waits_for_the_blocked_contact() {
+        for (by_op, name, seed) in [(false, "block-waiting", 970), (true, "block-waiting-op", 971)] {
+            block_with_a_message_waiting(by_op, name, seed);
+        }
+    }
+
+    fn block_with_a_message_waiting(by_op: bool, name: &str, seed: u64) {
         const TAG: [u8; 8] = [0xBB; 8];
-        let mut w = world("block-waiting", 970);
+        let mut w = world(name, seed);
         let own = w.o.e.account_id;
         let c = ContentObject { ctype: ctype::TEXT, sent_ms: T0, parents: vec![], payload: b"only for you".to_vec() };
         let evs = w.o.dev_e.send_content(&B, &c, T0, &mut w.o.rng).unwrap();
@@ -9211,6 +9238,11 @@ mod binding_step_tests {
             let b = crate::outbound::build(&env.try_into().unwrap(), TAG, &crate::outbound::any_cover(), None, NOW + 86_400_000, POSTAGE_BITS_MSG, 3, &mut w.o.rng).unwrap();
             w.o.store_e.conn().execute("UPDATE outbox SET bundle = ?1, bundle_id = ?2 WHERE out_id = ?3", params![b.encode().to_vec(), &b.bundle_id()[..], row]).unwrap();
         }
+        let b_dev = w.o.dev_e.known.iter().find(|k| k.account == B).unwrap().clone();
+        // N blocks B at the same time
+        hp_identity::syncstore::block_with_op(&mut w.o.store_n, None, &w.o.n, &B, 1, T0 + 10, &mut w.o.rng).unwrap();
+        let ops: Vec<Vec<u8>> = hp_identity::syncstore::waiting(&w.o.store_n, &w.o.e.device.device_id).unwrap().into_iter().map(|x| x.op.expect("rebuilt").encode().unwrap().to_vec()).collect();
+        assert!(!ops.is_empty());
         let vault = std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1)));
         let (mut eng, rt, _mer, _) = start(&w.o.dirs[0], Box::new(vault), NOW, 3);
         eng.refresh_contacts();
@@ -9223,12 +9255,33 @@ mod binding_step_tests {
             (outbox(&live.store).into_iter().filter(|r| r.1.as_deref() == Some(&B[..])).count(), live.router.own_unlinked_tags().contains(&TAG))
         };
         assert_eq!(waits(&eng), (1, true), "control: the message waits");
-        eng.input(EngineInput::Command(2, Command::Block { conv: ConvId(conv_of(&B)) }));
+        let live = eng.live.as_mut().unwrap();
+        // a second message: its row waits for the step's commit
+        live.dev.known.push(b_dev.clone());
+        let evs = live.dev.send_content(&B, &ContentObject { ctype: ctype::TEXT, sent_ms: NOW, parents: vec![], payload: b"and this".to_vec() }, NOW, &mut TestRng::seeded(3)).unwrap();
+        live.emit_rows(&B, evs);
+        assert!(live.out.iter().any(|r| r.to_account == Some(B)));
+        let row: i64 = live.store.conn().query_row("SELECT out_id FROM outbox WHERE to_account = ?1", [&B[..]], |r| r.get(0)).unwrap();
+        live.stamping.insert(row);
+        if by_op {
+            let ev = eng.ev.clone();
+            for op in ops {
+                live.repair.heard(w.o.n.device.device_id, op);
+            }
+            assert!(live.repair_step(NOW, &mut TestRng::seeded(4), &ev), "the contacts changed");
+            eng.refresh_contacts();
+            eng.live.as_mut().unwrap().dirty = true;
+        } else {
+            eng.input(EngineInput::Command(2, Command::Block { conv: ConvId(conv_of(&B)) }));
+        }
+        let live = eng.live.as_ref().unwrap();
+        assert!(!live.out.iter().chain(&live.setup_rows).any(|r| r.to_account == Some(B)), "nothing of this step goes to it");
+        assert!(!live.stamping.contains(&row));
         eng.commit_and_release();
         assert!(account::blocked(&eng.live.as_ref().unwrap().store, &B).unwrap());
         let after = waits(&eng);
         end(w, eng, rt);
-        assert_eq!(after, (0, false), "it still goes to the blocked contact");
+        assert_eq!(after, (0, false), "it still goes to the blocked contact (by an op: {by_op})");
     }
 
     /// The link bindings E sent that B had not read yet.

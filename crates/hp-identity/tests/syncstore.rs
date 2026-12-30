@@ -8,6 +8,7 @@ use common::*;
 use hp_crypto::test_rng::TestRng;
 use hp_crypto::SecretBytes;
 use hp_identity::account;
+use hp_identity::own_again::Dropped;
 use hp_identity::keys::{AccountKeys, DeviceKeys};
 use hp_identity::manifest::build_manifest;
 use hp_identity::prekey::create_spk;
@@ -578,6 +579,48 @@ fn a_block_with_its_op_drops_the_forwarding_rows_of_the_contact() {
     assert!(blocked(&p.e.store, &B));
     assert_eq!(forward_rows(&p.e.store, &B), 0, "the blocked contact's");
     assert_eq!(forward_rows(&p.e.store, &c), 5, "another contact's stay");
+}
+
+/// An outbox row for `acc`, built as `bundle` or not yet.
+fn put_waiting(s: &Store, acc: &[u8; 32], bundle: Option<[u8; 16]>) -> i64 {
+    let c = s.conn();
+    c.execute("INSERT INTO outbox (envelope, to_account, created_ms, bundle_id) VALUES (zeroblob(400), ?1, 1, ?2)", params![&acc[..], bundle.as_ref().map(|b| &b[..])]).unwrap();
+    c.last_insert_rowid()
+}
+
+/// M5a §5.3: a row of the outbox ends with a block, in the block's transaction: made here, with its
+/// op or without, and heard of from an own device, which tells the node what went. Another
+/// contact's rows stay, and a removal leaves them all.
+#[test]
+fn a_block_drops_the_outbox_rows_of_the_blocked_account() {
+    let mut p = linked("ss-waiting", 965);
+    let (oe, on) = (own_e(&p), own_n(&p));
+    let c = [0xC; 32];
+    let rows = |s: &Store, acc: &[u8; 32]| account::waiting_rows(s.conn(), acc).unwrap();
+    let mut ids = Vec::new();
+    for s in [&p.e.store, &p.n_store] {
+        ids.push((put_waiting(s, &B, Some([1; 16])), put_waiting(s, &B, None)));
+        put_waiting(s, &c, Some([2; 16]));
+    }
+    let of_b = |i: usize| Dropped { rows: vec![ids[i].0, ids[i].1], bundles: vec![[1; 16]] };
+    assert_eq!((rows(&p.e.store, &B), rows(&p.n_store, &B)), (of_b(0), of_b(1)));
+    assert_eq!(account::all_waiting_rows(p.e.store.conn()).unwrap().into_keys().collect::<Vec<_>>(), [B, c].into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>());
+    syncstore::block_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &B, 1, T0 + 10, &mut rng()).unwrap();
+    let mut told = Dropped::default();
+    for w in syncstore::waiting(&p.e.store, &on.device).unwrap() {
+        let op = w.op.expect("rebuilt").encode().unwrap();
+        let a = syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op, None, T0 + 20, &mut rng()).unwrap();
+        told.rows.extend(a.waiting.rows);
+        told.bundles.extend(a.waiting.bundles);
+    }
+    assert_eq!(told, of_b(1), "the node hears which");
+    for s in [&p.e.store, &p.n_store] {
+        assert_eq!((rows(s, &B), rows(s, &c).rows.len()), (Dropped::default(), 1), "the blocked account's went, and no other's");
+    }
+    syncstore::remove_contact_with_op(&mut p.e.store, &p.e.account, &c, T0 + 30, &mut rng()).unwrap();
+    assert_eq!(rows(&p.e.store, &c).rows.len(), 1, "a removal is no block");
+    account::block(&mut p.e.store, &c, 1, T0 + 40).unwrap();
+    assert_eq!(rows(&p.e.store, &c), Dropped::default());
 }
 
 /// §7.3 row 18: a kind 6 row's `undoes`, and a kind 2 row's 48-byte key, go with the link transfer, so N's stored `Unblock`

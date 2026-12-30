@@ -26,7 +26,9 @@ use hp_wire::backup::AccountBackupV2;
 /// How long after a storage that refused what was found it is tried again.
 const AGAIN_MS: u64 = 5_000;
 
-type Joins = Vec<([u8; 32], account::JoinOut)>;
+/// What accounts have on their way before a step of the restore that may block them: the joins under
+/// way, and the outbox rows that wait.
+type Before = (Vec<([u8; 32], account::JoinOut)>, BTreeMap<[u8; 32], hp_identity::own_again::Dropped>);
 
 /// The search under way.
 pub(super) struct Searching {
@@ -130,13 +132,16 @@ impl Live {
 
     /// What a step of the restore did to the store, in memory: whoever is blocked now or isn't any
     /// more, and the contacts that `gone` names. As for an own device's op ([`Self::sync_effect`]).
-    fn follow_restore(&mut self, gone: &[[u8; 32]], joins: &Joins, now: u64, rng: &mut dyn CryptoRng, ev: &mpsc::UnboundedSender<Event>) {
+    fn follow_restore(&mut self, gone: &[[u8; 32]], before: Before, now: u64, rng: &mut dyn CryptoRng, ev: &mpsc::UnboundedSender<Event>) {
+        let (joins, mut waiting) = before;
         let stored = stored_blocks(&self.store);
         let blocked: Vec<[u8; 32]> = stored.difference(&self.dev.blocked.iter().copied().collect()).copied().collect();
         self.dev.blocked.retain(|a| stored.contains(a));
         for a in &blocked {
             self.dev.block(*a);
-            self.end_join(a, joins, now, rng);
+            self.end_join(a, &joins, now, rng);
+            // M5a §5.3
+            self.stop_sending(a, waiting.remove(a).unwrap_or_default(), now, rng);
             self.dev.link_devices.retain(|(x, _)| x != a);
         }
         for a in gone.iter().filter(|a| !stored.contains(*a)) {
@@ -158,7 +163,7 @@ impl Live {
 
     /// The blocks of a version 1 copy from `week`. Whether anything changed.
     fn copy_found(&mut self, week: u32, blocks: &[[u8; 32]], now: u64, rng: &mut dyn CryptoRng, ev: &mpsc::UnboundedSender<Event>) -> Result<bool, IdentityError> {
-        let joins = self.joins_under_way();
+        let before = (self.joins_under_way(), account::all_waiting_rows(self.store.conn())?);
         let added = restore::add_v1_blocks(&mut self.store, &self.account, blocks, week, now)?;
         // beside a version 2 blob that knows better it is no news
         if !added.is_empty() || restore::state(&self.store)?.is_some_and(|s| s.chosen.is_none()) {
@@ -168,7 +173,7 @@ impl Live {
         if added.is_empty() {
             return Ok(false);
         }
-        self.follow_restore(&added, &joins, now, rng, ev);
+        self.follow_restore(&added, before, now, rng, ev);
         // whoever is blocked knows the own set
         self.rotate_keys(now, rng);
         Ok(true)
@@ -176,11 +181,11 @@ impl Live {
 
     /// Puts blob `b` in, over the one the restore stands on.
     fn blob_found(&mut self, keys: Option<&AccountKeys>, b: &AccountBackupV2, now: u64, rng: &mut dyn CryptoRng, ev: &mpsc::UnboundedSender<Event>) -> Result<(), IdentityError> {
-        let joins = self.joins_under_way();
+        let before = (self.joins_under_way(), account::all_waiting_rows(self.store.conn())?);
         let newer = restore::state(&self.store)?.is_some_and(|s| s.chosen.is_some());
         let r = account::replace_restore_v2(&mut self.store, &self.account, keys, b, now, rng)?;
         trace(format_args!("restore: a version 2 blob, {} contacts, {} gone, a newer one: {newer}", r.contacts.len(), r.dropped.len()));
-        self.follow_restore(&r.dropped, &joins, now, rng, ev);
+        self.follow_restore(&r.dropped, before, now, rng, ev);
         // a setting that the blob doesn't name is the app's again
         (self.read_receipts, self.link_previews) = (true, true);
         self.reload_settings();
