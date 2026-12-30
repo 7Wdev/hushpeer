@@ -84,7 +84,7 @@ fn render() -> String {
     for secret_byte in [0x00u8, 0x5a] {
         let secret = SecretBytes::from_array([secret_byte; 32]);
         for (n, kind) in [InviteKeyKind::Given, InviteKeyKind::Public].into_iter().enumerate() {
-            let k = InviteKey::draw(kind, &mut TestRng::seeded(n as u64 + 1));
+            let k = InviteKey::draw(kind, |_| false, &mut TestRng::seeded(n as u64 + 1));
             let word = k.word(&secret);
             assert_eq!(InviteKey::read(&secret, &word), Some(k));
             let _ = writeln!(s, "# the key in a copy of a link (M5c §3.1); kind 0 is given, 1 public");

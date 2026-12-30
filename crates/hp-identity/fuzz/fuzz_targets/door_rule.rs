@@ -42,9 +42,10 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let door = Door::work_out(&came, &blocked, &opened);
     for t in &times {
         assert!(door.opens_at(*t).is_none_or(|o| o > *t));
-        assert!(door.one_by_one(*t).is_none_or(|w| (2 * HOUR..=24 * HOUR).contains(&w)));
+        assert!(!door.remembers(*t) || blocked.iter().any(|b| b.again && b.at_ms <= *t));
     }
     let no_more_open = |other: &Door, what: &str| {
+        assert!(times.iter().all(|t| other.remembers(*t) >= door.remembers(*t)), "{what}");
         for w in (0..7).map(way) {
             for t in &times {
                 assert!(rank(other.answer(w, *t)) <= rank(door.answer(w, *t)), "{what}: {w:?} at {t}");

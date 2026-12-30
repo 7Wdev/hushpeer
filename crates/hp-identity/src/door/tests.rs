@@ -16,7 +16,7 @@ fn way(kind: &str, n: u64) -> Way {
         "given" => Way::Given(n as u32),
         "public" => Way::Public(n as u32),
         "group" => Way::Group(id(n)),
-        "friend" => Way::Friend(id(n)),
+        "friend" => Way::Friend(id(100 + n)),
         _ => panic!("{kind}"),
     }
 }
@@ -58,7 +58,7 @@ fn the_door_is_the_one_of_the_reference_program() {
         .map(|(k, n)| way(k, n.parse().unwrap()))
         .collect();
     assert_eq!(keys.len(), 7);
-    let (mut histories, mut seen) = (0, BTreeMap::new());
+    let (mut histories, mut remembered, mut seen) = (0, 0, BTreeMap::new());
     for record in text.replace("\r\n", "\n").split("\n\n").skip(1) {
         let mut h = History::default();
         let mut undone: BTreeMap<u64, u64> = BTreeMap::new();
@@ -75,7 +75,7 @@ fn the_door_is_the_one_of_the_reference_program() {
                     *t = n(1).max(*t);
                 }
                 "open" => h.opened.push(Opened { at_ms: n(1), group: named(f[2]).map(|w| if let Way::Group(g) = w { g } else { panic!() }) }),
-                "at" => asked.push((n(1), f[2].to_string())),
+                "at" => asked.push((n(1), n(2), f[3].to_string())),
                 x => panic!("{x}"),
             }
         }
@@ -83,7 +83,9 @@ fn the_door_is_the_one_of_the_reference_program() {
             h.blocked.retain(|b| b.who != id(who) || b.at_ms > t);
         }
         let door = h.door();
-        for (now, want) in asked {
+        for (now, remembers, want) in asked {
+            assert_eq!(u64::from(door.remembers(now)), remembers, "at {now} of\n{record}");
+            remembered += u32::from(door.remembers(now));
             let got: String = keys.iter().map(|k| match door.answer(*k, now) { Answer::In => 'i', Answer::Wait => 'w', Answer::NewKey => 'n' }).collect();
             assert_eq!(got, want, "at {now} of\n{record}");
             for c in got.chars() {
@@ -93,6 +95,7 @@ fn the_door_is_the_one_of_the_reference_program() {
         histories += 1;
     }
     assert_eq!(histories, 300);
+    assert!(remembered > 300, "{remembered}");
     assert!(seen.values().all(|n| *n > 300) && seen.len() == 3, "{seen:?}");
 }
 
@@ -174,6 +177,11 @@ fn a_friend_who_was_fooled_once_rests_90_days_and_after_that_a_year() {
     assert_eq!(h.door().answer(clara, 466 * D - 1), Answer::NewKey);
     assert_eq!(h.door().answer(clara, 466 * D), Answer::In);
     assert_eq!(h.door().answer(Way::Friend(id(9)), 101 * D), Answer::In, "another friend's count");
+    // a friend who is blocked introduces nobody, though they came by no way that anybody knows
+    h.block(500 * D, 9, false);
+    assert_eq!(h.door().answer(Way::Friend(id(9)), 501 * D), Answer::NewKey);
+    h.blocked.pop();
+    assert_eq!(h.door().answer(Way::Friend(id(9)), 501 * D), Answer::In);
 }
 
 #[test]
@@ -183,18 +191,18 @@ fn open_now_ends_it_and_the_door_still_remembers() {
         h.comes(t, n, PUB);
         h.block(t, n, true);
     }
-    assert_eq!(h.door().one_by_one(3 * H), Some(D.min(12 * halved(2 * H, 3 * H))));
+    // 24 h fade to 2 h after 30 days * log2(12), 107.5 days
+    assert!(h.door().remembers(100 * D) && !h.door().remembers(110 * D));
     h.opened.push(Opened { at_ms: 4 * H, group: None });
     let door = h.door();
+    assert!(door.remembers(4 * H) && door.remembers(100 * D));
     assert_eq!((door.answer(PUB, 4 * H - 1), door.answer(PUB, 4 * H)), (Answer::Wait, Answer::In));
     assert_eq!(door.opens_at(4 * H), None);
     h.comes(4 * H, 3, PUB);
     h.block(4 * H, 3, true);
     let end = h.door().opens_at(4 * H).unwrap();
     assert!((11 * D..=13 * D).contains(&(end - 4 * H)), "{end}");
-    // 24 h fade to 2 h after 30 days * log2(12), 107.5 days
-    assert!(door.one_by_one(110 * D).is_none() && door.one_by_one(100 * D).is_some());
-    assert_eq!(Door::default().one_by_one(5), None);
+    assert!(!Door::default().remembers(5));
 }
 
 /// Two of the user's devices, or a clock that stands still: what happens in one and the same millisecond.
@@ -209,9 +217,10 @@ fn ties_go_against_the_one_who_comes_back() {
     let team = Way::Group(id(7));
     h.comes(0, 1, team);
     h.opened.push(Opened { at_ms: D, group: Some(id(7)) });
-    assert_eq!(h.door().answer(team, D), Answer::In, "the user opened it at that moment, so it's open");
-    h.opened[0].at_ms -= 1;
-    assert_eq!(h.door().answer(team, D), Answer::NewKey);
+    h.opened.push(Opened { at_ms: D, group: None });
+    assert_eq!((h.door().answer(team, D), h.door().answer(PUB, D)), (Answer::NewKey, Answer::Wait), "opened at the moment of a word is opened before it");
+    h.opened.iter_mut().for_each(|o| o.at_ms += 1);
+    assert_eq!((h.door().answer(team, D + 1), h.door().answer(PUB, D + 1)), (Answer::In, Answer::In));
 }
 
 #[test]
@@ -225,13 +234,19 @@ fn words_that_overlap_shut_until_the_last_one_ends() {
     assert_eq!(door.opens_at(2), Some(3 * H));
     assert_eq!((door.answer(PUB, 3 * H - 1), door.answer(PUB, 3 * H)), (Answer::Wait, Answer::In));
     assert_eq!(door.opens_at(1), None);
-    // a day and more: the next strangers come in a day apart, and not twelve
-    for (who, t) in [(3, 3 * H), (4, 2 * D)] {
-        h.comes(t, who, PUB);
-        h.block(t, who, true);
+}
+
+#[test]
+fn no_id_and_no_number_in_a_trace() {
+    let (g, n) = ([0xabu8; 32], 123_456_789);
+    let mut h = History::default();
+    for w in [Way::Group(g), Way::Friend(g), Way::Given(n), Way::Public(n)] {
+        h.came.push(Came { at_ms: 1, who: g, way: w });
     }
-    assert!(h.door().opens_at(2 * D).unwrap() > 11 * D);
-    assert_eq!(h.door().one_by_one(2 * D), Some(D));
+    h.blocked.push(Blocked { at_ms: 2, who: g, again: true });
+    h.opened.push(Opened { at_ms: 3, group: Some(g) });
+    let s = format!("{:?} {:?} {:?} {:?}", h.came, h.blocked, h.opened, h.door());
+    assert!(!s.contains("171") && !s.contains("123456789"), "{s}");
 }
 
 #[test]
@@ -286,7 +301,7 @@ fn nothing_but_the_user_opens_anything() {
         twice.came.rotate_left(round as usize % h.came.len());
         assert_eq!(twice.door(), door);
         for w in ways {
-            let theirs = h.blocked.iter().any(|b| h.came.iter().any(|c| c.who == b.who && c.way == w));
+            let theirs = h.blocked.iter().any(|b| w == Way::Friend(b.who) || h.came.iter().any(|c| c.who == b.who && c.way == w));
             for t in &times {
                 let a = door.answer(w, *t);
                 shut += u32::from(a == Answer::Wait);
@@ -301,6 +316,7 @@ fn nothing_but_the_user_opens_anything() {
         let mut word = h.clone();
         word.block(times[rng.next_u32() as usize % times.len()], u64::from(1 + rng.next_u32() % 8), !rng.next_u32().is_multiple_of(3));
         for (what, other) in [("a newcomer", more.door()), ("one more block", word.door())] {
+            assert!(times.iter().all(|t| other.remembers(*t) >= door.remembers(*t)), "{what} made the door forget");
             for w in ways {
                 for t in &times {
                     assert!(open(other.answer(w, *t)) <= open(door.answer(w, *t)), "{what} opened {w:?} at {t}");

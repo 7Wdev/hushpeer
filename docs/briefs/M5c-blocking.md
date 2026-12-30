@@ -22,7 +22,7 @@ The spec is the owner's decision. **Rejected by them, and not to come back by a 
 
 | | What | Spec | Needs | Who (proposal) |
 |---|---|---|---|---|
-| **1** | **The rule and the keys,** pure code: `hp-identity` `door.rs`, `invitekey.rs`; labels, constants, vectors, fuzz targets | 3.1, 3.4, 3.6 | nothing | **Stand-in, done, waits for orch's review** |
+| **1** | **The rule and the keys,** pure code: `hp-identity` `door.rs`, `invitekey.rs`; labels, constants, vectors, fuzz targets | 3.1, 3.4, 3.6 | nothing | **Stand-in, done; orch: accepted (8203949912)** |
 | **2** | **Wire and stored state, all in one go:** the word in the link; the word and the marks in the request; how somebody came in `ContactAdded`; `Block` with word, marks and block secret; `LinkShared`, `DoorOpened`, "heard from the future", who waits, `blocked_by`; the link row and the backup. Vectors, round trips, fuzz targets | 3.1 to 3.4, 8 | 1 | a Cloud helper |
 | **3** | **Being told:** the notice within 30 minutes, the unblock at once, the limits at the blocked side | 2 | 2, "held" from train 5 | a Cloud helper |
 | **4** | **The link lets in by itself:** a real key comes in, a dead and a made-up one get the same answer in the same time; mail before the door; who is in uses up no key; the door for public copies with its waiting places, the draw, the 20 | 3.1, 3.4 | 1, 2 | a Cloud helper |
@@ -38,8 +38,16 @@ The spec is the owner's decision. **Rejected by them, and not to come back by a 
 **What piece 2 has to know** (orch, 8203462871):
 - **Every store is made anew with it:** no store of a version before opens. People have test accounts by now, so say it in the first line of the commit and of the post.
 - **It gets a `NET_VERSION` of its own,** after train 5's, and the friend-test builds are made anew once more. Two small trains, not one large one.
+- **`Block` carries every way and time by which that account came** (spec §3.4, orch, 8203949912), since the contact goes with the block. The sections of the backup carry them too, and so does the account state for a new device. *Tests:* block, restore on an empty device from the backup, and the key is dead; the same for a device that is linked after the block; and a device that hears of the `ContactAdded` only after the `Block`.
+- **`InviteKey::draw` asks which numbers are known.** Give it those of every op the device has, also of a link before this one.
 - **The key secret must not follow from the link's seed.** It's 32 random bytes, drawn with the link.
 - **`door.rs` wants every block that stands,** also two of the same account from two of the user's devices. A table with one row for each account would lose one of them, and then a second word can open the door sooner.
+
+**What piece 4 asks beside `door.rs`:** a group that is closed is still open for whoever the user has written to alone. `door.rs` knows only the group, so ask that first. And whoever is in already never gets to the door at all.
+
+**At an opening all who wait come in,** at most `PLAIN_A_DAY` (20) a day, drawn; not one by one any more (spec §3.4, `waiting.py`).
+
+**What piece 7 asks beside it:** introductions by somebody who came in as a stranger while the door still remembered a comeback (`remembers` at that time) don't count. `door.rs` closes those of a blocked friend by itself. The layout of the introduction's word and of its tag stands in spec §3.3, and orch looks at it first.
 
 **The reference gets the texts and never the code:** spec §3.1, §3.4 and §3.6, later the layouts. Vectors are compared after it has sent its own.
 

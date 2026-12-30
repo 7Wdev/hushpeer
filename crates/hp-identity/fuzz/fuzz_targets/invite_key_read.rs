@@ -14,7 +14,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         assert_eq!(k.word(&secret), *change);
     }
     let kind = if kind & 1 == 0 { InviteKeyKind::Given } else { InviteKeyKind::Public };
-    let key = InviteKey::draw(kind, &mut TestRng::from_seed(*secret.expose_secret()));
+    let key = InviteKey::draw(kind, |_| false, &mut TestRng::from_seed(*secret.expose_secret()));
     let mut word = key.word(&secret);
     for (w, c) in word.iter_mut().zip(change) {
         *w ^= c;

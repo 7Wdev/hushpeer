@@ -134,9 +134,10 @@ It runs as any other claim (M1a §6.9): accepted, acknowledged, held under `P`. 
 
 **Passing on V's link is the introduction.** V's friend Clara opens V's chat and taps "Share": the app does the rest. She does nothing else, and V does nothing at all.
 
-- **One word in the link, for everybody** *(orch, 8197369993, in place of a message to V)*: `word = keyed_hash(derive_key(INTRO, V's and Clara's secret), day ‖ n ‖ account, or zeros)[..16]`, good for one person and for `INTRO_FOR` (7 days), `n < INTRO_A_DAY` (10), shared out between Clara's devices. With the account in it, if Nora is on Hushpeer already. V's link itself stays the same.
+- **One word in the link, for everybody** *(orch, 8197369993, in place of a message to V)*: `word = keyed_hash(derive_key(INTRO_WORD, reintro_secret), V ‖ day ‖ n ‖ account)[..16]`, good for one person and for `INTRO_FOR` (7 days), `n < INTRO_A_DAY` (10), shared out between Clara's devices. With the account in it, if Nora is on Hushpeer already. V's link itself stays the same.
+  - *Exactly (proposed by the Stand-in, 2026-12-30; orch looks at it before piece 7):* `reintro_secret` is that of V's and Clara's contact (M5a §6.3), which all their devices have; `V` is V's account id, 32 B; `day` is whole days since 1970, UTC, u32 big-endian; `n` is one byte, 0 to 9; `account` is Nora's id, 32 B, or 32 zero bytes. **V's id has to be in it:** the secret is the same in both directions, and else a word that Clara made for V's link would pass on Clara's own link as an introduction by V.
 - The word goes sealed in the join, never in a knock. **V tells nobody whether it counted.**
-- **Introduced people write to a tag of their own** *(orch, 8201878471, 4: an anchor holds 232 KB for the tag of a link, 17 requests, so a flood at the door would have pushed out the introduced as well while V is offline)*. It is one tag for all of them, `derive_key(INTRO_TAG, V's address key set ‖ week)[0..8]`: V's friends can make it, and it stands in the link that they share. Who only has V's plain link doesn't know it. It changes each week and at each block, with the key set, so V's devices listen on two, and on the ones before a block for 7 more days. **It counts among the tags that others know,** never among V's own: V's device doesn't ask the DHT who holds something under it, or a shared link would bring V's address to whoever announces there *(orch, 8202000536)*. *Left:* somebody whom a friend has introduced can flood it for up to two weeks, or until V's next key change.
+- **Introduced people write to a tag of their own** *(orch, 8201878471, 4: an anchor holds 232 KB for the tag of a link, 17 requests, so a flood at the door would have pushed out the introduced as well while V is offline)*. It is one tag for all of them, `derive_key(INTRO_TAG, V's tag_key ‖ week)[0..8]` (`tag_key` of the address key set, 32 B; `week` is the day above divided by 7, u32 big-endian): V's friends can make it, and it stands in the link that they share. Who only has V's plain link doesn't know it. It changes each week and at each block, with the key set, so V's devices listen on two, and on the ones before a block for 7 more days. **It counts among the tags that others know,** never among V's own: V's device doesn't ask the DHT who holds something under it, or a shared link would bring V's address to whoever announces there *(orch, 8202000536)*. *Left:* somebody whom a friend has introduced can flood it for up to two weeks, or until V's next key change.
 - **V reads** "*Clara* introduced *Nora*" if the account is in the word, and "came with the link that *Clara* shared" if not.
 - **Clara reads, before she shares:** "*Vera* will see that it came from you." She can take that off, and then it's a plain link.
 - *Limits:* only from somebody to whom V has written. A blocked friend's introductions are void, and so are those of anybody who came in as a stranger while the door still remembers a comeback.
@@ -154,7 +155,7 @@ It runs as any other claim (M1a §6.9): accepted, acknowledged, held under `P`. 
 
 | The key by which he came | What happens to it | Who else is hit |
 |---|---|---|
-| **given by V to somebody** | dead for good, at any block. V can send Max a new one with a tap | whoever has a copy of it and hasn't come yet: asks Max |
+| **given by V to somebody** | dead at any block, for as long as that block stands. V can send Max a new one with a tap | whoever has a copy of it and hasn't come yet: asks Max |
 | **a common group** | at V's word: whoever V has never written to alone can't write to V alone, whenever they joined *(orch)*. In the group they stand as ever, V can write to them, and there's "Let members write to me again" *(orch: V may be the one who runs the group)* | new members, until V writes or opens it |
 | **a friend's introduction** | at V's word: that friend's introductions don't count for 90 days, and for a year if somebody comes by them again after that word. V can tell the friend with a tap, and needn't | who is sent by that friend meanwhile |
 | **a public copy** | at V's word: leads through the door. "He looks here. A new link would bring him straight back." *(orch: 315 times a year, if V shared a new one there each time)* | strangers by a public copy that he has used, while the door is shut |
@@ -169,15 +170,19 @@ So 2 hours, a day, 12 days, 60 days, for a Tom who comes back each time. Three a
 
 **Exactly** *(written so that a second program can be made from it)*:
 
-- A **word** is a block that stands and has "this one keeps coming back", of an account that has come by a public copy at or before that time. **Each such op is a word of its own,** also when two of V's devices blocked the same account at different times *(Stand-in, 2026-12-30: with the newest one alone, as in version 18's `rule.py`, a second word could end a 60-day door some hours sooner)*. The same op heard twice is one.
-- The words are taken in the order of their times, and those of the same millisecond in the order of the accounts' ids. For a word at `t` of an account that last came by a public copy at `c ≤ t`: `w = min(60 days, max(2 hours, f · halved(w', t − t')))` over all words `(t', w')` before it, with `f = 12` if `c ≥ t'`, else 1. *(All terms together, not only the last word's.)*
+- **The answer at any moment comes from the whole set of ops,** also from those with a later time. *(So a group is closed at a moment before its word, too. Nobody asks about the past.)*
+- A **word** is a block that stands and has "this one keeps coming back". **Each such op is a word of its own,** also when two of V's devices blocked the same account at different times *(Stand-in, 2026-12-30: with the newest one alone, as in version 18's `rule.py`, a second word could end a 60-day door some hours sooner)*. The same op heard twice is one.
+- A **word at the door** is one about an account that has come by a public copy at or before the word's time. Only these make up the door; for friends and groups every word counts, by the way that the account has come *(orch, 8204451207)*.
+- The words at the door are taken in the order of their times, and those of the same millisecond in the order of the accounts' ids. For a word at `t` of an account that last came by a public copy at `c ≤ t`: `w = min(60 days, max(2 hours, f · halved(w', t − t')))` over all words `(t', w')` before it, with `f = 12` if `c ≥ t'`, else 1. *(All terms together, not only the last word's.)*
 - It shuts from `t` until `t + w`, or until the first "Open now" after `t`, if that comes sooner.
-- `halved(w, gap)` in whole milliseconds: `k` whole times 30 days, `d` whole days and `p` milliseconds are in the gap. `T[d] = round(2^30 · 2^(−d/30))` for d = 0 to 30. Then `((w >> k) · (T[d] − ((T[d] − T[d+1]) · p div 86 400 000))) >> 30`. The straight line lies a little above the curve, so the door never opens sooner than the rule says *(orch)*.
-- **A friend's introductions** rest for 90 days from each word about somebody whom they sent, and for 365 days if that one came by them at or after an earlier such word. So two whom V sweeps out in one go count as once.
-- **A group** is closed if there's a word about somebody who came by it, and no "Let members write to me again" at or after the last such word.
+- `halved(w, gap)` in whole milliseconds: `k` whole times 30 days, `d` whole days and `p` milliseconds are in the gap. `T[d] = round(2^30 · 2^(−d/30))` for d = 0 to 30. Then `((w >> k) · (T[d] − ((T[d] − T[d+1]) · p div 86 400 000))) >> 30`. The straight line lies a little above the curve, so but for rounding (under 3 ms) the door never opens sooner than the rule says *(orch)*.
+- **A friend's introductions** rest for 90 days from each word about somebody whom they sent, and for 365 days if that one came by them at or after an earlier such word, and not later than this one. So two whom V sweeps out in one go count as once.
+- **A group** is closed if there's a word about somebody who came by it, and no "Let members write to me again" after the last such word. *(One in the same millisecond counts as before it, here and at the door: ties go against the one who comes back.)*
 - **A given key** is closed by any block that stands, of any account that has ever come by it, whatever the times are.
 - **A public copy** leads to the door from the first word on about somebody who has ever come by it.
 - An unblock takes the blocks that it names out of all this.
+- **What all this needs has to outlive the contact.** A block deletes the contact, and another device or a backup may never have had it. So the op `Block` carries every way and time by which that account came, as far as the device that writes it knows them, and a way that a device hears of later, of an account that is blocked already, is kept as well. Else a restored device would find the block and no key to close, and Tom's link would work again *(orch, 8203949912)*.
+- **A new copy** gets a number that this device doesn't know yet, of this link or of one before it, or it could be born dead *(orch)*.
 
 *(Stand-in: version 17 kept one `w` and a "last rise". That did the same for everything that we had tried, but in rare orders one more word opened the door a little sooner. Written like this it can't, and that can be proven, 3.6.)*
 
@@ -185,8 +190,19 @@ So 2 hours, a day, 12 days, 60 days, for a Tom who comes back each time. Three a
 - **A device that comes on reads its mail before it lets strangers in.** If it can't reach a mailbox, it does so after an hour. 9 comebacks with two devices, 10 at most, in place of 16 (`ways.py`, 6).
 - **A clock that runs ahead** *(orch)*: the first device of V's that gets an op from the future writes down when that was, in an op of its own, and the earliest such time counts on all.
 - **Accounts that he let in beforehand by a public copy** stand in the question as well, as above. *(With 5, 10 and 20 silent ones that V doesn't sweep he comes 14, 19 and 29 times in the first year in place of 9.)* **The second time that somebody V had talked with turns out to be him,** V is offered to send back everybody who has come by that key. They aren't blocked, and need another one.
-- **While the door remembers** (`w` halved down to not less than 2 hours), strangers come in one by one, `w` apart, a day at most.
-- **Never more than 20 by one public copy whom V hasn't answered** (`PLAIN_PLACES`). When a 21st comes, the one who has been silent longest goes back, without a word to V *(orch)*. 20 in a day in all by a public copy (`PLAIN_A_DAY`), drawn from those who wait.
+- **At an opening everybody who waits comes in,** up to 20 a day (`PLAIN_A_DAY`), drawn. *(Stand-in, 2026-12-30: version 18 let them in one by one, a day apart, for as long as the door remembered. Tom is in that draw. Whoever wasn't drawn before him waited through the next closing as well, and `keys.py`, which lets in everybody at once, didn't show it. `waiting.py` does, for 30 strangers a year and a Tom who never gives up:*
+
+| | Tom comes by a public copy | Strangers wait, on average | One in ten longer than | The longest |
+|---|---|---|---|---|
+| **20 a day, now;** Tom has 1 or 5 places | 8.7 times | **28 days** | 55 days | 61 days |
+| one by one, 1 place | 8.3 times | 80 days | 196 days | 510 days |
+| one by one, 5 places | 8.4 times | 277 days | 692 days | some never |
+| 20 a day, 20 places | 8.7 times | 46 days | 107 days | 278 days |
+| 20 a day, 200 places | 8.7 times | 473 days | 1 153 days | some never |
+
+  *So it cost honest people months and Tom next to nothing.)* **What is left:** a Tom who fills the queue with accounts of his keeps strangers out, by a public copy that he has used, for as long as he goes on. They come in by a friend or by a link from V, and "Open now" is there. With 195 strangers a year they wait 51 days on average, as more than 20 are waiting at an opening.
+- **The door remembers a comeback** while the largest `w` of all words, each halved by the time since, is still 2 hours or more, up to 215 days after the last one, whether it's open or not. "Open now" doesn't change that: the next comeback shuts it for as long as if V hadn't opened it.
+- **Never more than 20 by one public copy whom V hasn't answered** (`PLAIN_PLACES`). When a 21st comes, the one who has been silent longest goes back, without a word to V *(orch)*.
 - **Who waits** has a place with V's devices, 256 of them, a few hundred bytes each. A draw by a secret of V's devices decides who keeps one, and at an opening who comes in. The winner gets "you're in" by an anchor ("take it there", section 4); nobody has to come back to look. *orch tried to bend the draw:* with half of those waiting Tom gets 50 to 51 %.
 - **What a stranger reads:** "*V* isn't taking new people just now. You'll be in by yourself. Faster: ask somebody who knows *V*." **No date** *(orch)*.
 - **"Ask somebody who knows V":** the stranger picks one of their own contacts, and that one gets an ordinary message with "Introduce me to *V*". If they know V, one tap does it. If not, they can pass it on to one who might, by hand, two steps at most. V sees the name of the friend who introduces, and that friend answers for it. *Nobody's app says by itself whether they know V.*
@@ -202,6 +218,8 @@ So 2 hours, a day, 12 days, 60 days, for a Tom who comes back each time. Three a
 | **Now, the same** | **13 or 14 times**, 9 or 10 of them by the public copies | **9 %** | **2.8 days** | 5 % |
 | **Now, no public copy** | **4 times** | **none** | **0** | 5 % |
 | Now, most people come by a public copy | 13 or 14 times | 60 % | 18.5 days | 4 % |
+
+*These numbers let in everybody who waits at an opening. With more than 20 of them it takes longer: in the last line, where 195 strangers a year come by a public copy, about twice as long (`waiting.py`).*
 
 *How people come is assumed:* 40 % sent by friends, 40 % given the link by V, 10 % by a group, 10 % by a public copy; without public copies 45, 45 and 10 %; in the last line 65 % by a public copy.
 
@@ -232,17 +250,19 @@ One tap on a contact puts the account into the record of somebody who is blocked
 **`rule.py` is the whole rule in 40 lines,** without a state of its own: from the ops to "in", "wait" or "new key" for each key. The product (`crates/hp-identity/src/door.rs`) gives the same on 300 histories of it at up to ten moments each, to the millisecond (`tests/vectors/door.kat`), and keeps laws 1, 2, 4, 5 and 7 on 6 000 more of its own. These hold on all histories with one or two people, a third of those with three, and 42 000 with up to eight (about 228 000):
 
 1. Any order of the ops, also twice, gives the same answer on every device.
-2. **A key that no blocked person has used is always open.**
+2. **A key that no blocked person has used is always open.** The one exception: a blocked friend's introductions are void, by whatever way that friend came (3.3).
 3. **A given key by which a blocked person came is dead,** whoever else has it.
 4. **Nothing that a newcomer does opens anything:** no second account, no second key *(orch)*.
 5. **One more word of V's never opens anything.**
 6. Taking a word back leaves nothing of it.
-7. Only a public link ever makes anybody wait, and nobody longer than 60 days after V's last word.
+7. Only a public link ever makes anybody wait, and the door is never shut longer than 60 days after V's last word. *The door, that is: who isn't among the 20 of a day waits for the next, and Tom may have come by then.*
 8. A friend rests 90 days, and a year if somebody comes by them again after a word.
 9. The same word from a second of V's devices never opens anything.
 10. "Open now" opens every public link, and "Let members write to me again" a group.
 
 **4 and 5 are also proven, for any number of people and words.** Each `w` is the largest of some terms, and each term grows with the `w` before it. A further word only adds terms, and coming later only makes a 1 into a 12. So, going through the words in the order of their times, no `w` ever gets smaller by either, and the door is shut at least whenever it was before.
+
+**A second program was made from this text alone** (orch's reference, `docs/reports/M5c-rule-reference.md` on `orch/ref-sessions`): the same words for all keys, and with the readings that now stand under "Exactly" the same answers in 1 500 histories.
 
 *The check was checked:* fourteen mistakes put into the rule on purpose are all found, one of them version 18's own (only the newest of two words about one person). Version 17's rule breaks three of these laws. **orch's attack, 57 comebacks in 57 days: none now.** The best that Tom gets out of a public copy by working out his moments, in 4 000 ways of timing: 9 times in a year, no more than by coming whenever he can.
 
@@ -343,7 +363,7 @@ One tap on a contact puts the account into the record of somebody who is blocked
 
 **Constants, for HLD §17, proposals for the owner:** `MARK_SLOTS` 128 of 8 B, `MARK_FOR` 2 years, `LINKS_A_DAY` 10, `DOOR_FIRST` 2 hours, `DOOR_FACTOR` 12, `DOOR_MAX` 60 days, `DOOR_HALF` 30 days, `DOOR_PLACES` 256, `CALLS_UNANSWERED` 3 an hour, `TEXTS_UNANSWERED` 30 a day, `PLAIN_PLACES` 20, `PLAIN_A_DAY` 20, `INTRO_FOR` 7 days, `INTRO_A_DAY` 10, `INTRO_REST` 90 days and a year, `KEY_TAGS` 4, `NEW_LINE_FOR` 90 days after a block and 30 for each newcomer, `TAKE_THERE_EVERY` one try for each address in 10 minutes, `BLOCKED_BY_LISTEN_MAX` 32, `BLOCKED_BY_LISTEN` 365 days, `BLOCK_TOLD_FOR` 30 days. `INVITE_BUNDLE_MAX` grows by 1 KB for the personal link, which has no DHT items.
 
-**Wire:** content types for the notice, the marks, the list and the introduction; the word in the link, for keys and introductions; the op `LinkShared`; how somebody came in (`ContactAdded`), and sync ops for the switches, for the door shut or opened by hand, for a group's members let in again, for a time heard from the future and for who waits; the answer "not before" and "you're in"; a sync op for `blocked_by`; `S`, the marks and who was told in the `Block` op; the list behind the personal link; the mark "held" in `Register`; a frame to an anchor, "take it there"; the content of the unblock object. Each with vectors, a round-trip test and a fuzz target.
+**Wire:** content types for the notice, the marks, the list and the introduction; the word in the link, for keys and introductions; the op `LinkShared`; how somebody came in (`ContactAdded`), and sync ops for the switches, for the door shut or opened by hand, for a group's members let in again, for a time heard from the future and for who waits; the answer "not before" and "you're in"; a sync op for `blocked_by`; `S`, the marks, who was told, and the ways and times by which that account came (3.4) in the `Block` op; the list behind the personal link; the mark "held" in `Register`; a frame to an anchor, "take it there"; the content of the unblock object. Each with vectors, a round-trip test and a fuzz target.
 
 **Tests that have to be there:**
 

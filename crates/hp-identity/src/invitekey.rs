@@ -11,6 +11,8 @@
 //! **The secret is drawn with the link and never follows from its seed,** which everybody with the
 //! link has.
 
+use std::fmt;
+
 use hp_crypto::labels::{INVITE_KEY_MASK, INVITE_KEY_TAG};
 use hp_crypto::{derive_key, keyed_hash, SecretBytes};
 use hp_wire::consts::{INVITE_KEY_LEN, INVITE_KEY_TAG_LEN};
@@ -31,20 +33,33 @@ pub enum InviteKeyKind {
     Public,
 }
 
-/// What a real key says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a real key says. `Debug` doesn't show the number.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct InviteKey {
     pub kind: InviteKeyKind,
     /// 30 bits.
     number: u32,
 }
 
+impl fmt::Debug for InviteKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "InviteKey({:?})", self.kind)
+    }
+}
+
 impl InviteKey {
-    /// A new copy. That any two of 1 000 copies are alike has a chance of 0.05 %.
-    pub fn draw(kind: InviteKeyKind, rng: &mut dyn CryptoRng) -> Self {
-        let mut b = [0u8; 4];
-        rng.fill_bytes(&mut b);
-        Self { kind, number: u32::from_be_bytes(b) >> (32 - NUMBER_BITS) }
+    /// A new copy. `known` says whether this device knows a way already, of this link or of one before
+    /// it: then it draws again, or a new copy could be born dead (orch). What the device doesn't know
+    /// can still be hit: that any two of 1 000 copies are alike has a chance of 0.05 %.
+    pub fn draw(kind: InviteKeyKind, known: impl Fn(Way) -> bool, rng: &mut dyn CryptoRng) -> Self {
+        loop {
+            let mut b = [0u8; 4];
+            rng.fill_bytes(&mut b);
+            let key = Self { kind, number: u32::from_be_bytes(b) >> (32 - NUMBER_BITS) };
+            if !known(key.way()) {
+                return key;
+            }
+        }
     }
 
     pub fn number(&self) -> u32 {
@@ -116,7 +131,7 @@ mod tests {
     use rand_core::Rng;
 
     fn all(rng: &mut TestRng) -> [InviteKey; 2] {
-        [InviteKey::draw(InviteKeyKind::Given, rng), InviteKey::draw(InviteKeyKind::Public, rng)]
+        [InviteKey::draw(InviteKeyKind::Given, |_| false, rng), InviteKey::draw(InviteKeyKind::Public, |_| false, rng)]
     }
 
     #[test]
@@ -136,6 +151,36 @@ mod tests {
                 assert_eq!(InviteKey::read(&s, &k.word(&s)), Some(k));
             }
         }
+    }
+
+    /// The words: orch's reference made them from the text alone (8204232375). The copy: after the link
+    /// was replaced, a dead key of the old one must not kill one of the new.
+    #[test]
+    fn the_words_are_those_of_a_second_program() {
+        use InviteKeyKind::{Given, Public};
+        let hex = |w: [u8; INVITE_KEY_LEN]| w.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let (a, b): ([u8; 32], [u8; 32]) = (core::array::from_fn(|i| i as u8), core::array::from_fn(|i| i as u8 + 32));
+        for (secret, kind, number, word) in [
+            (a, Given, 0, "b2815502ab15a28e9265088801c9eb3b"),
+            (a, Given, 1, "cbad6897b7f566282e1b723ffce51c85"),
+            (a, Given, 1_073_741_823, "f4ffe95fa53b8f6526f6b1d97a7947c3"),
+            (a, Public, 305_419_896, "26c8abff4ec5237119f238fd33958a48"),
+            (b, Given, 0, "d89cd09d4d3a7991ed0581ff87bdca5b"),
+            (b, Public, 357_913_941, "6ecb2c4e8a0e40c4705bee34c7273cb5"),
+        ] {
+            assert_eq!(hex(InviteKey { kind, number }.word(&SecretBytes::from_array(secret))), word);
+        }
+    }
+
+    #[test]
+    fn a_new_copy_never_has_a_number_that_the_device_knows() {
+        let first = InviteKey::draw(InviteKeyKind::Given, |_| false, &mut TestRng::seeded(6));
+        let next = InviteKey::draw(InviteKeyKind::Given, |w| w == first.way(), &mut TestRng::seeded(6));
+        assert_ne!(first, next);
+        // the same number of the other kind is another way
+        let public = InviteKey::draw(InviteKeyKind::Public, |w| w == first.way(), &mut TestRng::seeded(6));
+        assert_eq!(public.number(), first.number());
+        assert!(!format!("{first:?} {:?}", first.way()).contains(&first.number().to_string()), "no number in a trace");
     }
 
     #[test]
@@ -186,7 +231,7 @@ mod tests {
             w[PLAIN_LEN..].copy_from_slice(&t);
             w
         };
-        let k = InviteKey::draw(InviteKeyKind::Given, &mut rng);
+        let k = InviteKey::draw(InviteKeyKind::Given, |_| false, &mut rng);
         let plain = k.number().to_be_bytes();
         let good = tag(&secret, &plain);
         assert_eq!(InviteKey::read(&secret, &word(plain, good)), Some(k));
@@ -210,7 +255,7 @@ mod tests {
         for kind in [InviteKeyKind::Given, InviteKeyKind::Public] {
             let mut ones = [0usize; 8 * INVITE_KEY_LEN];
             for _ in 0..N {
-                let w = InviteKey::draw(kind, &mut rng).word(&secret);
+                let w = InviteKey::draw(kind, |_| false, &mut rng).word(&secret);
                 for (bit, n) in ones.iter_mut().enumerate() {
                     *n += usize::from(w[bit / 8] >> (bit % 8) & 1);
                 }

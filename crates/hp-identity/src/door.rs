@@ -8,9 +8,13 @@
 //! largest of some terms, each term grows with the `w` before it, a further word only adds terms, and
 //! coming later only makes a 1 into [`DOOR_FACTOR`]. Every step below is monotone, the rounding too.
 //!
-//! Whole milliseconds, no floating point: an iPhone and a PC must not differ.
+//! Whole milliseconds, no floating point: an iPhone and a PC must not differ. In one and the same
+//! millisecond everything goes against the one who comes back.
+//!
+//! `Debug` never shows an account, a group or the number of a copy.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use hp_wire::consts::{ACCOUNT_ID_LEN, DOOR_FACTOR, DOOR_FIRST, DOOR_HALF, DOOR_MAX, INTRO_REST};
 
@@ -36,7 +40,7 @@ const _: () = assert!((DOOR_FACTOR * MAX_MS) >> FORGOTTEN_HALVES < FIRST_MS);
 
 /// How somebody came in. The numbers of `Given` and `Public` are those of the link's keys
 /// ([`crate::invitekey`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Way {
     /// A copy of the link that the user gave to somebody.
     Given(u32),
@@ -44,13 +48,14 @@ pub enum Way {
     Public(u32),
     /// A common group, by its id.
     Group([u8; 32]),
-    /// Introduced by this contact.
+    /// Introduced by this contact. Void as long as they are blocked themselves.
     Friend([u8; ACCOUNT_ID_LEN]),
 }
 
 /// An account that came in. One that comes by two ways, or again after an unblock, stands here for
-/// each time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// each time. **Those of a blocked account have to outlive the contact** and to come back with a
+/// backup: a block without them closes nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Came {
     pub at_ms: u64,
     pub who: [u8; ACCOUNT_ID_LEN],
@@ -59,7 +64,7 @@ pub struct Came {
 
 /// A block that stands. If several own devices blocked the same account, **each of them belongs here**:
 /// with the newest one alone, a second word would open the door sooner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Blocked {
     pub at_ms: u64,
     pub who: [u8; ACCOUNT_ID_LEN],
@@ -68,11 +73,40 @@ pub struct Blocked {
 }
 
 /// "Open now".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Opened {
     pub at_ms: u64,
     /// "Let members write to me again" for this group; `None` for the public copies.
     pub group: Option<[u8; 32]>,
+}
+
+impl fmt::Debug for Way {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Way::Given(_) => "Given",
+            Way::Public(_) => "Public",
+            Way::Group(_) => "Group",
+            Way::Friend(_) => "Friend",
+        })
+    }
+}
+
+impl fmt::Debug for Came {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Came({:?} at {})", self.way, self.at_ms)
+    }
+}
+
+impl fmt::Debug for Blocked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Blocked(again: {} at {})", self.again, self.at_ms)
+    }
+}
+
+impl fmt::Debug for Opened {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Opened({} at {})", if self.group.is_some() { "a group" } else { "public" }, self.at_ms)
+    }
 }
 
 /// What a newcomer gets.
@@ -105,7 +139,7 @@ struct Word {
 }
 
 /// `w`, halved for every [`DOOR_HALF`] of the gap; between two days on a straight line, so a little
-/// above the curve and never below it.
+/// above the curve and, but for rounding (under 3 ms), never below it.
 fn halved(w: u64, gap: u64) -> u64 {
     let (halves, rest) = (gap / HALF_MS, gap % HALF_MS);
     // `rest` is less than 30 days, so `d` is at most 29
@@ -128,6 +162,8 @@ impl Door {
         let mut groups: BTreeMap<[u8; 32], u64> = BTreeMap::new();
         let mut words: Vec<(u64, u64)> = Vec::new();
         for (at, who, again) in said {
+            // whoever is blocked introduces nobody, by whatever way they came
+            door.closed.insert(Way::Friend(*who));
             let Some(times) = by.get(who) else { continue };
             // every way this account has ever come by, not only the last one
             for way in times.iter().map(|(_, w)| *w).collect::<BTreeSet<_>>() {
@@ -153,7 +189,7 @@ impl Door {
             }
         }
         for (id, at) in groups {
-            if !opened.iter().any(|o| o.group == Some(id) && o.at_ms >= at) {
+            if !opened.iter().any(|o| o.group == Some(id) && o.at_ms > at) {
                 door.closed.insert(Way::Group(id));
             }
         }
@@ -208,11 +244,11 @@ impl Door {
         (t > now_ms).then_some(t)
     }
 
-    /// While the door remembers a comeback, strangers come in one by one, this far apart: the longest
-    /// `w` as it has faded by now, a day at most. `None` once less than [`DOOR_FIRST`] is left (§3.4).
-    pub fn one_by_one(&self, now_ms: u64) -> Option<u64> {
-        let left = self.words.iter().filter(|w| w.at <= now_ms).map(|w| halved(w.w, now_ms - w.at)).max()?;
-        (left >= FIRST_MS).then_some(left.min(DAY_MS))
+    /// Whether the door still remembers a comeback, shut or open: the longest `w`, as it has faded by
+    /// now, is [`DOOR_FIRST`] or more. Whoever came in as a stranger at such a time introduces nobody
+    /// (§3.3).
+    pub fn remembers(&self, now_ms: u64) -> bool {
+        self.words.iter().any(|w| w.at <= now_ms && halved(w.w, now_ms - w.at) >= FIRST_MS)
     }
 }
 
