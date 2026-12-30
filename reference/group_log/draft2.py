@@ -113,7 +113,11 @@ class State:
 
 
 class Group:
-    def __init__(self, ops, cfg: Readings = TEXT, arrival=None, limit=8):
+    def __init__(self, ops, cfg: Readings = TEXT, arrival=None, limit=8, inert=frozenset()):
+        """inert: operations in the log without effect (M5b-layouts §4.3, orch's rule 3: their key
+        isn't known yet). They are in the graph, so "has seen" goes through them, but they stand
+        nowhere, start nothing, revoke nothing and leave nothing."""
+        self.inert = frozenset(inert)
         self.log = L = Log(ops)
         self.cfg, self.limit = cfg, limit
         self.arrival = {h: i for i, h in enumerate(arrival or L.order)}
@@ -162,7 +166,7 @@ class Group:
         """Has op h seen a Devices that revokes its own device?"""
         L, o = self.log, self.log.ops[h]
         return any(L.ops[d].kind == "Devices" and L.ops[d].author == o.author
-                   and L.ops[d].arg("revoke") == o.device for d in L.anc[h])
+                   and L.ops[d].arg("revoke") == o.device and d not in self.inert for d in L.anc[h])
 
     def _reigns_v5(self):
         L = self.log
@@ -180,6 +184,8 @@ class Group:
                 if not (s & L.anc[t.h]) or t.arg("to") != o.author or t.h not in L.anc[h]:
                     continue
                 if self._revoked_seen(t.h) or self._revoked_seen(h):
+                    continue
+                if h in self.inert or t.h in self.inert:
                     continue
                 good.append(h)
             if not good:
@@ -223,6 +229,8 @@ class Group:
     partial = False      # the walk: what isn't decided yet counts as not standing
 
     def stands(self, h):
+        if h in self.inert:
+            return False
         o = self.log.ops[h]
         if o.kind in RULE2:
             return True
@@ -258,6 +266,8 @@ class Group:
 
     # -- rule 4 ----------------------------------------------------------------------------
     def right(self, h):
+        if h in self.inert:
+            return False
         o = self.log.ops[h]
         if o.kind in RULE2:
             return True
@@ -360,6 +370,8 @@ class Group:
         lo = self.level(h)
         for d in L.order:
             do = L.ops[d]
+            if d in self.inert:
+                continue
             # (a)
             if do.kind == "Devices" and do.author == o.author and do.arg("revoke") == o.device \
                     and not self.seen(d, h) and not self.settled(h, lo, d):
@@ -584,7 +596,7 @@ class Group:
         return out
 
 
-def outcome(ops, cfg=TEXT, arrival=None, limit=8):
+def outcome(ops, cfg=TEXT, arrival=None, limit=8, inert=frozenset()):
     """[(state, statuses)] for every distinct end state; and the Group."""
-    g = Group(ops, cfg, arrival, limit)
+    g = Group(ops, cfg, arrival, limit, inert)
     return g.run(), g
