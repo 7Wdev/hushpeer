@@ -1,6 +1,6 @@
 # M6 spec: Bluetooth links (`hp-link-ble`, HLink)
 
-**Status: second draft, 2026-12-30, with orch's first review (issue #1, 8205484202: §3, §7 and §13 read), by a Cloud helper from `docs/briefs/M6-bluetooth.md`. Not approved; no product code before an owner's yes.** Written against `main` e52497cb. Of the questions of §12, six are decided by orch, five wait for the Stand-in, and 12 is the owners'. orch's answers to §13 stand there.
+**Status: third draft, 2026-12-30, for an owner, with orch's first review (issue #1, 8205484202: §3, §7 and §13 read), by a Cloud helper from `docs/briefs/M6-bluetooth.md`. Not approved; no product code before an owner's yes.** Written against `main` e52497cb. orch and the Stand-in have answered the questions of §12; 2, 13 and the phones of 12 are the owners'. orch's answers to §13 stand there.
 
 *How sure a statement is:* **[sim]** ran in `hp-sim`; **[calc]** worked out from constants; **[read]** read in the code or in a system's documents, not tried; **[S2]** only a real radio can tell, and the number stays open until the Bluetooth test (§11) has it. Nothing here was tried on a radio.
 
@@ -23,6 +23,7 @@ Recorded in the HLD with the code, if approved.
 | B7 | §8.2: the filter holds the tags a device listens for | It's filled up with random tags to a step: 32, 64, 128, 256, 512, 1 024, 2 000 (§7.3). On every kind of link | The number of tags is a mark |
 | B8 | M4 §14.1: `Hello.uplink` is 0 on every link | **Stays 0 in M6.** The way out through a neighbour's internet is a small milestone of its own (orch, §6.3) | D1 needs it, on a LAN as well, and it isn't Bluetooth's |
 | B9 | §5.3 "Nearby": a 6-digit code "over the handshake transcript" | Not in M6, or only with a commitment before the keys (§9.2). *Question 8* | Somebody between the two can try keys until both show the same digits: a million tries |
+| B10 | M1a §8.3, M4 §6.4: the tags of a replaced key set stay in the filter for 4 days | Not in the one that goes over radio and LAN links; bound links need none (§7.4). *Question 2* | Somebody blocked could tell for 4 more days when the user is near |
 
 HLD §14 gets the new rows of §7, whatever is decided.
 
@@ -250,9 +251,39 @@ Anybody can: a changed app, or a small device in a doorway.
 
 `rebuild_interest` adds random tags until their number is 32, 64, 128, 256, 512, 1 024 or `LISTEN_TAGS_MAX`. They're drawn once an hour with the salt and are the same on all links. 32 tags set 128 of 32 768 bits, 150 B or so on the wire; a foreign tag fits by accident in one case in a million at 256 tags, and far less often below that [calc]. A device without contacts looks like one with a few. It doesn't touch the radio, so it can go to `main` on its own.
 
-### 7.4 A contact
+### 7.4 A contact, and somebody who was one
 
-**Whoever has the user as a contact can tell when they're near.** A contact can work out the user's device tags, and the filter that every neighbour gets says whether they're in it. It's how a message finds its way, so it can't be taken out. With radio it's no longer "on the same Wi-Fi" but "within some 30 m, anywhere", and a contact who leaves small devices in several places sees where the user goes. **It ends with a block, up to 4 days later,** when the old tags end (`AKS_OLD_LISTEN`). HLD §14's row "a contact" doesn't say it. *Question 2.*
+**Whoever has the user as a contact can tell when they're near.** A contact can work out the user's device tags, and the filter that every neighbour gets says whether they're in it. It's how a message finds its way, so it can't be taken out. With radio it's no longer "on the same Wi-Fi" but "within some 30 m, anywhere", and a contact who leaves small devices in several places sees where the user goes. HLD §14's row "a contact" doesn't say it. *Question 2.*
+
+**A contact can also tell when one of the user's mailboxes is near,** by its mailbox tags (M5a §5.5 says so for every link). That's a friend of the user's, somewhere else.
+
+**After a block (form A; the Stand-in, 8219597625).** The new key set gives new tags, but the old ones are listened on for `AKS_OLD_LISTEN`, 4 days, and the blocked person knows them. So:
+1. **The tags of a replaced set are in no filter that goes over a radio or LAN link,** from the step on that replaces it. That goes for every replaced `tag_key`, also after a device was revoked: a thief has the set as well.
+2. **A neighbour whose link is bound to one of the user's devices needs no filter for it.** It holds the set, the old or the new one, and works out that device's tags itself: they count for case D on that link as if they stood in the filter. No new message. They never go into `R1` or the heard sketch: from those the blocked person could read that the user stands one phone further.
+3. **What comes all the same is taken as ever:** a stranger who sprays a copy, or a mailbox. The device knows its old tags. A bundle that its session doesn't open is carried on like any other, so a made one tells nothing.
+4. The anchors on the internet keep the old tags for the 4 days, as today.
+
+*What's left:*
+- The blocked person sees the tags go. The notice tells them of the block anyway (M5c, 5 to 25 minutes).
+- With a second block within the hour, the key change waits for `KEY_ROTATION_BATCH`, and with it this.
+- They can carry another contact's real message under an old tag to a phone and watch whether it is acknowledged there first. One try for each such message, for as long as other contacts write under the old set.
+
+**What it costs [sim].** `hp-sim` A1, nobody online, 4 links, 10 s to connect, seeds 1 to 3, 400 messages each. All devices have changed their set at the start, so every message goes under an old tag until its writer has the new one. Then what has no ack goes again under the new tag (M1b §6.7, built).
+
+| Until the contacts have the new keys | There before the new keys came: B → A | Median: B → A | There within 4 h: B → A |
+|---|---|---|---|
+| 1 h | 14 → 8 % | 73 → 88 min | 95 → 93 % |
+| 4 h | 61 → 49 % | 77 → 106 min | 95 → 90 % |
+| 24 h | 93 → 84 % | 80 → 119 min | 93 → 82 % |
+| **until the notice comes,** phone to phone (half after 1 h 34 min, 90 % after 3 h 56 min) | 36 → 23 % | **87 → 113 min** | 93 → 88 % |
+
+*A: the old tags go at once. B: after 4 days, as today.*
+
+- **Nothing is lost by A.** When the runs ended, 7 h or more after the keys came, 11 of 4 162 messages weren't there yet with A, and 7 with B. They're under way, and live for 72 h.
+- The slowest tenth takes longest: with 24 h, 6 h 8 min in place of 3 h 34 min.
+- *Not in the model:* the mailboxes' own keys change with a block as well, and here they stay.
+
+**The user's lasting invite link says the same as a contact's keys, and to more people [read].** `refresh_extra_tags` puts the tags of all open invites into the filter, and only a relay keeps them for its anchors (`set_private_tags`). So whoever has the link sees its owner nearby: anybody, if it's on a web page, and somebody blocked for as long as the link lives. It's so on a LAN today. *Question 13:* the tag of a link that serves more than one person goes into the filter of radio and LAN links only while the app shows that link, and 10 minutes after. A link for one person keeps its tag, but goes with a block of that person.
 
 A stranger can't tell whether two devices know each other: the exchange and the pair frames are the same on every link.
 
@@ -326,6 +357,8 @@ Two phones, no code scanned, both show 6 digits. As HLD §5.3 has it, somebody i
 | T3 | A1 with the delays, rates and failures that S2 measured, 3 seeds, 0 %, 10 % and 30 % online | the gates of ALGORITHMS §16 |
 | T4 | **A listener:** it gets everything that is on the air (addresses, `D`, connections, times, strength left out), 10 devices in one room over 4 changes, and has to say who is who | no better than guessing |
 | T5 | **A changed app,** connected before and after a change, over the hour, with everything that its links gave it but bundles | the same, but for `uplink`, `metered`, paused |
+| T5b | **Somebody blocked,** with everything that they had, beside the user's phone from the block on: filters, `R1`, sketches, summaries, a bundle under an old tag, and a contact of the user's standing between the two | nothing tells the phone from a stranger's from the key change on, but for what §7.4 names |
+| T5c | A message under an old tag: from a contact on a bound link; by a stranger's spray; from a contact who gets the new set later | arrives each time, once |
 | T6 | The same with a bundle of its own | it does know the device again. The test shows how long, so that §7.2 stays true |
 | T7 | Contact, stranger, own device: who is dialed, how long links stay, the frames in the first 10 s | no difference |
 | T8 | *With the milestone of §6.3:* a phone without internet beside one with: a message to somebody far away and the answer | arrives; the helper's address isn't shown to whoever announces the tag |
@@ -380,13 +413,22 @@ In the order of what hangs on it. Phone models and Android versions beside every
 
 Each with what we'd pick and why. **The owner leaves them to orch and the Stand-in (2026-12-30).** 12 is about who has a phone to lend, so it stays with the owners. The approval of the whole spec stays with them, too.
 
-**orch says yes to our pick in all eleven (8217466793):**
-- **Decided, on orch's word alone: 1, 3, 6, 8, 9, 10.**
-- **Still to hear from the Stand-in: 2, 4, 5, 7, 11.** They're about what the user sees and what a real phone does, and `jni` is a new dependency.
-- For 5, the 5 and 10 % are targets until a phone has shown them.
+**The answers** (orch, 8217466793 and 8219626856; the Stand-in, 8219597625):
+
+| | |
+|---|---|
+| 1, 3, 6, 8, 9, 10 | our pick, on orch's word |
+| 4, the phone's name | our pick, both; once the test shows which phones do it |
+| 5, battery | our pick, both, as **targets** until a phone has shown them |
+| 7, Android 8 to 11 | our pick, both |
+| 11, `jni` | yes, both; it's in `Cargo.lock` through other packages. The owners see it with the whole spec |
+| **2, a contact nearby** | **changed: not for somebody who is blocked** (§7.4). Both forms are before the owners, with what the new one costs |
+| 12, the phones; 13, the link | the owners |
 
 1. **When two phones meet again within a day, may they take a shortcut?** The design has one. It would let any stranger's phone know yours again for 24 hours, and it leaves out the post-quantum step. **Our pick: no shortcut.** The full greeting takes about a tenth of a second at the speed the design counts with.
-2. **Every contact of yours can notice when you're within some 30 m of them, also of a small device that they've left somewhere.** It follows from how messages find their way. It ends up to 4 days after you block them. **Our pick: accept it, and say it in the app** where a contact is added. The other way is to have no Bluetooth.
+2. **Every contact of yours can notice when you're within some 30 m of them, also of a small device that they've left somewhere.** It follows from how messages find their way. The other way is to have no Bluetooth. **For a contact, both agents and we would accept it, and say it in the app** where a contact is added. **For somebody you have blocked there are two ways:**
+   - **A, over at once.** Until your other contacts have your new keys, a message to you no longer comes by a stranger's phone that happens to know you're there. *Nothing is lost by it.* In the simulator, with no internet at all, a message takes about 2 hours in place of 1½ in the middle, until the new keys are there. With internet nothing changes. **orch, the Stand-in and we would take this one.**
+   - **B, over after up to 4 days,** as it is on a Wi-Fi today. No message comes later for it.
 3. **A stranger who prepares for it can know your phone again for up to 3 days,** by a packet that they hand it to carry. Three days is how long phones carry strangers' messages. One day would shorten both. **Our pick: stay at three,** since a message to somebody who is offline over the weekend needs them.
 4. **Your phone tells its Bluetooth name to whoever connects,** "Anna's S24" for example. We can't switch that off. **Our pick: the app shows the name once** when Bluetooth is set up, says what it means and where to change it. It changes nothing itself. *First the test shows which phones do it.*
 5. **How much battery may it take?** **Our pick: 5 % in a day when nobody is near, 10 % among others.** Whether that's enough for fast links, the test shows.
@@ -397,6 +439,7 @@ Each with what we'd pick and why. **The owner leaves them to orch and the Stand-
 10. **In a crowd each phone talks to 4 others at a time. Should friends go first?** Then your message to a friend beside you is faster, but whoever listens sees who keeps to whom. **Our pick: no difference,** at the price of a wait of a minute or more when many are around.
 11. **The new numbers of §14 and the package `jni`** for Android. **Our pick: yes to the package;** the numbers when the test has filled them in.
 12. **Do you have a second Android phone, and perhaps an old one?** The goal of M6 names "phone and phone", and a line of three devices. One phone and one PC can't show either. **Our pick: borrow one for a day** when the program is ready; a phone from 2018 or 2019 would cover the old ones as well.
+13. **Whoever has your lasting invite link can notice you nearby, too,** also somebody you've blocked, and any stranger if the link is public (§7.4). **Our pick: the link shows over Wi-Fi and Bluetooth only while you have it open on the screen.** Whoever got it in a message uses it over the internet, as today. Without internet they have to stand beside you while you show it. *New; orch and the Stand-in haven't seen it yet.*
 
 ---
 
