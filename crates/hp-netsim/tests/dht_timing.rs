@@ -161,3 +161,22 @@ async fn an_access_link_adds_its_round_trips_and_its_radio_to_the_dht() {
     let ann = t3.elapsed().as_secs_f64() * 1000.0;
     assert!((ann - 1000.0).abs() < 2.0, "announce without access {ann} ms");
 }
+
+/// `SimDhtStore::at_once`: a node with a timing takes no time and misses nothing while it is on, and has its
+/// timing again afterwards.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_setup_can_have_its_answers_at_once() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let h = world.add_host(Ipv4Addr::new(203, 0, 113, 10), None);
+    let a = SimDht::new(&world, h, 6000, &store).with_timing(DhtTiming { miss_pct: 100.0, ..DhtTiming::REAL }, 1);
+    store.at_once(true);
+    let t0 = Instant::now();
+    assert!(a.bootstrapped().await);
+    a.announce([9; 20], None).await.unwrap();
+    assert_eq!(a.get_peers([9; 20]).await.len(), 1);
+    assert_eq!(t0.elapsed(), Duration::ZERO);
+    store.at_once(false);
+    assert!(a.get_peers([9; 20]).await.is_empty(), "it misses all again");
+    assert!(t0.elapsed() > Duration::from_millis(100), "in {:?}", t0.elapsed());
+}

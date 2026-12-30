@@ -736,7 +736,7 @@ The test is `hp-node` `two_nodes::a_paused_relay_carries_only_its_own_traffic`; 
   - The identity and PoW are made on a blocking thread at start.
   - `RelayHello` is sent on every internet link; the relay announces on `IH_relay(today)` every `RELAY_ANNOUNCE`, with the mapped port if any.
 - **Client:**
-  - While it has fewer than `ANCHORS_MIN` anchors, it gets the peers of `IH_relay` for today and yesterday every 30 s and dials up to `ANCHORS_MAX` candidates.
+  - While it has fewer than `ANCHORS_MIN` anchors, it gets the peers of `IH_relay` for today and yesterday every 30 s and dials up to `ANCHORS_MAX` candidates. The two are looked up side by side (§6.1), and the choice (§4.3) is among what both have found, so it comes when the later one has ended, but at most 5 s after the first relay was found (orch, 2026-12-30; before, the two ran one after the other, each to its end). What is found after an early choice is chosen from when the later one has ended, as far as there is room (`ANCHORS_MAX`).
   - A candidate becomes an anchor only after a valid hello within 10 s.
   - Anchors are published in presence (address, relay link key); a change republishes. A lost anchor link triggers a new search.
   - `Register` and tag serving are C3 (§6.1).
@@ -801,6 +801,10 @@ The test is `hp-node` `two_nodes::a_paused_relay_carries_only_its_own_traffic`; 
 - **Client:** `NetCmd::SetMyTags` (the router's listen tags, every 2 s when changed). It registers them with every anchor (`Register` in chunks of `REGISTER_MAX`), and goes back to its anchors of before (`node/past.rs`, `NetConfig::past_anchors`, `NetEvent::AnchorsHad`). `NetCmd::AskHoldersOf`: the tags of the own set alone, collected every 60 s with `get_peers(IH_held(T))` (≤ 32 lookups), the holders dialed.
 - **Anchor:** `Register` adds tags to its served table (hold `ANCHOR_HOLD_MAX`; a tag served for another client was refused, until M5a: §6.1) and answers `Registered`. `NetEvent::ServedTags` goes to the router. It announces `IH_tag(T)` while the client is linked and `IH_held(T)` after it leaves (at once on the client's link-down, then every `RELAY_ANNOUNCE`), and drops expired holds.
 - **Sender:** `NetCmd::SeekTags` (the unlinked tags, every 2 s); `get_peers(IH_tag)` and `get_peers(IH_held)`; the addresses found are dialed (any key), and the router hands the bundles over by case D.
+  - **Lookups run side by side** (`hp-net` `node/lookups.rs`; 2026-12-30, its numbers confirmed by orch). Whoever a lookup finds is dialed at its first answer (0.24 s at the median, §15.26), not at its end.
+    - At most 32 run at once: at most 12 for a restore's backup (§6.6) and at most 12 for messages, out and in, so a join, and the search for relays (§4.3), always finds places free.
+    - An infohash that waits or runs isn't taken twice. A tag looked up for the first time goes ahead of those looked up again, and one that is no longer sought is dropped while it waits. A lookup keeps its place for 30 s at most.
+    - Until then the lookups of a round ran one after another, each to its end, and nobody was dialed before the last was over.
   - A tag still unlinked is looked up again after 5 s, doubling to 60 s. A tag no longer requested (it became linked) is forgotten, so its next loss is looked up at once.
   - The first version (a flat "once per tag per 60 s") failed under load: a lookup made while the contact was being set up blocked the lookup for the later message.
 - **Tests-only:** `NetConfig::anchors` (`InternetConfig::no_anchors`) makes a node that anchors nowhere, for the tag-directory test.
