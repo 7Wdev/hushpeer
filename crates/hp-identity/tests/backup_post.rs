@@ -8,6 +8,7 @@ use common::*;
 use hp_crypto::test_rng::TestRng;
 use hp_identity::account::{self, InviteOptions};
 use hp_identity::backup::{build_post, contents_v2, week_of, PieceCollector, RecoveryKeys, V2Offer, V2Restore};
+use hp_identity::syncstore;
 use hp_platform::NoAuth;
 use hp_store::sql::params;
 use hp_wire::backup::BackupPiece;
@@ -38,7 +39,7 @@ fn alice(name: &str, seed: u64) -> (Node, [u8; 32], [u8; 32]) {
             params![&conv[..], &[1u8; 8][..], &d.account.account_id[..], &[7u8; 16][..], (T0 + 5_000) as i64],
         )
         .unwrap();
-    account::block(&mut a.store, &x.account.account_id, 1, T0).unwrap();
+    syncstore::block_with_op(&mut a.store, None, &a.account, &x.account.account_id, 1, T0, &mut a.rng).unwrap();
     account::create_invite(&mut a.store, &a.account, InviteKind::SingleUse, InviteOptions::default(), T0, &mut a.rng).unwrap();
     let opts = InviteOptions { label: Some("club"), access_word: Some("otter"), expiry_min: 0 };
     account::create_invite(&mut a.store, &a.account, InviteKind::Reusable, opts, T0, &mut a.rng).unwrap();
@@ -200,6 +201,7 @@ fn pieces_that_do_not_fit_are_refused_and_a_forged_one_fails_the_week() {
             aks: hp_identity::aks::generate(1, 1, 1, true, 0, &mut rng).set,
             device_ids: vec![[1; 16]],
             reintro_secret: None,
+            unanswered: false,
         });
     }
     let post = build_post(&k, &me, b, &mut TestRng::seeded(6)).unwrap();

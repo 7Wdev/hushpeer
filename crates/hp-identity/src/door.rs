@@ -1,12 +1,22 @@
-//! Who comes in by a link (M5c §3.4, §3.6): what a user's own devices know, in, and "in", "wait" or
-//! "needs a new key" for each way, out. Pure, without a state of its own, so all own devices have the
-//! same door whatever order they hear of things in.
+//! Who comes in by a link (M5c §3.4, §3.6): what a user's own devices know and this one's clock, in,
+//! and "in", "wait" or "needs a new key" for each way, out. Pure, without a state of its own, so all
+//! own devices have the same door whatever order they hear of things in.
 //!
 //! **What it promises** (`docs/reports/blocking-models/rule.py` is the same rule, with all its laws):
 //! a way that nobody blocked has used is always open; nothing that a newcomer does opens anything; one
 //! more block never opens anything. The last two hold for any number of people: each `w` is the
 //! largest of some terms, each term grows with the `w` before it, a further word only adds terms, and
 //! coming later only makes a 1 into [`DOOR_FACTOR`]. Every step below is monotone, the rounding too.
+//!
+//! **A clock may be wrong,** so the time in an op isn't all that counts (orch and the reference, 8231174653):
+//! 1. A time that lies ahead of this device's clock counts as now, until the clock gets there.
+//! 2. "Open now" ends exactly the words whose op id is below its own, whatever the times are.
+//! 3. An account came after an earlier word if one of its ways in, at or before the time of its own
+//!    word, has a time at or after that word's, **or a counter that isn't below that word's**: whoever
+//!    had heard of the word writes a higher one.
+//!
+//! So nothing has to find out which clock is right. A device that is ahead shuts for as much longer, and
+//! one tap of the user's ends that.
 //!
 //! Whole milliseconds, no floating point: an iPhone and a PC must not differ. In one and the same
 //! millisecond everything goes against the one who comes back.
@@ -17,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use hp_wire::consts::{ACCOUNT_ID_LEN, DOOR_FACTOR, DOOR_FIRST, DOOR_HALF, DOOR_MAX, INTRO_REST};
+use hp_wire::sync::OpId;
 
 const DAY_MS: u64 = 86_400_000;
 const FIRST_MS: u64 = DOOR_FIRST.as_millis() as u64;
@@ -57,6 +68,7 @@ pub enum Way {
 /// backup: a block without them closes nothing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Came {
+    pub id: OpId,
     pub at_ms: u64,
     pub who: [u8; ACCOUNT_ID_LEN],
     pub way: Way,
@@ -66,16 +78,18 @@ pub struct Came {
 /// with the newest one alone, a second word would open the door sooner.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Blocked {
+    pub id: OpId,
     pub at_ms: u64,
     pub who: [u8; ACCOUNT_ID_LEN],
     /// "This one keeps coming back."
     pub again: bool,
 }
 
-/// "Open now".
+/// "Open now". It ends the words that the device had heard when the user tapped it, so its id says
+/// which, and no time.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Opened {
-    pub at_ms: u64,
+    pub id: OpId,
     /// "Let members write to me again" for this group; `None` for the public copies.
     pub group: Option<[u8; 32]>,
 }
@@ -105,7 +119,7 @@ impl fmt::Debug for Blocked {
 
 impl fmt::Debug for Opened {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Opened({} at {})", if self.group.is_some() { "a group" } else { "public" }, self.at_ms)
+        write!(f, "Opened({})", if self.group.is_some() { "a group" } else { "public" })
     }
 }
 
@@ -119,23 +133,40 @@ pub enum Answer {
     NewKey,
 }
 
-/// The door as it follows from everything that is known.
+/// The door as it follows from everything that is known, at one moment by this device's clock.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Door {
+    now: u64,
     closed: BTreeSet<Way>,
-    /// From when to when a friend's introductions don't count.
-    rests: BTreeMap<Way, Vec<(u64, u64)>>,
-    /// Public copies that a pest has used, and since when that is known.
-    used: BTreeMap<Way, u64>,
-    /// Each word: when, how long it shuts, and when that ends. Sorted.
-    words: Vec<Word>,
+    /// Until when a friend's introductions don't count.
+    rests: BTreeMap<Way, u64>,
+    /// Public copies that a pest has used.
+    used: BTreeSet<Way>,
+    /// Until when it's shut; not after `now`: it's open.
+    shut_until: u64,
+    remembers: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One time that an account came in, by the clock of the door.
+#[derive(Clone, Copy)]
+struct Entry {
+    at: u64,
+    counter: u64,
+}
+
+/// One word about an account: when, and how it had come in by then.
 struct Word {
     at: u64,
-    w: u64,
-    until: u64,
+    counter: u64,
+    /// The user has opened the door since.
+    open: bool,
+    came: Vec<Entry>,
+}
+
+impl Word {
+    fn came_after(&self, before: &Word) -> bool {
+        self.came.iter().any(|c| c.at >= before.at || c.counter >= before.counter)
+    }
 }
 
 /// `w`, halved for every [`DOOR_HALF`] of the gap; between two days on a straight line, so a little
@@ -150,105 +181,97 @@ fn halved(w: u64, gap: u64) -> u64 {
 }
 
 impl Door {
-    pub fn work_out(came: &[Came], blocked: &[Blocked], opened: &[Opened]) -> Self {
-        let mut by: BTreeMap<&[u8; ACCOUNT_ID_LEN], Vec<(u64, Way)>> = BTreeMap::new();
+    /// The door on a device whose clock shows `now_ms`, from all that it knows.
+    pub fn work_out(came: &[Came], blocked: &[Blocked], opened: &[Opened], now_ms: u64) -> Self {
+        // a time that lies ahead counts as now: such a word shuts for its whole time, and it changes no other
+        let shown = |at_ms: u64| at_ms.min(now_ms);
+        let mut by: BTreeMap<&[u8; ACCOUNT_ID_LEN], Vec<(Way, Entry)>> = BTreeMap::new();
         for c in came {
-            by.entry(&c.who).or_default().push((c.at_ms, c.way));
+            by.entry(&c.who).or_default().push((c.way, Entry { at: shown(c.at_ms), counter: c.id.counter }));
         }
         // an op that is heard twice is one word
-        let said: BTreeSet<(u64, &[u8; ACCOUNT_ID_LEN], bool)> = blocked.iter().map(|b| (b.at_ms, &b.who, b.again)).collect();
-        let mut door = Self::default();
-        let mut friends: BTreeMap<Way, Vec<(u64, Option<u64>)>> = BTreeMap::new();
-        let mut groups: BTreeMap<[u8; 32], u64> = BTreeMap::new();
-        let mut words: Vec<(u64, u64)> = Vec::new();
-        for (at, who, again) in said {
+        let said: BTreeSet<(u64, OpId, &[u8; ACCOUNT_ID_LEN], bool)> = blocked.iter().map(|b| (shown(b.at_ms), b.id, &b.who, b.again)).collect();
+        let ended = |id: OpId, group: Option<[u8; 32]>| opened.iter().any(|o| o.group == group && o.id > id);
+        let (mut closed, mut used) = (BTreeSet::new(), BTreeSet::new());
+        let mut friends: BTreeMap<Way, Vec<Word>> = BTreeMap::new();
+        let mut words: Vec<Word> = Vec::new();
+        for (at, id, who, again) in said {
             // whoever is blocked introduces nobody, by whatever way they came
-            door.closed.insert(Way::Friend(*who));
-            let Some(times) = by.get(who) else { continue };
+            closed.insert(Way::Friend(*who));
+            let Some(entries) = by.get(who) else { continue };
+            let word = |by_this: &dyn Fn(&Way) -> bool| Word { at, counter: id.counter, open: false, came: entries.iter().filter(|(w, e)| by_this(w) && e.at <= at).map(|(_, e)| *e).collect() };
             // every way this account has ever come by, not only the last one
-            for way in times.iter().map(|(_, w)| *w).collect::<BTreeSet<_>>() {
-                let last = times.iter().filter(|(t, w)| *w == way && *t <= at).map(|(t, _)| *t).max();
+            for way in entries.iter().map(|(w, _)| *w).collect::<BTreeSet<_>>() {
                 match way {
                     Way::Given(_) => {
-                        door.closed.insert(way);
+                        closed.insert(way);
                     }
                     _ if !again => {}
-                    Way::Friend(_) => friends.entry(way).or_default().push((at, last)),
-                    Way::Group(id) => {
-                        let newest = groups.entry(id).or_default();
-                        *newest = at.max(*newest);
+                    Way::Friend(_) => friends.entry(way).or_default().push(word(&|w| *w == way)),
+                    Way::Group(group) => {
+                        if !ended(id, Some(group)) {
+                            closed.insert(way);
+                        }
                     }
                     Way::Public(_) => {
-                        door.used.entry(way).or_insert(at); // `said` is in the order of time
+                        used.insert(way);
                     }
                 }
             }
-            let public = times.iter().filter(|(t, w)| matches!(w, Way::Public(_)) && *t <= at).map(|(t, _)| *t).max();
-            if let (true, Some(c)) = (again, public) {
-                words.push((at, c));
+            let public = word(&|w| matches!(w, Way::Public(_)));
+            if again && !public.came.is_empty() {
+                words.push(Word { open: ended(id, None), ..public });
             }
         }
-        for (id, at) in groups {
-            if !opened.iter().any(|o| o.group == Some(id) && o.at_ms > at) {
-                door.closed.insert(Way::Group(id));
-            }
-        }
-        for (way, said) in friends {
-            let rest = |n: usize, at: u64, last: Option<u64>| {
-                let fooled_again = said.iter().take(n).any(|(earlier, _)| last.is_some_and(|c| c >= *earlier));
-                (at, at.saturating_add(REST_MS[usize::from(fooled_again)]))
-            };
-            let all = said.iter().enumerate().map(|(n, (at, last))| rest(n, *at, *last)).collect();
-            door.rests.insert(way, all);
-        }
-        for (at, came) in words {
+        let rests = friends
+            .into_iter()
+            .map(|(way, said)| {
+                let rest = |(n, w): (usize, &Word)| w.at.saturating_add(REST_MS[usize::from(said.iter().take(n).any(|before| w.came_after(before)))]);
+                (way, said.iter().enumerate().map(rest).max().unwrap_or(0))
+            })
+            .collect();
+        let mut door = Self { now: now_ms, closed, rests, used, shut_until: 0, remembers: false };
+        let mut shut: Vec<u64> = Vec::with_capacity(words.len());
+        for (n, word) in words.iter().enumerate() {
             let mut w = FIRST_MS;
-            for before in door.words.iter().rev() {
-                let gap = at.saturating_sub(before.at);
+            for (before, long) in words.iter().zip(&shut).take(n).rev() {
+                let gap = word.at.saturating_sub(before.at);
                 if gap >= FORGOTTEN_HALVES * HALF_MS {
                     break;
                 }
-                let times = if came >= before.at { DOOR_FACTOR } else { 1 };
-                w = w.max(times * halved(before.w, gap));
+                let times = if word.came_after(before) { DOOR_FACTOR } else { 1 };
+                w = w.max(times * halved(*long, gap));
             }
             let w = w.min(MAX_MS);
-            let end = at.saturating_add(w);
-            let by_hand = opened.iter().filter(|o| o.group.is_none() && o.at_ms > at).map(|o| o.at_ms).min();
-            door.words.push(Word { at, w, until: by_hand.map_or(end, |o| o.min(end)) });
+            shut.push(w);
+            if !word.open {
+                door.shut_until = door.shut_until.max(word.at.saturating_add(w));
+            }
+            door.remembers |= halved(w, now_ms - word.at) >= FIRST_MS;
         }
         door
     }
 
     /// What somebody who comes by this way gets.
-    pub fn answer(&self, way: Way, now_ms: u64) -> Answer {
-        if self.closed.contains(&way) || self.rests.get(&way).is_some_and(|r| r.iter().any(|(a, b)| *a <= now_ms && now_ms < *b)) {
+    pub fn answer(&self, way: Way) -> Answer {
+        if self.closed.contains(&way) || self.rests.get(&way).is_some_and(|until| self.now < *until) {
             return Answer::NewKey;
         }
-        let leads_to_the_door = self.used.get(&way).is_some_and(|since| *since <= now_ms);
-        if leads_to_the_door && self.shut_at(now_ms) { Answer::Wait } else { Answer::In }
+        if self.used.contains(&way) && self.opens_at().is_some() { Answer::Wait } else { Answer::In }
     }
 
-    fn shut_at(&self, now_ms: u64) -> bool {
-        self.words.iter().any(|w| w.at <= now_ms && now_ms < w.until)
-    }
-
-    /// When the door for used public copies opens by itself, if it's shut now. **For the user's eyes
-    /// only:** a stranger is told that it's shut, never until when (§3.4).
-    pub fn opens_at(&self, now_ms: u64) -> Option<u64> {
-        let mut t = now_ms;
-        for w in &self.words {
-            if w.at <= t && t < w.until {
-                t = w.until;
-            }
-        }
-        (t > now_ms).then_some(t)
+    /// When the door for used public copies opens by itself, if it's shut. **For the user's eyes only:**
+    /// a stranger is told that it's shut, never until when (§3.4). For a word that lies ahead of this
+    /// clock it moves on with it.
+    pub fn opens_at(&self) -> Option<u64> {
+        (self.now < self.shut_until).then_some(self.shut_until)
     }
 
     /// Whether the door still remembers a comeback, shut or open: the longest `w`, as it has faded by
     /// now, is [`DOOR_FIRST`] or more. Whoever came in as a stranger at such a time introduces nobody
     /// (§3.3).
-    pub fn remembers(&self, now_ms: u64) -> bool {
-        self.words.iter().any(|w| w.at <= now_ms && halved(w.w, now_ms - w.at) >= FIRST_MS)
+    pub fn remembers(&self) -> bool {
+        self.remembers
     }
 }
 

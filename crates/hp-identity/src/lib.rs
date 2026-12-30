@@ -37,6 +37,7 @@ pub mod devhistory;
 pub mod covers;
 pub mod devlink;
 pub mod devstate;
+pub mod blockstore;
 pub mod door;
 pub mod due;
 pub mod error;

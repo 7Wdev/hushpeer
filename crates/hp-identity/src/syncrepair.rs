@@ -336,50 +336,52 @@ impl RepairPace {
 // --------------------------------------------------------------------- applying ops (§4.4)
 
 /// The contact's `account_id` or the `invite_tag` that a key of `kind` belongs to: the first 32 B
-/// of a key of kinds 1 to 4, the first 8 B of kinds 8 to 11; `None` for other kinds or a key too
-/// short.
+/// of a key of kinds 1 to 4 and 25, the first 8 B of kinds 8 to 11; `None` for other kinds or a key
+/// too short.
 pub fn owner_key(kind: u8, key: &[u8]) -> Option<&[u8]> {
     use sync_kind::*;
     match kind {
-        CONTACT_ADDED | CONTACT_PREKEY | CONTACT_UPDATE | CONTACT_REMOVED => key.get(..ACCOUNT_ID_LEN),
+        CONTACT_ADDED | CONTACT_PREKEY | CONTACT_UPDATE | CONTACT_REMOVED | ANSWERED => key.get(..ACCOUNT_ID_LEN),
         INVITE_CREATED | INVITE_CHANGED | INVITE_PREKEY | INVITE_REVOKED => key.get(..hp_wire::consts::TAG_LEN),
         _ => None,
     }
 }
 
 /// The kind whose row an op of `kind` needs for its owner key (§4.4, "What an op needs"):
-/// `ContactAdded` for kinds 2 and 3, `InviteCreated` for kinds 9 and 10. An op dropped for a
+/// `ContactAdded` for kinds 2, 3 and 25, `InviteCreated` for kinds 9 and 10. An op dropped for a
 /// missing row leaves **no** `sync_lww` row, so the digests differ and the repair brings it again.
-/// Kinds 5 and 6 need none: a block can name a requester who is not a contact.
+/// Kinds 5 and 6 need none: a block can name a requester who is not a contact. What `Came`
+/// and `Mark` need isn't one row ([`crate::blockstore`]).
 pub fn needs(kind: u8) -> Option<u8> {
     use sync_kind::*;
     match kind {
-        CONTACT_PREKEY | CONTACT_UPDATE => Some(CONTACT_ADDED),
+        CONTACT_PREKEY | CONTACT_UPDATE | ANSWERED => Some(CONTACT_ADDED),
         INVITE_CHANGED | INVITE_PREKEY => Some(INVITE_CREATED),
         _ => None,
     }
 }
 
 /// The removal that guards an op of `kind` (§4.4, "A removal guards its key"): `ContactRemoved`
-/// for kinds 1 to 3, `InviteRevoked` for kinds 8 to 10. Such an op is dropped when that key's
-/// newest removal, in `sync_lww` or `sync_gone`, has a greater op id.
+/// for kinds 1 to 3 and 25, `InviteRevoked` for kinds 8 to 10. Such an op is dropped when that key's
+/// newest removal, in `sync_lww` or `sync_gone`, has a greater op id. A `Came` and a `Mark` have none:
+/// the key by which somebody came has to die with a block, also if they were removed before it.
 pub fn guarded_by(kind: u8) -> Option<u8> {
     use sync_kind::*;
     match kind {
-        CONTACT_ADDED | CONTACT_PREKEY | CONTACT_UPDATE => Some(CONTACT_REMOVED),
+        CONTACT_ADDED | CONTACT_PREKEY | CONTACT_UPDATE | ANSWERED => Some(CONTACT_REMOVED),
         INVITE_CREATED | INVITE_CHANGED | INVITE_PREKEY => Some(INVITE_REVOKED),
         _ => None,
     }
 }
 
 /// The kinds a removal covers, the head first (Q-S1 and the orphan rule): an applied
-/// `ContactRemoved` deletes that account's rows of kinds 1 to 3 with a lower op id, and then, if
-/// no kind 1 row is left, its kind 2 and 3 rows whatever their ids; `InviteRevoked` likewise with
+/// `ContactRemoved` deletes that account's rows of kinds 1 to 3 and 25 with a lower op id, and then, if
+/// no kind 1 row is left, its other ones whatever their ids; `InviteRevoked` likewise with
 /// 8 checked and 9 and 10 deleted. Empty for other kinds.
 pub fn covered(removal: u8) -> &'static [u8] {
     use sync_kind::*;
     match removal {
-        CONTACT_REMOVED => &[CONTACT_ADDED, CONTACT_PREKEY, CONTACT_UPDATE],
+        CONTACT_REMOVED => &[CONTACT_ADDED, CONTACT_PREKEY, CONTACT_UPDATE, ANSWERED],
         INVITE_REVOKED => &[INVITE_CREATED, INVITE_CHANGED, INVITE_PREKEY],
         _ => &[],
     }
@@ -388,8 +390,7 @@ pub fn covered(removal: u8) -> &'static [u8] {
 /// Which `sync_lww` rows an applied removal deletes (Q-S1 and the orphan rule, §4.4). `rows` are
 /// the stored rows `(kind, key, id)` whose owner key is the removal's; the answer is the indexes
 /// of `rows` to delete: first those of a covered kind with a lower id than `removal_id`, then, if
-/// no row of the head kind (1 or 8) is left, the rest of kinds 2 and 3 (9 and 10) whatever their
-/// ids.
+/// no row of the head kind (1 or 8) is left, the rest of the covered kinds whatever their ids.
 pub fn removal_deletes(removal: u8, removal_id: OpId, rows: &[(u8, &[u8], OpId)]) -> Vec<usize> {
     let cov = covered(removal);
     let Some((&head, tail)) = cov.split_first() else { return Vec::new() };

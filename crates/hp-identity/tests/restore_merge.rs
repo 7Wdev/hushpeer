@@ -16,7 +16,7 @@ use hp_store::{sql::params, Store};
 use hp_wire::backup::{AccountBackupV2, BackupBlock, BackupContact, BackupInvitePrekey};
 use hp_wire::consts::SYNC_COUNTER_MAX;
 use hp_wire::devrecord::{InviteRow, MailboxOwn, Setting, UserText};
-use hp_wire::sync::SyncBody;
+use hp_wire::sync::{OpId, SyncBody};
 use hp_wire::SecretKey32;
 
 /// A device made from `from`'s words at `now`, as `RestoreAccount` makes it.
@@ -90,6 +90,7 @@ fn blob(s: &Says, rng: &mut TestRng) -> AccountBackupV2 {
             aks: hp_identity::aks::generate(10 + s.seq, 1, 100, true, 0, rng).set,
             device_ids: vec![[*n; 16]],
             reintro_secret: Some(SecretKey32::from_bytes([*n + 100; 32])),
+            unanswered: false,
         })
         .collect();
     let invites = s
@@ -106,6 +107,7 @@ fn blob(s: &Says, rng: &mut TestRng) -> AccountBackupV2 {
             state: 1,
             min_work: hp_wire::consts::REQUEST_WORK_BASE,
             creator_device_id: [4; 16],
+            key_secret: Some(SecretKey32::from_bytes([*n + 1; 32])),
         })
         .collect();
     let invite_prekeys = s
@@ -119,14 +121,25 @@ fn blob(s: &Says, rng: &mut TestRng) -> AccountBackupV2 {
         made_week: s.week,
         own_aks: hp_identity::aks::generate(100 + s.seq, 1, 200, true, s.mailboxes.len(), rng),
         contacts,
-        blocks: s.blocks.iter().map(|n| BackupBlock { account_id: [*n; 32], blocked_ms: 55, source: 1 }).collect(),
+        blocks: blocks_of(&s.blocks),
         mailboxes: s.mailboxes.iter().map(|(slot, n)| MailboxOwn { slot: *slot, account_id: [*n; 32], key: SecretKey32::from_bytes([*n + 60; 32]), state: 2, asked_ms: 1, listen_until_epoch: None }).collect(),
         invites,
         invite_prekeys,
         settings: s.settings.clone(),
         manifest_floor: s.floor,
         left_out: 0,
+        ops: vec![],
     }
+}
+
+/// The lost device blocked each of them once, account `n` with its op `n`.
+fn blocks_of(accounts: &[u8]) -> Vec<BackupBlock> {
+    let mut v: Vec<BackupBlock> = accounts
+        .iter()
+        .map(|n| BackupBlock { id: OpId { counter: u64::from(*n), device_id: [4; 16] }, account_id: [*n; 32], blocked_ms: 55, source: 1, again: false, secret: SecretKey32::from_bytes([*n + 2; 32]) })
+        .collect();
+    v.sort_by_key(BackupBlock::order);
+    v
 }
 
 /// The store in the same small numbers.
@@ -332,12 +345,12 @@ fn the_users_changes_stay_on_top_of_every_newer_blob() {
 }
 
 #[test]
-fn an_unblock_of_a_restored_block_holds_though_it_makes_no_op() {
+fn an_unblock_of_a_restored_block_holds_when_a_later_blob_has_the_block_again() {
     let mut r = searching("rm-noop", 716);
     replace(&mut r, &first(), NOW);
     unblock(&mut r, 21, NOW + 1);
     let ops: i64 = r.store.conn().query_row("SELECT count(*) FROM sync_lww WHERE kind IN (5, 6)", [], |x| x.get(0)).unwrap();
-    assert_eq!(ops, 0);
+    assert_eq!(ops, 3, "the two blocks came as ops, and the unblock names one of them");
     // two blobs without it, then one that has it again
     replace(&mut r, &Says { seq: 11, blocks: vec![20], ..first() }, NOW + 2);
     replace(&mut r, &Says { seq: 12, ..first() }, NOW + 3);
@@ -529,7 +542,7 @@ fn a_restart_keeps_the_search_and_the_base() {
     users_changes_hold(&r, "after a restart");
     assert_eq!(holds(&r.store).nick(3).as_deref(), Some("new"));
     // the end
-    restore::end_search(&mut r.store, NOW + 3).unwrap();
+    restore::end_search(&mut r.store, NOW + 3, &mut r.rng).unwrap();
     assert!(restore::state(&r.store).unwrap().is_none());
     let b = blob(&Says { seq: 12, ..second() }, &mut r.rng);
     assert!(account::replace_restore_v2(&mut r.store, &r.account, None, &b, NOW + 4, &mut r.rng).is_err(), "the search is over");
@@ -550,7 +563,7 @@ fn a_deadline_is_never_further_away_than_a_whole_search() {
     let mut r = reopened(r);
     assert_eq!(restore::state(&r.store).unwrap().unwrap().deadline_ms, back + whole, "and it is written");
     assert_eq!(restore::deadline(&mut r.store, back + 60_000).unwrap(), Some(back + whole), "not moved again");
-    restore::end_search(&mut r.store, back).unwrap();
+    restore::end_search(&mut r.store, back, &mut r.rng).unwrap();
     assert_eq!(restore::deadline(&mut r.store, back).unwrap(), None);
 }
 
@@ -689,7 +702,7 @@ fn a_second_restore_picks_the_restored_devices_post_over_the_lost_ones() {
                 .unwrap();
             unblock(&mut r, 9, NOW + 1);
         }
-        restore::end_search(&mut r.store, NOW + 1).unwrap();
+        restore::end_search(&mut r.store, NOW + 1, &mut r.rng).unwrap();
         let mine = next_post(&r);
         // both are found by a third device, in either order
         for turn in [[&lost, &mine], [&mine, &lost]] {
@@ -709,7 +722,7 @@ fn a_clock_far_ahead_does_not_push_the_counter_past_what_others_take() {
     let mut e = Node::new("rm-far-e", 750);
     let far = 1_000 * 400 * 365 * 86_400_000u64 / 1_000;
     let mut r = restored("rm-far-r", 751, &mut e, far);
-    restore::end_search(&mut r.store, far).unwrap();
+    restore::end_search(&mut r.store, far, &mut r.rng).unwrap();
     let c = syncstore::clock(r.store.conn()).unwrap().counter();
     assert_eq!(c, hp_wire::consts::SYNC_COUNTER_JUMP - 1);
 }

@@ -30,6 +30,7 @@ fn backup(contacts: usize, rng: &mut TestRng) -> AccountBackupV2 {
             aks: hp_identity::aks::generate(1, 1, 1, true, 3, rng).set,
             device_ids: vec![[1; 16], [2; 16]],
             reintro_secret: Some(hp_wire::SecretKey32::from_bytes([9; 32])),
+            unanswered: false,
         })
         .collect();
     AccountBackupV2 {
@@ -45,6 +46,7 @@ fn backup(contacts: usize, rng: &mut TestRng) -> AccountBackupV2 {
         settings: vec![],
         manifest_floor: 12,
         left_out: 0,
+        ops: vec![],
     }
 }
 

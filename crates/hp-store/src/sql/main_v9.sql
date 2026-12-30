@@ -13,7 +13,7 @@ CREATE TABLE sync_lww (              -- newest op applied per key (M5a §4.2)
   CHECK ((kind = 6) = (undoes IS NOT NULL)), CHECK (undoes IS NULL OR length(undoes) = 24),
   CHECK ((kind = 5) = (blocked_ms IS NOT NULL)), CHECK ((kind = 5) = (source IS NOT NULL)), CHECK (source IS NULL OR source IN (1, 2, 3)),
   CHECK (kind NOT IN (5, 6) OR length(key) = 56),   -- a Block's own op id, or the Block an Unblock names, after the account
-  CHECK ((kind IN (5, 23, 24, 26, 27, 28, 29, 31)) = (body_sealed IS NOT NULL)), CHECK ((kind = 24) = (stored_ms IS NOT NULL)),
+  CHECK ((kind IN (5, 23, 24, 26, 27, 29, 31)) = (body_sealed IS NOT NULL)), CHECK ((kind = 24) = (stored_ms IS NOT NULL)),
   CHECK (kind BETWEEN 1 AND 20 OR kind BETWEEN 23 AND 39));
 DROP TABLE sync_pending;
 CREATE TABLE sync_pending (          -- M5a §4.4: an op that has not yet left for an own device; no op bytes
@@ -25,11 +25,3 @@ CREATE TABLE sync_pending (          -- M5a §4.4: an op that has not yet left f
 ALTER TABLE contact ADD COLUMN unanswered INTEGER NOT NULL DEFAULT 0 CHECK (unanswered IN (0, 1));
 -- a personal link's secret for the word in each copy (M5c §3.1). row_key = u64(invite_id), as its seed's; goes with it
 ALTER TABLE invite ADD COLUMN key_secret_sealed BLOB CHECK (key_secret_sealed IS NULL OR kind = 2);
-CREATE TABLE clock_latest (          -- layouts §4: the latest time that this device's clock has ever shown
-  id INTEGER PRIMARY KEY CHECK (id = 1), latest_ms INTEGER NOT NULL,
-  fallen INTEGER NOT NULL DEFAULT 0 CHECK (fallen IN (0, 1)),   -- the clock fell below it and is not confirmed since
-  ver INTEGER NOT NULL DEFAULT 1);
-CREATE TABLE clock_word (            -- what an old friend's messages said of this clock, by this clock
-  account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
-  agreed_ms INTEGER, ahead_ms INTEGER,   -- when one last was dated within PREKEY_FUTURE_SKEW of it, and further ahead
-  ver INTEGER NOT NULL DEFAULT 1, CHECK (agreed_ms IS NOT NULL OR ahead_ms IS NOT NULL));

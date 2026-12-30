@@ -268,7 +268,7 @@ fn scenario(name: &str, seed: u64) -> Scenario {
     assert_eq!(link_view(&t.s.store, &ld.1).map(|v| (v.0, v.1)), Some((1, true)), "S holds D's link and its seed");
     let d_before = waiting_ops(&t.d.store, &ed);
     let kinds: Vec<u8> = d_before.iter().map(|o| o.body.kind()).collect();
-    assert_eq!(kinds, vec![sync_kind::INVITE_CREATED, sync_kind::INVITE_CREATED, sync_kind::INVITE_PREKEY], "both links, the reusable one's prekey");
+    assert_eq!(kinds, vec![sync_kind::INVITE_CREATED, sync_kind::INVITE_CREATED, sync_kind::INVITE_PREKEY, sync_kind::LINK_SHARED], "both links, the reusable one's prekey and its first copy; the list behind it came from the others");
     // a stop, then D applies the manifest
     t.d.reopen();
     let own = t.e.account.account_id;
@@ -355,7 +355,7 @@ fn ds_link_at_the_revoker_ends_closed_without_its_seed_in_both_orders() {
         let (ed, dd) = (t.e.account.device.device_id, t.d.dev());
         let oe = own_e(t);
         let after = waiting_ops(&t.d.store, &ed);
-        assert!(after.iter().all(|o| o.body.kind() == sync_kind::INVITE_REVOKED), "only removals left to send");
+        assert!(after.iter().all(|o| [sync_kind::INVITE_REVOKED, sync_kind::LINK_SHARED].contains(&o.body.kind())), "only removals left to send, and that there was a copy");
         let (first, second) = if created_first { (&sc.d_before, &after) } else { (&after, &sc.d_before) };
         receive(&mut t.e.store, &oe, &t.hk, dd, first, T0 + 100);
         receive(&mut t.e.store, &oe, &t.hk, dd, second, T0 + 110);
@@ -366,12 +366,23 @@ fn ds_link_at_the_revoker_ends_closed_without_its_seed_in_both_orders() {
             assert_eq!(link_view(&t.e.store, &tag), want, "closed or never stored, no seed (created first: {created_first})");
             assert!(!open_tags(&t.e.store).contains(&tag));
         }
-        // E learns S's link only as revoked; the digests agree
+        // E learns S's link only as revoked, and that there was a copy of it; the digests agree
         let mut ls_ops = vec![syncstore::rebuild(&t.d.store, sync_kind::INVITE_REVOKED, &sc.ls).unwrap().unwrap()];
         ls_ops.retain(|o| o.body.kind() == sync_kind::INVITE_REVOKED);
+        let copies: Vec<Vec<u8>> = {
+            let mut st = t.d.store.conn().prepare("SELECT key FROM sync_lww WHERE kind = ?1").unwrap();
+            st.query_map([sync_kind::LINK_SHARED], |r| r.get(0)).unwrap().map(|k| k.unwrap()).collect()
+        };
+        assert_eq!(copies.len(), 3, "S's, E's and its own");
+        ls_ops.extend(copies.iter().map(|k| syncstore::rebuild(&t.d.store, sync_kind::LINK_SHARED, k).unwrap().unwrap()));
+        // S and E each made up a list behind the link, and on both the one with the higher id stands
+        ls_ops.push(syncstore::rebuild(&t.d.store, sync_kind::DOOR_LIST, &[0]).unwrap().unwrap());
         receive(&mut t.e.store, &oe, &t.hk, dd, &ls_ops, T0 + 120);
         t.d.store.conn().execute("DELETE FROM sync_pending", []).unwrap();
-        assert_eq!(syncstore::digest(&t.e.store, &t.hk, &oe.account).unwrap(), syncstore::digest(&t.d.store, &t.hk, &oe.account).unwrap(), "created first: {created_first}");
+        let (on_e, on_d) = (syncstore::digest(&t.e.store, &t.hk, &oe.account).unwrap(), syncstore::digest(&t.d.store, &t.hk, &oe.account).unwrap());
+        for k in hp_wire::sync::DIGEST_KINDS {
+            assert_eq!(on_e.get(k), on_d.get(k), "kind {k}, created first: {created_first}");
+        }
     }
 }
 
@@ -388,7 +399,7 @@ fn an_invite_op_whose_maker_is_revoked_is_stored_revoked_without_its_seeds() {
     let (s_iid, _) = account::create_invite(&mut t.s.store, &t.s.account, InviteKind::Reusable, opts, T0 + 10, &mut rng()).unwrap();
     let ls = tag_of(&t.s.store, s_iid);
     let s_ops = waiting_ops(&t.s.store, &ed);
-    assert_eq!(s_ops.iter().map(|o| o.body.kind()).collect::<Vec<_>>(), vec![sync_kind::INVITE_CREATED, sync_kind::INVITE_PREKEY]);
+    assert_eq!(s_ops.iter().map(|o| o.body.kind()).collect::<Vec<_>>(), vec![sync_kind::INVITE_CREATED, sync_kind::INVITE_PREKEY, sync_kind::LINK_SHARED, sync_kind::DOOR_LIST]);
     let (manifest, _) = revoke_s(&mut t, T0 + 20);
     // at E: re-sent by D, with S's ids
     let oe = own_e(&t);
@@ -430,7 +441,7 @@ fn a_revoked_makers_link_held_before_the_revocation_is_closed_and_stays_closed()
     let (s_iid, _) = account::create_invite(&mut t.s.store, &t.s.account, InviteKind::Reusable, opts, T0 + 10, &mut rng()).unwrap();
     let ls = tag_of(&t.s.store, s_iid);
     let s_ops = waiting_ops(&t.s.store, &ed);
-    assert_eq!(s_ops.iter().map(|o| o.body.kind()).collect::<Vec<_>>(), vec![sync_kind::INVITE_CREATED, sync_kind::INVITE_PREKEY]);
+    assert_eq!(s_ops.iter().map(|o| o.body.kind()).collect::<Vec<_>>(), vec![sync_kind::INVITE_CREATED, sync_kind::INVITE_PREKEY, sync_kind::LINK_SHARED, sync_kind::DOOR_LIST]);
     // the op first: E holds S's link open, with its seeds
     let oe = own_e(&t);
     let eff = receive(&mut t.e.store, &oe, &t.hk, sd, &s_ops, T0 + 20);

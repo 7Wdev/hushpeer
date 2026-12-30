@@ -229,6 +229,7 @@ fn the_piece_count_is_the_posts() {
                 aks: hp_wire::AddressKeySet::decode(&one.aks.encode().unwrap()).unwrap(),
                 device_ids: one.device_ids.clone(),
                 reintro_secret: None,
+                unanswered: false,
             });
         }
         let d = posting::digests_of(&b).unwrap();

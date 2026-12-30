@@ -11,6 +11,7 @@ use hp_identity::IdentityError;
 use hp_platform::NoAuth;
 use hp_wire::backup::{AccountBackupV2, BackupBlock, BackupContact, BackupInvitePrekey};
 use hp_wire::devrecord::{InviteRow, MailboxOwn, Setting, UserText};
+use hp_wire::sync::OpId;
 use hp_wire::{Invite, InviteKind, InviteSeed, SecretKey32};
 
 const SEED: [u8; 32] = [21; 32];
@@ -24,6 +25,7 @@ fn contact(n: u8, nick: &[u8], reintro: bool, rng: &mut hp_crypto::test_rng::Tes
         aks: hp_identity::aks::generate(3, 1, 100, true, 2, rng).set,
         device_ids: vec![[n; 16], [n + 1; 16]],
         reintro_secret: reintro.then(|| SecretKey32::from_bytes([n + 50; 32])),
+        unanswered: n == 3,
     }
 }
 
@@ -40,7 +42,7 @@ fn backup(floor: u64, rng: &mut hp_crypto::test_rng::TestRng) -> AccountBackupV2
         made_week: 2900,
         own_aks: hp_identity::aks::generate(5, 1, 200, true, 1, rng),
         contacts: vec![contact(1, b"Nick", true, rng), contact(3, b"", false, rng)],
-        blocks: vec![BackupBlock { account_id: [9; 32], blocked_ms: 55, source: 1 }],
+        blocks: vec![BackupBlock { id: OpId { counter: 6, device_id: [4; 16] }, account_id: [9; 32], blocked_ms: 55, source: 1, again: true, secret: SecretKey32::from_bytes([77; 32]) }],
         mailboxes: vec![mailbox(1, 2, 41), mailbox(3, 1, 43)],
         invites: vec![InviteRow {
             invite_tag: tag,
@@ -53,11 +55,13 @@ fn backup(floor: u64, rng: &mut hp_crypto::test_rng::TestRng) -> AccountBackupV2
             state: 1,
             min_work: hp_wire::consts::REQUEST_WORK_BASE,
             creator_device_id: [4; 16],
+            key_secret: Some(SecretKey32::from_bytes([78; 32])),
         }],
         invite_prekeys: vec![prekey(1, 61), prekey(2, 62)],
         settings: vec![Setting::ReadReceipts(false), Setting::DisappearDefault(3600)],
         manifest_floor: floor,
         left_out: 2,
+        ops: vec![],
     }
 }
 
@@ -131,7 +135,7 @@ fn a_v2_backup_restores_contacts_keys_mailboxes_invites_and_settings() {
     let id: i64 = r.store.conn().query_row("SELECT invite_id FROM invite", [], |x| x.get(0)).unwrap();
     assert_eq!(count(&r, "SELECT count(*) FROM invite_prekey"), 2);
     assert_eq!(account::invite_protection(&r.store, id).unwrap().1, hp_wire::consts::REQUEST_WORK_BASE);
-    let link = Invite { kind: InviteKind::Reusable, account_id: me, seed: InviteSeed::from_bytes(SEED), expiry: 0, nodes: vec![], hints: Default::default() };
+    let link = Invite { kind: InviteKind::Reusable, account_id: me, seed: InviteSeed::from_bytes(SEED), expiry: 0, word: None, nodes: vec![], hints: Default::default() };
     let opened = account::open_link_bundle(&link, &account::invite_bundle_sealed(&r.store, id).unwrap(), now).unwrap();
     assert_eq!(opened.bundle.device_id, r.account.device.device_id);
     assert_eq!(opened.bundle.prekey_id, 2);

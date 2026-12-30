@@ -3,7 +3,7 @@
 
 use hp_crypto::labels::{INVITE_BUNDLE, INVITE_DHT, INVITE_KNOCK, INVITE_ONION, INVITE_PSK, INVITE_PUNCH, INVITE_TAG, REQUEST_PUZZLE};
 use hp_crypto::{argon2id, derive_key, postage_mint_parallel, postage_verify, AikPublicKey, Argon2Profile, Ed25519PublicKey, RandomNonceAead, SecretBytes, XWingPublicKey, XwhPublicKey};
-use hp_wire::consts::{AEAD_TAG_LEN, INVITE_BUNDLE_LEN, POSTAGE_BITS_MSG, REQUEST_WORK_POSTAGE_BITS, XNONCE_LEN};
+use hp_wire::consts::{AEAD_TAG_LEN, POSTAGE_BITS_MSG, REQUEST_WORK_POSTAGE_BITS, XNONCE_LEN};
 use hp_wire::{ContactRequest, InviteBundle, InviteBundleSealed, InviteKind};
 use rand_core::CryptoRng;
 
@@ -54,17 +54,17 @@ fn copy(k: &SecretBytes<32>) -> SecretBytes<32> {
     SecretBytes::from_array(*k.expose_secret())
 }
 
-/// Seals a bundle under `bundle_key` (M1a §6.3).
+/// Seals a bundle under `bundle_key` (M1a §6.3). A personal link's is longer by its list of marks
+/// (M5c layouts §2).
 pub fn seal_bundle(bundle: &InviteBundle, bundle_key: &SecretBytes<32>, rng: &mut dyn CryptoRng) -> Result<Vec<u8>> {
     let plain = bundle.encode()?;
-    let mut out = vec![0u8; XNONCE_LEN + INVITE_BUNDLE_LEN + AEAD_TAG_LEN];
+    let mut out = vec![0u8; XNONCE_LEN + plain.len() + AEAD_TAG_LEN];
     RandomNonceAead::new(copy(bundle_key))
         .seal(rng, &InviteBundleSealed::AAD, &plain, &mut out)
         .map_err(|_| IdentityError::Corrupt("bundle seal"))?;
     let mut nonce = [0u8; XNONCE_LEN];
     nonce.copy_from_slice(&out[..XNONCE_LEN]);
-    let mut ciphertext = Box::new([0u8; INVITE_BUNDLE_LEN + AEAD_TAG_LEN]);
-    ciphertext.copy_from_slice(&out[XNONCE_LEN..]);
+    let ciphertext = out[XNONCE_LEN..].to_vec();
     Ok(InviteBundleSealed { nonce, ciphertext }.encode())
 }
 
@@ -77,10 +77,10 @@ pub struct OpenedBundle {
 /// Opens and validates a sealed bundle against the link it came from (M1a §6.3).
 pub fn open_bundle(sealed: &[u8], link_kind: InviteKind, link_account_id: &[u8; 32], link_expiry_min: u32, bundle_key: &SecretBytes<32>, now_ms: u64) -> Result<OpenedBundle> {
     let s = InviteBundleSealed::decode(sealed)?;
-    let mut buf = Vec::with_capacity(XNONCE_LEN + INVITE_BUNDLE_LEN + AEAD_TAG_LEN);
+    let mut buf = Vec::with_capacity(XNONCE_LEN + s.ciphertext.len());
     buf.extend_from_slice(&s.nonce);
     buf.extend_from_slice(&s.ciphertext[..]);
-    let mut plain = vec![0u8; INVITE_BUNDLE_LEN];
+    let mut plain = vec![0u8; s.ciphertext.len().checked_sub(AEAD_TAG_LEN).ok_or(IdentityError::Corrupt("bundle seal"))?];
     RandomNonceAead::new(copy(bundle_key))
         .open(&InviteBundleSealed::AAD, &buf, &mut plain)
         .map_err(|_| IdentityError::Corrupt("bundle seal"))?;

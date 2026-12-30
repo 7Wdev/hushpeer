@@ -520,9 +520,9 @@ mod tests {
         assert_eq!(run(&mut c, &MAIN[..9]).unwrap(), 9);
         let ok = |sql: &str| c.execute(sql, []).map(|_| ()).map_err(|e| format!("{sql}: {e}"));
         let lww = |kind: u8, key: &str, rest: &str, vals: &str| ok(&format!("INSERT OR REPLACE INTO sync_lww (kind, key, counter, device_id{rest}) VALUES ({kind}, {key}, 1, zeroblob(16){vals})"));
-        let whole = [5u8, 23, 24, 26, 27, 28, 29, 31];
+        let whole = [5u8, 23, 24, 26, 27, 29, 31];
         for kind in 0..=45u8 {
-            let known = matches!(kind, 1..=20 | 23..=39);
+            let known = matches!(kind, 1..=20 | 23..=39); // 28 and those from 30 on are free, but for 31
             let (rest, vals, key) = match kind {
                 5 => (", blocked_ms, source", ", 7, 3", "zeroblob(56)"),
                 6 => (", undoes", ", zeroblob(24)", "zeroblob(56)"),
@@ -545,11 +545,7 @@ mod tests {
         invite(1, "zeroblob(8)", "NULL").unwrap();
         invite(2, "x'0101010101010101'", "x'02'").unwrap();
         assert!(invite(1, "x'0202020202020202'", "x'02'").is_err(), "a one-time link has no copies");
-        ok("INSERT INTO clock_latest (id, latest_ms) VALUES (1, 5)").unwrap();
-        assert!(ok("INSERT INTO clock_latest (id, latest_ms) VALUES (2, 5)").is_err());
-        ok("INSERT INTO clock_word (account_id, agreed_ms) VALUES (zeroblob(32), 5)").unwrap();
-        assert!(ok("INSERT INTO clock_word (account_id) VALUES (zeroblob(32))").is_err());
-        for t in ["sync_lww", "sync_pending", "clock_latest", "clock_word"] {
+        for t in ["sync_lww", "sync_pending"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }

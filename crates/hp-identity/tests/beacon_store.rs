@@ -124,6 +124,7 @@ fn backup(n: &mut Node, floor: u64, epoch: u64) -> AccountBackupV2 {
         settings: vec![],
         manifest_floor: floor,
         left_out: 0,
+        ops: vec![],
     }
 }
 

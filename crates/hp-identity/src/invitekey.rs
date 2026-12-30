@@ -13,11 +13,12 @@
 
 use std::fmt;
 
-use hp_crypto::labels::{INVITE_KEY_MASK, INVITE_KEY_TAG};
+use hp_crypto::labels::{INVITE_KEY_LISTEN, INVITE_KEY_MASK, INVITE_KEY_TAG};
 use hp_crypto::{derive_key, keyed_hash, SecretBytes};
-use hp_wire::consts::{INVITE_KEY_LEN, INVITE_KEY_TAG_LEN};
+use hp_wire::consts::{INVITE_KEY_LEN, INVITE_KEY_TAG_LEN, KEY_TAGS, TAG_LEN};
 use rand_core::CryptoRng;
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use crate::door::Way;
 
@@ -74,6 +75,12 @@ impl InviteKey {
         }
     }
 
+    /// The tag to which whoever has this copy writes: one of [`listen_tags`], by the number's lowest
+    /// bits.
+    pub fn tag(&self, secret: &SecretBytes<32>) -> [u8; TAG_LEN] {
+        listen_tag(secret, (self.number % u32::from(KEY_TAGS)) as u8)
+    }
+
     /// The word for the link.
     pub fn word(&self, secret: &SecretBytes<32>) -> [u8; INVITE_KEY_LEN] {
         let kind: u32 = match self.kind {
@@ -107,6 +114,22 @@ impl InviteKey {
         };
         Some(Self { kind, number: v & ((1 << NUMBER_BITS) - 1) })
     }
+}
+
+/// The tags on which the user's devices listen for whoever comes by a copy of the link. The link
+/// names one of them and never says which: only the user's devices can work them out.
+pub fn listen_tags(secret: &SecretBytes<32>) -> [[u8; TAG_LEN]; KEY_TAGS as usize] {
+    core::array::from_fn(|i| listen_tag(secret, i as u8))
+}
+
+fn listen_tag(secret: &SecretBytes<32>, i: u8) -> [u8; TAG_LEN] {
+    let mut m = Zeroizing::new([0u8; 33]);
+    m[..32].copy_from_slice(secret.expose_secret());
+    m[32] = i;
+    let k: SecretBytes<32> = derive_key(&INVITE_KEY_LISTEN, &m[..]);
+    let mut t = [0u8; TAG_LEN];
+    t.copy_from_slice(&k.expose_secret()[..TAG_LEN]);
+    t
 }
 
 fn tag(secret: &SecretBytes<32>, plain: &[u8; PLAIN_LEN]) -> [u8; INVITE_KEY_TAG_LEN] {

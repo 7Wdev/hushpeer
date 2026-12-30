@@ -17,6 +17,7 @@ use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
 use crate::aks::{self, RotationState};
+pub use crate::blockstore::LinkCopy;
 use crate::error::{IdentityError, Result};
 use crate::invite::{check_postage, open_bundle, puzzle_verify, seal_bundle, InviteSecrets};
 use crate::keys::{AccountKeys, DeviceKeys};
@@ -933,7 +934,7 @@ fn load_seed(store: &Store, invite_id: i64) -> Result<SecretBytes<32>> {
     Ok(store.sealer().open_array::<32>("invite", "seed_sealed", &(invite_id as u64).to_be_bytes(), &s)?)
 }
 
-pub(crate) fn build_bundle(account: &Account, kind: InviteKind, prekey_id: u32, prekey_created_s: u64, prekey_pub: &[u8; XWH_PUBLIC_KEY_LEN], min_work: u8) -> InviteBundle {
+fn build_bundle(account: &Account, kind: InviteKind, prekey_id: u32, prekey_created_s: u64, prekey_pub: &[u8; XWH_PUBLIC_KEY_LEN], min_work: u8, marks: Option<hp_wire::MarkList>) -> InviteBundle {
     InviteBundle {
         kind,
         account_id: account.account_id,
@@ -948,10 +949,13 @@ pub(crate) fn build_bundle(account: &Account, kind: InviteKind, prekey_id: u32, 
         mbox_count: 0,
         mbox_first_epoch: 0,
         mbox_tags: Box::new([[[0u8; 8]; 5]; 8]),
+        marks,
     }
 }
 
-/// Creates an invite (M1a §6.1). Returns its local id and the link payload.
+/// Creates an invite (M1a §6.1). Returns its local id and the link payload. A reusable one is the
+/// user's personal link (M5c §3.1): the secret behind its copies is drawn with it, never from its
+/// seed, and what is returned is its first copy, for somebody. [`share_link`] makes the others.
 pub fn create_invite(store: &mut Store, account: &Account, kind: InviteKind, opts: InviteOptions<'_>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<(i64, Invite)> {
     // M5a §7.3: a label longer than `INVITE_LABEL_MAX` bytes is refused here, never cut later.
     if opts.label.is_some_and(|l| l.len() > hp_wire::consts::INVITE_LABEL_MAX) {
@@ -966,8 +970,7 @@ pub fn create_invite(store: &mut Store, account: &Account, kind: InviteKind, opt
     let min_work = if kind == InviteKind::Reusable { REQUEST_WORK_BASE } else { 0 };
     let pk_seed = SecretBytes::<32>::random(rng);
     let pk_pub = *XwhSecretKey::from_seed(copy32(&pk_seed)).public_key().as_bytes();
-    let bundle = build_bundle(account, kind, 1, secs(now_ms), &pk_pub, min_work);
-    let sealed_bundle = seal_bundle(&bundle, &sec.bundle_key, rng)?;
+    let key_secret = (kind == InviteKind::Reusable).then(|| SecretBytes::<32>::random(rng));
     let access_key = match (kind, opts.access_word) {
         (InviteKind::Reusable, Some(w)) => Some(lanes::access_key(&seed, w)?),
         (InviteKind::SingleUse, Some(_)) => return Err(IdentityError::InvalidInput("access word on a single-use invite")),
@@ -987,11 +990,15 @@ pub fn create_invite(store: &mut Store, account: &Account, kind: InviteKind, opt
     let mut pk_rk = rk.to_vec();
     pk_rk.extend_from_slice(&1u32.to_be_bytes());
     let pk_sealed = s.seal(rng, "invite_prekey", "seed_sealed", &pk_rk, pk_seed.expose_secret())?;
-    txn(store, |tx, sealer| {
+    let ks_sealed = match &key_secret {
+        Some(k) => Some(s.seal(rng, "invite", "key_secret_sealed", &rk, k.expose_secret())?),
+        None => None,
+    };
+    let word = txn(store, |tx, sealer| {
         tx.execute(
-            "INSERT INTO invite (invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, bundle_sealed) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10)",
-            params![invite_id, kind as i64, seed_sealed, &sec.invite_tag[..], ak_sealed, opts.label, now_ms as i64, expiry_min, min_work, sealed_bundle],
+            "INSERT INTO invite (invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, bundle_sealed, key_secret_sealed) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, x'', ?10)",
+            params![invite_id, kind as i64, seed_sealed, &sec.invite_tag[..], ak_sealed, opts.label, now_ms as i64, expiry_min, min_work, ks_sealed],
         )?;
         tx.execute(
             "INSERT INTO invite_prekey (invite_id, prekey_id, created_s, pub, seed_sealed) VALUES (?1, 1, ?2, ?3, ?4)",
@@ -1003,12 +1010,48 @@ pub fn create_invite(store: &mut Store, account: &Account, kind: InviteKind, opt
                 params![invite_id, FloodState::new(now_ms).ring_bytes(), (now_ms / 3_600_000) as i64, min_work],
             )?;
         }
+        reseal_bundle_in(tx, sealer, account, invite_id, now_ms, rng)?;
         // M5a §4.1: the other own devices get the link (opkinds)
         crate::syncstore::invite_made_in(tx, sealer, invite_id, now_ms)?;
-        Ok(())
+        match &key_secret {
+            Some(k) => crate::blockstore::copy_in(tx, sealer, rng, &sec.invite_tag, k, &LinkCopy::default(), now_ms).map(Some),
+            None => Ok(None),
+        }
     })?;
-    let link = Invite { kind, account_id: account.account_id, seed: InviteSeed::from_bytes(*seed.expose_secret()), expiry: expiry_min, nodes: vec![], hints: Default::default() };
+    let link = Invite { kind, account_id: account.account_id, seed: InviteSeed::from_bytes(*seed.expose_secret()), expiry: expiry_min, word, nodes: vec![], hints: Default::default() };
     Ok((invite_id, link))
+}
+
+/// A further copy of the personal link `invite_id` (M5c §3.1), with a key of its own. The own devices
+/// note what the user says of it, so that they can name the copy by which somebody came.
+pub fn share_link(store: &mut Store, account: &Account, invite_id: i64, copy: &LinkCopy, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Invite> {
+    let row: Option<(Vec<u8>, u32)> = store
+        .conn()
+        .query_row("SELECT invite_tag, expiry_min FROM invite WHERE invite_id = ?1 AND kind = 2 AND state = 1 AND length(seed_sealed) > 0", [invite_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((tag, expiry)) = row else { return Err(IdentityError::InviteNotOpen) };
+    let (seed, secret) = (load_seed(store, invite_id)?, key_secret(store, invite_id)?.ok_or(IdentityError::Corrupt("personal link without its secret"))?);
+    let tag: [u8; 8] = arr(&tag, "invite_tag")?;
+    let word = txn(store, |tx, sealer| crate::blockstore::copy_in(tx, sealer, rng, &tag, &secret, copy, now_ms))?;
+    Ok(Invite {
+        kind: InviteKind::Reusable,
+        account_id: account.account_id,
+        seed: InviteSeed::from_bytes(*seed.expose_secret()),
+        expiry,
+        word: Some(word),
+        nodes: vec![],
+        hints: Default::default(),
+    })
+}
+
+/// The secret behind the copies of a personal link; `None` for a one-time link, and for a link that
+/// is over.
+pub fn key_secret(store: &Store, invite_id: i64) -> Result<Option<SecretBytes<32>>> {
+    let s: Option<Vec<u8>> = store.conn().query_row("SELECT key_secret_sealed FROM invite WHERE invite_id = ?1", [invite_id], |r| r.get(0)).optional()?.flatten();
+    Ok(match s {
+        Some(s) => Some(store.sealer().open_array::<32>("invite", "key_secret_sealed", &(invite_id as u64).to_be_bytes(), &s)?),
+        None => None,
+    })
 }
 
 /// The stored sealed bundle of an invite (cached in M4; handed over directly in tests).
@@ -1016,27 +1059,61 @@ pub fn invite_bundle_sealed(store: &Store, invite_id: i64) -> Result<Vec<u8>> {
     Ok(store.conn().query_row("SELECT bundle_sealed FROM invite WHERE invite_id = ?1", [invite_id], |r| r.get(0))?)
 }
 
-/// Re-seals an invite's bundle with a new prekey and/or `min_work`.
-fn reseal_bundle(store: &mut Store, account: &Account, invite_id: i64, rng: &mut dyn CryptoRng) -> Result<()> {
-    let seed = load_seed(store, invite_id)?;
+/// Re-seals an invite's bundle with a new prekey, `min_work` or list of marks.
+fn reseal_bundle(store: &mut Store, account: &Account, invite_id: i64, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
+    txn(store, |tx, sealer| reseal_bundle_in(tx, sealer, account, invite_id, now_ms, rng))
+}
+
+/// [`reseal_bundle`] inside a transaction, from the invite's row, its newest prekey and, for a personal
+/// link, the list of marks that the own devices share. A device that made the link makes up a list if
+/// there is none yet; another one waits for it and takes one that nobody else sees meanwhile.
+pub(crate) fn reseal_bundle_in(tx: &Transaction<'_>, sealer: &ColumnSealer, account: &Account, invite_id: i64, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
+    let (kind, min_work, seed, made_here): (i64, u8, Vec<u8>, bool) =
+        tx.query_row("SELECT kind, min_work, seed_sealed, creator_device_id IS NULL FROM invite WHERE invite_id = ?1", [invite_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    let seed = sealer.open_array::<32>("invite", "seed_sealed", &(invite_id as u64).to_be_bytes(), &seed)?;
     let sec = InviteSecrets::derive(&seed);
-    let (kind, min_work): (i64, u8) = store.conn().query_row("SELECT kind, min_work FROM invite WHERE invite_id = ?1", [invite_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let kind = if kind == 1 { InviteKind::SingleUse } else { InviteKind::Reusable };
-    let (pid, created, pubk): (u32, i64, Vec<u8>) = store.conn().query_row(
+    let (kind, marks) = if kind == 1 {
+        (InviteKind::SingleUse, None)
+    } else {
+        let own = if made_here { crate::syncstore::OwnDevices::load_here(tx)? } else { None };
+        (InviteKind::Reusable, Some(crate::blockstore::mark_list_in(tx, sealer, rng, own.as_ref(), now_ms)?))
+    };
+    let (pid, created, pubk): (u32, i64, Vec<u8>) = tx.query_row(
         "SELECT prekey_id, created_s, pub FROM invite_prekey WHERE invite_id = ?1 ORDER BY prekey_id DESC LIMIT 1",
         [invite_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let b = build_bundle(account, kind, pid, created as u64, &arr(&pubk, "prekey pub")?, min_work);
+    let b = build_bundle(account, kind, pid, created as u64, &arr(&pubk, "prekey pub")?, min_work, marks);
     let sealed = seal_bundle(&b, &sec.bundle_key, rng)?;
-    txn(store, |tx, _| Ok(tx.execute("UPDATE invite SET bundle_sealed = ?1 WHERE invite_id = ?2", params![sealed, invite_id])?))?;
+    tx.execute("UPDATE invite SET bundle_sealed = ?1 WHERE invite_id = ?2", params![sealed, invite_id])?;
     Ok(())
+}
+
+/// Every open personal link that this device answers.
+const ANSWERED_LINKS: &str = "SELECT invite_id FROM invite WHERE kind = 2 AND state = 1 AND length(seed_sealed) > 0 AND EXISTS (SELECT 1 FROM invite_prekey p WHERE p.invite_id = invite.invite_id)";
+
+/// The list of marks changed, by an own device's op ([`crate::syncstore::Effect::DoorList`]): the
+/// bundles of the personal links are sealed again with it. How many.
+pub fn reseal_links(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<usize> {
+    txn(store, |tx, sealer| reseal_links_in(tx, sealer, account, now_ms, rng))
+}
+
+/// [`reseal_links`], inside a transaction.
+pub(crate) fn reseal_links_in(tx: &Transaction<'_>, sealer: &ColumnSealer, account: &Account, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<usize> {
+    let ids: Vec<i64> = {
+        let mut st = tx.prepare(ANSWERED_LINKS)?;
+        st.query_map([], |r| r.get(0))?.collect::<core::result::Result<_, _>>()?
+    };
+    for id in &ids {
+        reseal_bundle_in(tx, sealer, account, *id, now_ms, rng)?;
+    }
+    Ok(ids.len())
 }
 
 /// Seals a reusable invite's bundle again with this account (M5a §4.2, opkinds): one another own
 /// device made reaches this device without a bundle, and its prekeys come by their own ops. True
 /// if a bundle was sealed: an open reusable invite with a seed and a prekey held here.
-pub fn reseal_invite(store: &mut Store, account: &Account, invite_tag: &[u8; 8], rng: &mut dyn CryptoRng) -> Result<bool> {
+pub fn reseal_invite(store: &mut Store, account: &Account, invite_tag: &[u8; 8], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
     let id: Option<i64> = store
         .conn()
         .query_row(
@@ -1046,7 +1123,7 @@ pub fn reseal_invite(store: &mut Store, account: &Account, invite_tag: &[u8; 8],
         )
         .optional()?;
     let Some(id) = id else { return Ok(false) };
-    reseal_bundle(store, account, id, rng)?;
+    reseal_bundle(store, account, id, now_ms, rng)?;
     Ok(true)
 }
 
@@ -1137,7 +1214,7 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
                 crate::syncstore::invite_rotated_in(tx, sealer, invite_id, now_ms + ms_of(REUSABLE_PREKEY_GRACE), now_ms)?;
                 Ok(())
             })?;
-            reseal_bundle(store, account, invite_id, rng)?;
+            reseal_bundle(store, account, invite_id, now_ms, rng)?;
             rotated = true;
         }
     }
@@ -1650,7 +1727,7 @@ fn set_min_work(store: &mut Store, account: &Account, invite_id: i64, w: u8, now
         tx.execute("UPDATE invite SET min_work = ?1 WHERE invite_id = ?2", params![w, invite_id])?;
         Ok(())
     })?;
-    reseal_bundle(store, account, invite_id, rng)
+    reseal_bundle(store, account, invite_id, now_ms, rng)
 }
 
 /// Time passing for the flood detectors (§7.6): leaves protected mode after 72 quiet hours.
@@ -3631,6 +3708,12 @@ pub fn open_link_bundle(link: &Invite, sealed: &[u8], now_ms: u64) -> Result<cra
 pub fn invite_tags(store: &Store, invite_id: i64) -> Result<([u8; 8], [u8; 8])> {
     let seed = load_seed(store, invite_id)?;
     Ok((hp_crypto::invite_tag(&seed), lan_bundle_tag(&seed)))
+}
+
+/// Where whoever comes by a copy of the personal link `invite_id` writes to (M5c layouts §1); `None`
+/// for a one-time link.
+pub fn copy_tags(store: &Store, invite_id: i64) -> Result<Option<[[u8; 8]; hp_wire::consts::KEY_TAGS as usize]>> {
+    Ok(key_secret(store, invite_id)?.map(|s| crate::invitekey::listen_tags(&s)))
 }
 
 /// The keys of the cover for each of the two tags of [`invite_tags`] (M1b §6.7).

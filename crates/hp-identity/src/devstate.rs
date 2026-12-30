@@ -95,13 +95,15 @@ struct Order {
 }
 
 /// A kind's place in the table; `Padding` sits between `DeviceLabel` and `End`, `SyncGone`
-/// (kind 22) just after `SyncLww`, and `LinkedBy` (kind 23) just after `OwnManifest`.
+/// (kind 22) just after `SyncLww`, `Op` (kind 24) just after that, and `LinkedBy` (kind 23) just after
+/// `OwnManifest`.
 fn rank(kind: u8) -> u16 {
     match kind {
-        k::PADDING => u16::from(k::DEVICE_LABEL) * 2 + 1,
-        k::SYNC_GONE => u16::from(k::SYNC_LWW) * 2 + 1,
-        k::LINKED_BY => u16::from(k::OWN_MANIFEST) * 2 + 1,
-        _ => u16::from(kind) * 2,
+        k::PADDING => u16::from(k::DEVICE_LABEL) * 3 + 1,
+        k::SYNC_GONE => u16::from(k::SYNC_LWW) * 3 + 1,
+        k::OP => u16::from(k::SYNC_LWW) * 3 + 2,
+        k::LINKED_BY => u16::from(k::OWN_MANIFEST) * 3 + 1,
+        _ => u16::from(kind) * 3,
     }
 }
 
