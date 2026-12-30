@@ -1,10 +1,8 @@
 //! A group's operations (docs/spec/M5b-layouts.md §4): the log's bytes. What an operation may do and
 //! whose key it has is `hp-group`'s; here is what the bytes alone show.
 //!
-//! *Not here yet* (orch, issue #1, 8205272847): `SetRole` (5) and `TransferOwner` (11), which wait until
-//! the reference has tried the rule on whose key an admin or owner has (§4.3), and `CreateLink`,
-//! `RevokeLink` and `OpenDoor` (15 to 17), which belong to M5b-2. The decoder refuses them as unknown
-//! kinds.
+//! *Not here yet* (orch, issue #1, 8205272847): `CreateLink`, `RevokeLink` and `OpenDoor` (15 to 17),
+//! which belong to M5b-2. The decoder refuses them as unknown kinds.
 //!
 //! *`Debug` prints numbers alone: no id, hash or name.*
 
@@ -228,6 +226,21 @@ impl fmt::Debug for ByLink {
     }
 }
 
+/// The keys for operations of some devices: `(device_id, op_key_hash)`, up to 8, ascending, none twice.
+pub type DeviceKeys = Vec<([u8; DEVICE_ID_LEN], [u8; 32])>;
+
+/// What somebody becomes by a `SetRole`. The keys are those that the giver has heard from the target's
+/// devices, and take the place of every list before (§4.3).
+pub enum NewRole {
+    /// `keys` may be empty: then the lists before stay. The cut-offs are those of the target's devices.
+    Member { keys: DeviceKeys, cutoffs: Cutoffs },
+    /// `keys` names one device at least.
+    Admin { keys: DeviceKeys },
+}
+
+const ROLE_MEMBER: u8 = 1;
+const ROLE_ADMIN: u8 = 2;
+
 /// What an operation does.
 pub enum OpBody {
     /// The group's first operation; its hash is the `group_id`.
@@ -239,6 +252,7 @@ pub enum OpBody {
     Remove { account: [u8; ACCOUNT_ID_LEN], keeps_coming: bool, had_left: bool, cutoffs: Cutoffs },
     /// The cut-offs are those of the author's own devices.
     Leave { cutoffs: Cutoffs },
+    SetRole { account: [u8; ACCOUNT_ID_LEN], to: NewRole },
     /// `until_ms` 0 is without end. It's for the apps alone.
     Mute { account: [u8; ACCOUNT_ID_LEN], until_ms: u64, cutoffs: Cutoffs },
     /// Each device is heard again above its counter.
@@ -250,6 +264,9 @@ pub enum OpBody {
     /// At least one of the three. A picture of `Some(None)` takes it away.
     SetProfile { name: Option<GroupText>, description: Option<GroupText>, picture: Option<Option<Located>> },
     SetTimer { timer_s: u32 },
+    /// An offer of the group to `to`, whose devices `keys` names, one at least. `good_until_ms` is for
+    /// the app of the one who is asked. To the author themself it's a withdrawal (spec §6.6).
+    TransferOwner { to: [u8; ACCOUNT_ID_LEN], good_until_ms: u64, keys: DeviceKeys },
     /// The offer that is taken.
     Accept { offer: [u8; 32] },
     Devices(Devices),
@@ -270,8 +287,8 @@ pub struct Devices {
     /// Of the manifest whose version is in the header.
     pub manifest_hash: [u8; 32],
     pub manifest: Located,
-    /// `(device_id, op_key_hash)`, 1 to 8, ascending.
-    pub devices: Vec<([u8; DEVICE_ID_LEN], [u8; 32])>,
+    /// One at least.
+    pub devices: DeviceKeys,
     /// Up to 32, ascending, none of them in `devices`.
     pub revoked: Vec<[u8; DEVICE_ID_LEN]>,
 }
@@ -303,15 +320,44 @@ pub(crate) fn ascending<'a, const N: usize>(ids: impl Iterator<Item = &'a [u8; N
     Ok(())
 }
 
+/// `n (1) ‖ (device_id ‖ op_key_hash) × n`, at least `least`.
+fn check_keys(l: &DeviceKeys, least: usize, at: usize) -> Result<()> {
+    if l.len() < least || l.len() > usize::from(MANIFEST_MAX_DEVICES) {
+        return Err(oor(Field::DeviceCount, at));
+    }
+    ascending(l.iter().map(|(d, _)| d), Field::Device, at + 1, DEVICE_ID_LEN + 32)
+}
+
+pub(crate) fn put_keys(v: &mut Vec<u8>, l: &DeviceKeys, least: usize) -> Result<()> {
+    check_keys(l, least, v.len())?;
+    v.push(l.len() as u8);
+    for (d, k) in l {
+        v.extend_from_slice(d);
+        v.extend_from_slice(k);
+    }
+    Ok(())
+}
+
+pub(crate) fn get_keys(r: &mut Reader<'_>, least: usize) -> Result<DeviceKeys> {
+    let at = r.offset();
+    let n = r.u8()?;
+    if n > MANIFEST_MAX_DEVICES {
+        return Err(oor(Field::DeviceCount, at));
+    }
+    let mut l = Vec::with_capacity(usize::from(n));
+    for _ in 0..n {
+        l.push((*r.array()?, *r.array()?));
+    }
+    check_keys(&l, least, at)?;
+    Ok(l)
+}
+
 impl Devices {
+    /// What the list of keys doesn't show by itself; `at` is its offset.
     fn check(&self, at: usize) -> Result<()> {
-        if self.devices.is_empty() || self.devices.len() > usize::from(MANIFEST_MAX_DEVICES) {
-            return Err(oor(Field::DeviceCount, at));
-        }
         if self.revoked.len() > usize::from(MANIFEST_MAX_REVOKED) {
             return Err(oor(Field::RevokedCount, at));
         }
-        ascending(self.devices.iter().map(|(d, _)| d), Field::Device, at + 1, 48)?;
         let rev = at + 1 + 48 * self.devices.len() + 1;
         ascending(self.revoked.iter(), Field::Revoked, rev, DEVICE_ID_LEN)?;
         // as in a manifest (M0 §6.5): no all-zero id, and no device both there and gone
@@ -332,11 +378,7 @@ impl Devices {
         v.extend_from_slice(&self.manifest_hash);
         self.manifest.put(v, usize::MAX)?;
         self.check(v.len())?;
-        v.push(self.devices.len() as u8);
-        for (d, k) in &self.devices {
-            v.extend_from_slice(d);
-            v.extend_from_slice(k);
-        }
+        put_keys(v, &self.devices, 1)?;
         v.push(self.revoked.len() as u8);
         for d in &self.revoked {
             v.extend_from_slice(d);
@@ -349,14 +391,7 @@ impl Devices {
         let manifest_hash = *r.array()?;
         let manifest = Located::get(r, usize::MAX)?;
         let at = r.offset();
-        let n = r.u8()?;
-        if n > MANIFEST_MAX_DEVICES {
-            return Err(oor(Field::DeviceCount, at));
-        }
-        let mut devices = Vec::with_capacity(usize::from(n));
-        for _ in 0..n {
-            devices.push((*r.array()?, *r.array()?));
-        }
+        let devices = get_keys(r, 1)?;
         let m_at = r.offset();
         let m = r.u8()?;
         if m > MANIFEST_MAX_REVOKED {
@@ -398,11 +433,13 @@ impl OpBody {
             Self::Add { .. } => ADD,
             Self::Remove { .. } => REMOVE,
             Self::Leave { .. } => LEAVE,
+            Self::SetRole { .. } => SET_ROLE,
             Self::Mute { .. } => MUTE,
             Self::Unmute { .. } => UNMUTE,
             Self::SetPolicy { .. } => SET_POLICY,
             Self::SetProfile { .. } => SET_PROFILE,
             Self::SetTimer { .. } => SET_TIMER,
+            Self::TransferOwner { .. } => TRANSFER_OWNER,
             Self::Accept { .. } => ACCEPT,
             Self::Devices(_) => DEVICES,
             Self::RotateSecret { .. } => ROTATE_SECRET,
@@ -413,7 +450,7 @@ impl OpBody {
     fn about_oneself(&self, author: &[u8; ACCOUNT_ID_LEN]) -> bool {
         match self {
             Self::Add { people, .. } => people.iter().any(|p| p.account == *author),
-            Self::Remove { account, .. } | Self::Mute { account, .. } | Self::Unmute { account, .. } => account == author,
+            Self::Remove { account, .. } | Self::SetRole { account, .. } | Self::Mute { account, .. } | Self::Unmute { account, .. } => account == author,
             _ => false,
         }
     }
@@ -452,6 +489,20 @@ impl OpBody {
                 cutoffs.put(v, GROUP_CUT_MAX, false)?;
             }
             Self::Leave { cutoffs } => cutoffs.put(v, GROUP_CUT_MAX, false)?,
+            Self::SetRole { account, to } => {
+                v.extend_from_slice(account);
+                match to {
+                    NewRole::Member { keys, cutoffs } => {
+                        v.push(ROLE_MEMBER);
+                        put_keys(v, keys, 0)?;
+                        cutoffs.put(v, GROUP_CUT_MAX, false)?;
+                    }
+                    NewRole::Admin { keys } => {
+                        v.push(ROLE_ADMIN);
+                        put_keys(v, keys, 1)?;
+                    }
+                }
+            }
             Self::Mute { account, until_ms, cutoffs } => {
                 v.extend_from_slice(account);
                 v.extend_from_slice(&until_ms.to_be_bytes());
@@ -482,6 +533,11 @@ impl OpBody {
                 picture.as_ref().map_or(Ok(()), |p| put_picture(v, p))?;
             }
             Self::SetTimer { timer_s } => v.extend_from_slice(&timer(*timer_s, v.len())?.to_be_bytes()),
+            Self::TransferOwner { to, good_until_ms, keys } => {
+                v.extend_from_slice(to);
+                v.extend_from_slice(&good_until_ms.to_be_bytes());
+                put_keys(v, keys, 1)?;
+            }
             Self::Accept { offer } => v.extend_from_slice(offer),
             Self::Devices(d) => d.put(v)?,
             Self::RotateSecret { secret_hash, door_key_hash } => {
@@ -527,6 +583,16 @@ impl OpBody {
                 let flags = known(r, REMOVE_KEEPS_COMING | REMOVE_HAD_LEFT)?;
                 Self::Remove { account, keeps_coming: flags & REMOVE_KEEPS_COMING != 0, had_left: flags & REMOVE_HAD_LEFT != 0, cutoffs: Cutoffs::read(r, GROUP_CUT_MAX, false)? }
             }
+            SET_ROLE => {
+                let account = *r.array()?;
+                let at = r.offset();
+                let to = match r.u8()? {
+                    ROLE_MEMBER => NewRole::Member { keys: get_keys(r, 0)?, cutoffs: Cutoffs::read(r, GROUP_CUT_MAX, false)? },
+                    ROLE_ADMIN => NewRole::Admin { keys: get_keys(r, 1)? },
+                    _ => return Err(oor(Field::GroupValue, at)),
+                };
+                Self::SetRole { account, to }
+            }
             LEAVE => Self::Leave { cutoffs: Cutoffs::read(r, GROUP_CUT_MAX, false)? },
             MUTE => Self::Mute { account: *r.array()?, until_ms: r.u64()?, cutoffs: Cutoffs::read(r, GROUP_CUT_MAX, false)? },
             UNMUTE => Self::Unmute { account: *r.array()?, cutoffs: Cutoffs::read(r, GROUP_CUT_MAX, false)? },
@@ -566,6 +632,7 @@ impl OpBody {
                 let at = r.offset();
                 Self::SetTimer { timer_s: timer(r.u32()?, at)? }
             }
+            TRANSFER_OWNER => Self::TransferOwner { to: *r.array()?, good_until_ms: r.u64()?, keys: get_keys(r, 1)? },
             ACCEPT => Self::Accept { offer: *r.array()? },
             DEVICES => Self::Devices(Devices::get(r)?),
             ROTATE_SECRET => {

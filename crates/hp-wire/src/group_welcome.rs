@@ -13,7 +13,7 @@ use crate::codec::Reader;
 use crate::consts::{ACCOUNT_ID_LEN, DEVICE_ID_LEN, MANIFEST_MAX_DEVICES, OBJECT_REF_LEN};
 use crate::error::{ErrorKind, Field, Result, WireError};
 use crate::group::{flag, key, object_kind, oor, Located, GROUP_OBJECT_BYTES_MAX, LOCATED_MAX, NOTICE_ANCHORS_MAX};
-use crate::group_op::ascending;
+use crate::group_op::{ascending, get_keys, put_keys, DeviceKeys};
 use crate::group_records::{get_opt, put_opt};
 use crate::identity::SecretKey32;
 
@@ -50,8 +50,7 @@ pub struct Person {
     /// The account's manifest object, with two anchors at most. Whoever hasn't written a `Devices` yet
     /// may have none: an `Add` doesn't name it.
     pub manifest: Option<Located>,
-    /// `(device_id, op_key_hash)`, up to 8, ascending, none twice.
-    pub devices: Vec<([u8; DEVICE_ID_LEN], [u8; 32])>,
+    pub devices: DeviceKeys,
 }
 
 impl fmt::Debug for Person {
@@ -74,33 +73,14 @@ impl Person {
         v.extend_from_slice(&self.manifest_hash);
         v.push(u8::from(self.manifest.is_some()));
         self.manifest.as_ref().map_or(Ok(()), |m| m.put(v, NOTICE_ANCHORS_MAX))?;
-        if self.devices.len() > usize::from(MANIFEST_MAX_DEVICES) {
-            return Err(oor(Field::DeviceCount, v.len()));
-        }
-        ascending(self.devices.iter().map(|(d, _)| d), Field::Device, v.len() + 1, DEVICE_ID_LEN + 32)?;
-        v.push(self.devices.len() as u8);
-        for (d, k) in &self.devices {
-            v.extend_from_slice(d);
-            v.extend_from_slice(k);
-        }
-        Ok(())
+        put_keys(v, &self.devices, 0)
     }
 
     fn get(r: &mut Reader<'_>) -> Result<Self> {
         let (account, role, muted) = (*r.array()?, Role::get(r)?, flag(r)?);
         let (manifest_version, manifest_hash) = (r.u64()?, *r.array()?);
         let manifest = if flag(r)? { Some(Located::get(r, NOTICE_ANCHORS_MAX)?) } else { None };
-        let at = r.offset();
-        let n = r.u8()?;
-        if n > MANIFEST_MAX_DEVICES {
-            return Err(oor(Field::DeviceCount, at));
-        }
-        let mut devices = Vec::with_capacity(usize::from(n));
-        for _ in 0..n {
-            devices.push((*r.array()?, *r.array()?));
-        }
-        ascending(devices.iter().map(|(d, _)| d), Field::Device, at + 1, DEVICE_ID_LEN + 32)?;
-        Ok(Self { account, role, muted, manifest_version, manifest_hash, manifest, devices })
+        Ok(Self { account, role, muted, manifest_version, manifest_hash, manifest, devices: get_keys(r, 0)? })
     }
 }
 

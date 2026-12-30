@@ -1028,11 +1028,34 @@ pub struct GroupLinkMsg {
     pub body: GroupLinkBody,
 }
 
+/// The answer to an arc that was handed over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TookAnswer {
+    Took = 1,
+    /// It has the message, and serves nobody.
+    Paused = 2,
+    /// It can't open it.
+    CantOpen = 3,
+}
+
+impl TookAnswer {
+    fn get(r: &mut Reader<'_>) -> Result<Self> {
+        let at = r.offset();
+        match r.u8()? {
+            1 => Ok(Self::Took),
+            2 => Ok(Self::Paused),
+            3 => Ok(Self::CantOpen),
+            _ => Err(oor(Field::GroupValue, at)),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum GroupLinkBody {
-    /// "I take this arc", or not.
-    Took { envelope: [u8; 16], arc: Arc, yes: bool },
-    /// "I have served it", with the number of acks.
+    /// Whether the asked device takes this arc.
+    Took { envelope: [u8; 16], arc: Arc, answer: TookAnswer },
+    /// "I have served this", for each part of an arc as it's done, with the number of acks.
     Served { envelope: [u8; 16], arc: Arc, acks: u16 },
     /// 1 to `GROUP_LINK_ASK_MAX` objects by their hashes.
     AskObject(Vec<[u8; 32]>),
@@ -1075,10 +1098,10 @@ impl GroupLinkMsg {
         let mut v = vec![GROUP_LINK_VERSION];
         v.extend_from_slice(&self.group_ref);
         match &self.body {
-            GroupLinkBody::Took { envelope, arc, yes } => {
+            GroupLinkBody::Took { envelope, arc, answer } => {
                 v.extend_from_slice(envelope);
                 arc.put(&mut v);
-                v.push(u8::from(*yes));
+                v.push(*answer as u8);
             }
             GroupLinkBody::Served { envelope, arc, acks } => {
                 v.extend_from_slice(envelope);
@@ -1107,7 +1130,7 @@ impl GroupLinkMsg {
         }
         let group_ref = *r.array()?;
         let body = match msg_type {
-            link_type::TOOK => GroupLinkBody::Took { envelope: *r.array()?, arc: Arc::get(&mut r)?, yes: flag(&mut r)? },
+            link_type::TOOK => GroupLinkBody::Took { envelope: *r.array()?, arc: Arc::get(&mut r)?, answer: TookAnswer::get(&mut r)? },
             link_type::SERVED => GroupLinkBody::Served { envelope: *r.array()?, arc: Arc::get(&mut r)?, acks: r.u16()? },
             link_type::ASK_OBJECT => {
                 let at = r.offset();

@@ -363,7 +363,7 @@ fn objects_and_notices_are_golden_and_strict() {
 fn link_messages_are_golden_and_strict() {
     let arc = Arc { from: 1, to: 2 };
     for (name, body, len) in [
-        ("group_link_took", GroupLinkBody::Took { envelope: pat(0x71), arc, yes: true }, 9 + 21),
+        ("group_link_took", GroupLinkBody::Took { envelope: pat(0x71), arc, answer: TookAnswer::Took }, 9 + 21),
         ("group_link_served", GroupLinkBody::Served { envelope: pat(0x71), arc, acks: 300 }, 9 + 22),
         ("group_link_ask", GroupLinkBody::AskObject((0..8).map(pat).collect()), 9 + 1 + 256),
         ("group_link_object", GroupLinkBody::Object { object_hash: pat(0x72), piece: BackupPiece { index: 13, count: 14, data: vec![7; 40] } }, 9 + 32 + 3 + 40),
@@ -389,8 +389,10 @@ fn link_messages_are_golden_and_strict() {
     assert_eq!(kind(object(14, 15).encode()), oor(Field::BackupPiece));
     let v = with(&with(&object(13, 14).encode().unwrap(), 43, 15), 42, 14);
     assert_eq!(kind(GroupLinkMsg::decode(link_type::OBJECT, &v)), oor(Field::BackupPiece));
-    let took = GroupLinkMsg { group_ref: pat(0x70), body: GroupLinkBody::Took { envelope: pat(0x71), arc, yes: false } }.encode().unwrap();
-    assert_eq!(kind(GroupLinkMsg::decode(1, &with(&took, 29, 2))), oor(Field::GroupValue));
+    let took = GroupLinkMsg { group_ref: pat(0x70), body: GroupLinkBody::Took { envelope: pat(0x71), arc, answer: TookAnswer::CantOpen } }.encode().unwrap();
+    for b in [0, 4] {
+        assert_eq!(kind(GroupLinkMsg::decode(1, &with(&took, 29, b))), oor(Field::GroupValue));
+    }
     for n in [0, 9] {
         assert!(GroupLinkMsg { group_ref: [0; 8], body: GroupLinkBody::AskObject(vec![[0; 32]; n]) }.encode().is_err());
     }
@@ -401,7 +403,7 @@ fn link_messages_are_golden_and_strict() {
 #[test]
 fn a_link_message_goes_in_parts_and_comes_back() {
     let object = GroupLinkMsg { group_ref: pat(0x70), body: GroupLinkBody::Object { object_hash: pat(0x72), piece: BackupPiece { index: 0, count: 14, data: vec![7; BACKUP_PIECE_DATA_MAX] } } };
-    let took = GroupLinkMsg { group_ref: pat(0x70), body: GroupLinkBody::Took { envelope: pat(0x71), arc: Arc::default(), yes: true } };
+    let took = GroupLinkMsg { group_ref: pat(0x70), body: GroupLinkBody::Took { envelope: pat(0x71), arc: Arc::default(), answer: TookAnswer::Paused } };
     assert_eq!(object.encode().unwrap().len(), GROUP_LINK_MSG_MAX);
     let v = golden("group_link_part", &GroupLinkPart::split(&took, 0x0102, FRAME_M_CAP).unwrap()[0].encode().unwrap());
     assert_eq!(v[..9], [6, 1, 1, 2, 0, 0, 0, 1, 1]);
@@ -553,6 +555,10 @@ fn added(first: u8) -> Added {
     Added { account, manifest_version: 5, manifest_hash: pat(0x82), join_key_hash: pat(0x83) }
 }
 
+fn keys(n: usize) -> DeviceKeys {
+    (0..n).map(|i| (pat_id(i), pat(0x90 + i as u8))).collect()
+}
+
 fn devices(join: bool, n: usize, m: usize) -> Devices {
     let id = |i: usize| (1 + i as u128).to_be_bytes();
     Devices { with_join_key: join, manifest_hash: pat(0x84), manifest: located(0x85, 2), devices: (0..n).map(|i| (id(i), pat(0x90 + i as u8))).collect(), revoked: (0..m).map(|i| id(100 + i)).collect() }
@@ -569,6 +575,9 @@ fn bodies() -> Vec<(&'static str, OpBody, u8, usize)> {
         ("remove", OpBody::Remove { account: pat(0x8A), keeps_coming: false, had_left: false, cutoffs: cuts(2) }, 3, 74),
         ("remove_flags", OpBody::Remove { account: pat(0x8A), keeps_coming: true, had_left: true, cutoffs: cuts(40) }, 3, 42 + 640),
         ("leave", OpBody::Leave { cutoffs: cuts(2) }, 4, 41),
+        ("role_admin", OpBody::SetRole { account: pat(0x8A), to: NewRole::Admin { keys: keys(2) } }, 5, 130),
+        ("role_member", OpBody::SetRole { account: pat(0x8A), to: NewRole::Member { keys: vec![], cutoffs: cuts(2) } }, 5, 33 + 1 + 41),
+        ("role_member_keys", OpBody::SetRole { account: pat(0x8A), to: NewRole::Member { keys: keys(8), cutoffs: cuts(40) } }, 5, 33 + 385 + 649),
         ("mute", OpBody::Mute { account: pat(0x8A), until_ms: 1_764_000_000_000, cutoffs: cuts(2) }, 6, 81),
         ("unmute", OpBody::Unmute { account: pat(0x8A), cutoffs: cuts(0) }, 7, 41),
         ("policy_write", OpBody::SetPolicy { who_may_write: Some(Who::OwnerAndAdmins), who_may_add: None, cutoffs: cuts(3) }, 8, 13 + 48),
@@ -577,6 +586,7 @@ fn bodies() -> Vec<(&'static str, OpBody, u8, usize)> {
         ("profile_all", OpBody::SetProfile { name: Some(text("New name")), description: Some(text("")), picture: Some(Some(located(0x8B, 0))) }, 9, 1 + 9 + 2 + 1 + 66),
         ("profile_no_picture", OpBody::SetProfile { name: None, description: None, picture: Some(None) }, 9, 2),
         ("timer_off", OpBody::SetTimer { timer_s: 0 }, 10, 4),
+        ("transfer", OpBody::TransferOwner { to: pat(0x8A), good_until_ms: 1_764_000_000_000, keys: keys(2) }, 11, 137),
         ("accept", OpBody::Accept { offer: pat(0x8C) }, 12, 32),
         ("devices", OpBody::Devices(devices(false, 2, 0)), 13, 297),
         ("devices_join", OpBody::Devices(devices(true, 8, 32)), 13, 1 + 32 + 166 + 1 + 384 + 1 + 512),
@@ -666,7 +676,7 @@ fn an_operations_header_is_checked() {
     assert_eq!(refused(OpCore { parents: vec![[1; 32]], ..create() }), oor(Field::GroupParent));
     // what isn't settled or isn't known yet
     let at = v.len() - 3 - 9;
-    for k in [0u8, 5, 11, 15, 16, 17, 18, 255] {
+    for k in [0u8, 15, 16, 17, 18, 255] {
         let e = OpCore::decode(&with(&v, at, k)).unwrap_err();
         assert_eq!((e.kind, e.offset), (oor(Field::GroupOp), at), "kind {k}");
     }
@@ -674,7 +684,8 @@ fn an_operations_header_is_checked() {
     assert_eq!(kind(OpCore::decode(&with(&v, at + 2, 1))), ErrorKind::Truncated);
 }
 
-/// Nobody adds, removes, mutes or unmutes themself.
+/// Nobody adds, removes, mutes or unmutes themself, or gives themself a role. To offer oneself the group
+/// is how an offer is taken back.
 #[test]
 fn an_operation_about_its_author_is_refused() {
     let me = pat(0xA1);
@@ -685,10 +696,13 @@ fn an_operation_about_its_author_is_refused() {
         OpBody::Add { people, by_link: None },
         OpBody::Remove { account: me, keeps_coming: false, had_left: false, cutoffs: cuts(0) },
         OpBody::Mute { account: me, until_ms: 0, cutoffs: cuts(0) },
+        OpBody::SetRole { account: me, to: NewRole::Admin { keys: keys(1) } },
+        OpBody::SetRole { account: me, to: NewRole::Member { keys: vec![], cutoffs: cuts(0) } },
         OpBody::Unmute { account: me, cutoffs: cuts(0) },
     ] {
         assert_eq!(refused(core(body)), oor(Field::GroupSelf));
     }
+    assert!(core(OpBody::TransferOwner { to: me, good_until_ms: 0, keys: keys(1) }).encode().is_ok());
     // and the decoder: the author's id written over the target's
     let mut v = core(OpBody::Unmute { account: pat(0x8A), cutoffs: cuts(0) }).encode().unwrap();
     v[102 + 64..102 + 96].copy_from_slice(&pat::<32>(0xA1));
@@ -774,6 +788,34 @@ fn a_devices_list_is_checked_as_a_manifests() {
     assert_eq!((e.kind, e.offset), (oor(Field::Version), 82));
     assert_eq!(refused(OpCore { manifest_version: 0, ..core(OpBody::Devices(devices(false, 1, 0))) }), oor(Field::Version));
     assert!(OpCore { manifest_version: 0, ..core(leave()) }.encode().is_ok());
+}
+
+/// Power goes to keys that are named: one at least, in order, none twice.
+#[test]
+fn lists_of_keys_are_checked() {
+    let admin = |keys| core(OpBody::SetRole { account: pat(0x8A), to: NewRole::Admin { keys } });
+    let member = |keys| core(OpBody::SetRole { account: pat(0x8A), to: NewRole::Member { keys, cutoffs: cuts(0) } });
+    let offer = |keys| core(OpBody::TransferOwner { to: pat(0x8A), good_until_ms: 0, keys });
+    assert_eq!(refused(admin(vec![])), oor(Field::DeviceCount));
+    assert_eq!(refused(offer(vec![])), oor(Field::DeviceCount));
+    assert!(member(vec![]).encode().is_ok());
+    let (one, two) = (([1; 16], [1; 32]), ([2; 16], [2; 32]));
+    for f in [&admin as &dyn Fn(DeviceKeys) -> OpCore, &member, &offer] {
+        assert_eq!(refused(f((0..9).map(|i| ([i; 16], [i; 32])).collect())), oor(Field::DeviceCount));
+        assert_eq!(refused(f(vec![two, one])), ErrorKind::NotSorted(Field::Device));
+        assert_eq!(refused(f(vec![one, (one.0, two.1)])), ErrorKind::Duplicate(Field::Device), "two keys for one device");
+    }
+    // and by the decoder
+    let v = admin(keys(1)).encode().unwrap();
+    let b = 102 + 64;
+    for role in [0, 3] {
+        assert_eq!(kind(OpCore::decode(&with(&v, b + 32, role))), oor(Field::GroupValue));
+    }
+    let mut none = v[..b + 34].to_vec();
+    none[b + 33] = 0;
+    none[b - 2..b].copy_from_slice(&34u16.to_be_bytes());
+    assert_eq!(kind(OpCore::decode(&none)), oor(Field::DeviceCount));
+    assert_eq!(kind(OpCore::decode(&with(&v, b + 32, 1))), ErrorKind::Truncated, "a member's has cut-offs, too");
 }
 
 /// The largest there is: 250 members with 8 devices each, read-only from now on.
