@@ -38,6 +38,7 @@ use crate::relay::{self as relay_id, RelayIdentity};
 use crate::{knock, portmap, presence, HookSocket};
 use lookups::For;
 
+mod announce;
 mod bound;
 mod beacon;
 mod choice;
@@ -1013,6 +1014,7 @@ struct Actor<D: DhtApi> {
     served_announced_ms: u64,
     announced: std::collections::BTreeSet<[u8; 20]>,
     served_changed: bool,
+    announcer: announce::Announcer,
     /// Anchor: the served tags as the router knows them.
     served_told: std::collections::BTreeSet<([u8; 8], u64)>,
     /// M4 §15.28: the invite punch.
@@ -1032,7 +1034,7 @@ impl<D: DhtApi> Actor<D> {
     fn new(cfg: NetConfig, dht: D, quic: (Arc<QuicNode>, Option<Arc<QuicNode>>, Vec<SocketAddrV6>, NodeId), links: ManagerHandle, events: mpsc::UnboundedSender<NetEvent>, port: u16, (itx, t0): (mpsc::UnboundedSender<Internal>, u64)) -> Self {
         let (quic, quic6, v6_addrs, node_key) = quic;
         let past = past::Past::new(cfg.past_anchors.clone(), now_ms());
-        Self { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), register_again: BTreeMap::new(), tags_refused: BTreeSet::new(), anchors_full: HashMap::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: HashMap::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), circuit_serial: 0, called: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), asked_tags: Vec::new(), collected_ms: 0, past, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), lookups: Default::default(), relays_found: Default::default(), relays_early: false, relay_peers: std::collections::HashSet::new(), kept: recovery::Kept::default(), passing: passing::Passing::default(), #[cfg(test)] said: Vec::new(), objects: beacon::Objects::default(), pieces_asked: std::collections::HashSet::new(), pieces_out: HashMap::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, announced: std::collections::BTreeSet::new(), served_changed: false, served_told: std::collections::BTreeSet::new(), ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false, bound_links: HashMap::new() }
+        Self { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), register_again: BTreeMap::new(), tags_refused: BTreeSet::new(), anchors_full: HashMap::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: HashMap::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), circuit_serial: 0, called: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), asked_tags: Vec::new(), collected_ms: 0, past, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), lookups: Default::default(), relays_found: Default::default(), relays_early: false, relay_peers: std::collections::HashSet::new(), kept: recovery::Kept::default(), passing: passing::Passing::default(), #[cfg(test)] said: Vec::new(), objects: beacon::Objects::default(), pieces_asked: std::collections::HashSet::new(), pieces_out: HashMap::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, announced: std::collections::BTreeSet::new(), served_changed: false, announcer: announce::Announcer::default(), served_told: std::collections::BTreeSet::new(), ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false, bound_links: HashMap::new() }
     }
 
     /// Spec §3.1: sends the routing table's nodes for the node cache (nothing if it is empty).
@@ -1890,6 +1892,8 @@ impl<D: DhtApi> Actor<D> {
                     !c.0.is_empty()
                 });
                 if gone {
+                    // what was still to be announced for it isn't any more
+                    self.served_changed = true;
                     self.tell_served();
                 }
                 return;
@@ -2547,45 +2551,43 @@ impl<D: DhtApi> Actor<D> {
             });
             self.cached.retain(|_, (_, until, _)| *until > now);
             if expired {
+                self.served_changed = true;
                 self.tell_served();
             }
             if self.cached.len() != cached_before {
                 self.reserved_changed();
             }
-            let all = now >= self.served_announced_ms + RELAY_ANNOUNCE.as_millis() as u64;
+            // a round waits for the one before
+            let all = now >= self.served_announced_ms + RELAY_ANNOUNCE.as_millis() as u64 && !self.announcer.round_runs();
             if self.served.is_empty() && self.kept.is_empty() {
                 self.announced.clear();
+                self.announcer.keep(|_| false);
             } else if std::mem::take(&mut self.served_changed) || all {
                 let linked: std::collections::HashSet<NodeId> = self.netlinks.values().map(|n| n.peer).collect();
                 // both, if some of a tag's clients are linked and some are not: a sender finds the
                 // anchor by the first, and a client that comes back finds what is held by the other
-                let now_served: std::collections::BTreeSet<[u8; 20]> = self
+                let now_served: BTreeMap<[u8; 20], NodeId> = self
                     .served
                     .iter()
                     .flat_map(|(t, c)| {
-                        let here = c.0.iter().any(|x| linked.contains(&x.key)).then(|| tagdir::tag_infohash(t));
-                        let away = c.0.iter().any(|x| !linked.contains(&x.key)).then(|| tagdir::held_infohash(t));
+                        let here = c.0.iter().find(|x| linked.contains(&x.key)).map(|x| (tagdir::tag_infohash(t), x.key));
+                        let away = c.0.iter().find(|x| !linked.contains(&x.key)).map(|x| (tagdir::held_infohash(t), x.key));
                         here.into_iter().chain(away)
                     })
                     // M5a §6.3: the owners' backups held here
-                    .chain(self.kept.infohashes())
+                    .chain(self.kept.infohashes().map(|ih| (ih, self.node_key)))
                     .collect();
                 // between two rounds only what is new: a client that registers would otherwise have
                 // every tag of the anchor announced again
+                self.announcer.keep(|ih| now_served.contains_key(ih));
+                self.announcer.add(now_served.iter().filter(|(ih, _)| !self.announced.contains(*ih)).map(|(ih, client)| (*ih, *client)));
                 if all {
                     self.served_announced_ms = now;
-                    self.announced.clear();
+                    self.announcer.round(now_served.keys().copied());
                 }
-                let ihs: Vec<[u8; 20]> = now_served.difference(&self.announced).copied().collect();
-                self.announced = now_served;
-                let dht = self.dht.clone();
-                let port = self.mapped;
-                tokio::spawn(async move {
-                    for ih in ihs {
-                        let _ = dht.announce(ih, port).await;
-                    }
-                });
+                self.announced = now_served.into_keys().collect();
             }
+            self.announcer.run(&self.dht, self.mapped);
         }
         self.visit_past(now);
         if !self.asked_tags.is_empty() && now >= self.collected_ms + COLLECT_EVERY.as_millis() as u64 {
