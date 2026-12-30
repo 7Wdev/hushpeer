@@ -84,6 +84,8 @@ pub struct Config {
     /// the spec doesn't say what happens then.* Without it the arc is cut into as many parts as there
     /// are devices believed on, and served whole if there are none.
     pub guess: bool,
+    /// `guess` asks how many a device believes on in the whole group, not in the arc that it cuts.
+    pub guess_in_group: bool,
     /// "Served" is said once those believed to be on are through, and not after the second round.
     /// *A proposal; the spec says "when it's through".*
     pub served_early: bool,
@@ -92,13 +94,43 @@ pub struct Config {
     pub lazy: f64,
     pub idle: f64,
     pub liar: bool,
+    /// How long an arc is good for (rule 5), in seconds.
+    pub arc_life: f64,
+    /// A device sends the same message to nobody twice, nor to whom it has it from (as `hp-group` does).
+    pub once: bool,
+    /// Who shares an arc over links keeps `GROUP_PARTS` devices of it at most for itself, and gives all
+    /// the rest away: each of those has a stamp of its own and needs no helper. *A proposal.*
+    pub own_little: bool,
+    /// "Served" is said for each part of an arc as it is done, those of others too, and only the rest
+    /// is shared out again.
+    pub by_part: bool,
+    /// Stamps that a device makes for one message that isn't its own. Then it stops, and says nothing.
+    pub cap_message: u32,
+    /// Stamps in a minute for all messages of others in this group. What is above waits as long as the
+    /// arc is good.
+    pub cap_minute: usize,
+    /// So many stamps in a minute more for each message of the group that came in it.
+    pub cap_minute_more: usize,
+    /// One member sends each message on to every device that is on, each time with nearly the whole ring.
+    pub cheat: bool,
+    /// `World::measure`: anybody who is on writes, drawn. Else it's device 0, the first member. With few
+    /// contacts that one has more of them than others: whoever joined was brought in by somebody.
+    pub any_writer: bool,
+    /// An anchor remembers where a tag led. Tags change daily, so that's for a day at most.
+    pub remember: bool,
+    /// Hours until one of a device's anchors is another one, on average.
+    pub anchor_life_h: f64,
     /// One device that is linked to the writer is idle and is given every arc that the writer shares.
     pub bad_contact: bool,
 }
 
 impl Config {
     pub fn new(members: usize, contacts: f64, stamp: f64) -> Self {
-        Self { members, per_member: 2, relays: 2_000, on: 1.0 / 3.0, belief: Belief::Wrong(0.1), contacts, linked: 0.7, stamp, dht: Timing::REAL, again: Again::Never, known: 0.0, away: false, guess: false, served_early: false, lazy: 0.0, idle: 0.0, liar: false, bad_contact: false }
+        Self { members, per_member: 2, relays: 2_000, on: 1.0 / 3.0, belief: Belief::Wrong(0.1), contacts, linked: 0.7, stamp, dht: Timing::REAL, again: Again::Never, known: 0.0, away: false, guess: false, guess_in_group: false, served_early: false, lazy: 0.0, idle: 0.0, liar: false, bad_contact: false, arc_life: ARC_LIFE, once: false, own_little: false, by_part: false, cap_message: u32::MAX, cap_minute: usize::MAX, cap_minute_more: 0, cheat: false, any_writer: true, remember: false, anchor_life_h: f64::INFINITY }
+    }
+    /// The rules as orch decided them on 2026-12-30 (issue #1, 8217466793), without the caps.
+    pub fn decided(members: usize, contacts: f64, stamp: f64) -> Self {
+        Self { again: Again::After(5.0), served_early: true, guess: true, guess_in_group: true, by_part: true, once: true, arc_life: 300.0, ..Self::new(members, contacts, stamp) }
     }
     fn parts(&self) -> usize {
         if self.stamp < 0.1 { 24 } else { 8 }
@@ -133,6 +165,32 @@ pub fn cut(arc: Option<Arc>, marks: &[u16], n: usize) -> Vec<Arc> {
     at.windows(2).map(|w| (w[0], w[1])).collect()
 }
 
+/// What is left of an arc without these parts of it.
+pub fn without(arc: Arc, parts: &[Arc]) -> Vec<Arc> {
+    let mut left = vec![arc];
+    for p in parts.iter().filter(|p| p.0 != p.1) {
+        left = left
+            .into_iter()
+            .flat_map(|a| {
+                // as places from the start of `a`
+                let (len, from) = (u32::from(a.1.wrapping_sub(a.0)), u32::from(p.0.wrapping_sub(a.0)));
+                let to = from + u32::from(p.1.wrapping_sub(p.0));
+                let mut v = vec![];
+                // `p` may begin before `a` does and end in it
+                let back = to.saturating_sub(1 << 16);
+                if from > back && back < len {
+                    v.push((back, from.min(len)));
+                }
+                if to < len {
+                    v.push((to, len));
+                }
+                v.into_iter().filter(|(x, y)| x < y).map(move |(x, y)| (a.0.wrapping_add(x as u16), a.0.wrapping_add(y as u16)))
+            })
+            .collect();
+    }
+    left
+}
+
 /// One thing that a relay saw.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Seen {
@@ -152,6 +210,8 @@ pub struct Outcome {
     pub on: Vec<bool>,
     pub writer: usize,
     pub stamps: Vec<u32>,
+    /// When a device made a stamp for a message that isn't its own.
+    pub made: Vec<(usize, f64)>,
     /// Bytes on each device's line for this message, up.
     pub up: Vec<u64>,
     /// Bytes at each relay, in and out, without the DHT's; and the lookups that it made.
@@ -206,6 +266,13 @@ pub struct World {
     sign: Vec<Vec<f64>>,
     clock: f64,
     messages: u64,
+    cheat: Option<usize>,
+    /// When a device made stamps for messages of others, in seconds of `clock`.
+    spent: Vec<VecDeque<f64>>,
+    /// When all messages come, in seconds of `clock`: for `Config::cap_minute_more`.
+    pub plan: Vec<f64>,
+    /// `Config::remember`: the relays that an anchor has found for a device's tag.
+    led: BTreeMap<(usize, usize), Vec<usize>>,
 }
 
 enum Ev {
@@ -219,6 +286,8 @@ enum Ev {
     Share { from: usize, to: usize, arc: Arc, share: usize },
     Took { share: usize },
     Served { share: usize },
+    /// `Config::by_part`: this much of the arc is served.
+    Part { share: usize, arc: Arc },
     ShareLate { share: usize },
     ServedLate { share: usize },
     Ack { n: usize },
@@ -250,6 +319,7 @@ struct Shared {
     task: usize,
     took: bool,
     done: bool,
+    parts: Vec<Arc>,
 }
 
 /// What a device has to do for one arc, and whom it tells when it's through.
@@ -258,6 +328,8 @@ struct Task {
     open: usize,
     tell: Option<usize>,
     told: bool,
+    /// The part of another task's arc that its device serves itself.
+    part: Option<(usize, Arc)>,
 }
 
 #[derive(Default)]
@@ -285,6 +357,8 @@ struct Run {
     place: Vec<u16>,
     /// Devices in the order of the ring.
     ring: Vec<usize>,
+    /// `Config::once`: whom a device has sent it to, or knows to have it.
+    has: Vec<Vec<bool>>,
     out: Outcome,
 }
 
@@ -370,7 +444,8 @@ impl World {
         {
             idle[b] = true;
         }
-        Self { g, seed, on, anchors, links, ids, access, lazy, idle, sign: vec![vec![f64::MIN; n]; n], clock: 0.0, messages: 0, cfg }
+        let cheat = if cfg.cheat { (1..n).find(|&d| on[d]) } else { None };
+        Self { g, seed, on, anchors, links, ids, access, lazy, idle, sign: vec![vec![f64::MIN; n]; n], clock: 0.0, messages: 0, cheat, spent: vec![VecDeque::new(); n], plan: vec![], led: BTreeMap::new(), cfg }
     }
 
     /// Runs the hour before it (`Belief::Signs`) and then one message of device 0.
@@ -384,7 +459,47 @@ impl World {
             }
         }
         self.clock = 3600.0;
-        self.message(0)
+        let live: Vec<usize> = (0..self.on.len()).filter(|&i| self.on[i] && Some(i) != self.cheat).collect();
+        let writer = if self.cfg.any_writer { live[self.g.below(live.len())] } else { 0 };
+        if self.cfg.bad_contact
+            && writer != 0
+            && let Some(&b) = self.links[writer].first()
+        {
+            self.idle[b] = true;
+        }
+        self.message(writer)
+    }
+
+    /// One message of device `writer` at `at` seconds. Messages come in the order of time.
+    pub fn message_at(&mut self, at: f64, writer: usize) -> Outcome {
+        if self.cfg.anchor_life_h.is_finite() {
+            let p = 1.0 - (-(at - self.clock) / 3600.0 / self.cfg.anchor_life_h).exp();
+            for d in 0..self.anchors.len() {
+                for i in 0..self.anchors[d].len() {
+                    if self.g.f() < p {
+                        let y = self.g.below(self.cfg.relays);
+                        if !self.anchors[d].contains(&y) {
+                            self.anchors[d][i] = y;
+                        }
+                    }
+                }
+            }
+        }
+        self.clock = at;
+        self.message(writer)
+    }
+    /// The member who sends everything on with nearly the whole ring.
+    pub fn cheat(&self) -> Option<usize> {
+        self.cheat
+    }
+    /// How many stamps for others' messages a device has made in the minute before `at`.
+    fn in_minute(&mut self, d: usize, at: f64) -> (usize, f64) {
+        let v = &mut self.spent[d];
+        while v.front().is_some_and(|t| *t <= self.clock - 60.0) {
+            v.pop_front();
+        }
+        let first = v.iter().copied().filter(|t| *t > at - 60.0 && *t <= at).fold(f64::INFINITY, f64::min);
+        (v.iter().filter(|t| **t > at - 60.0 && **t <= at).count(), first)
     }
 
     /// One-way seconds between a device and a relay, or two relays (`d` = `None`).
@@ -460,12 +575,13 @@ impl World {
             relay_links: BTreeMap::new(),
             place,
             ring,
+            has: vec![vec![false; if self.cfg.once { n } else { 0 }]; n],
             out: Outcome { got: vec![None; n], on: self.on.clone(), writer, stamps: vec![0; n], up: vec![0; n], believed, ..Default::default() },
         };
         r.out.got[writer] = Some(0.0);
         self.links_first(&mut r, writer, None);
         let t = r.tasks.len();
-        r.tasks.push(Task { who: writer, open: 0, tell: None, told: false });
+        r.tasks.push(Task { who: writer, open: 0, tell: None, told: false, part: None });
         self.hand(&mut r, writer, None, None, t);
         while let Some(Reverse((at, k))) = r.ev.pop() {
             r.now = at as f64 / 1e6;
@@ -490,15 +606,17 @@ impl World {
 
     /// Rule 2: device `who` serves an arc (`None`: the whole ring).
     fn hand(&mut self, r: &mut Run, who: usize, arc: Option<Arc>, from: Option<usize>, task: usize) {
-        if r.now > ARC_LIFE {
+        if r.now > self.cfg.arc_life {
             return self.through(r, task);
         }
         let writer = r.out.writer;
         let linked = self.links[who].clone();
-        let mine = |v: Vec<usize>| -> Vec<usize> { v.into_iter().filter(|&d| d != who && d != writer && !linked.contains(&d)).collect() };
+        let has = if self.cfg.once { r.has[who].clone() } else { vec![] };
+        let mine = |v: Vec<usize>| -> Vec<usize> { v.into_iter().filter(|&d| d != who && d != writer && !linked.contains(&d) && has.get(d) != Some(&true)).collect() };
         let all = r.within(arc);
         let mut rest = mine(all);
         let mut own = arc;
+        let mut own_task = task;
         // shared over the links first
         let mut q: Vec<usize> = linked.iter().copied().filter(|j| Some(*j) != from && !r.slow[who].contains(j)).collect();
         if !q.is_empty() && rest.len() as f64 * self.cfg.stamp > SHARE_FROM {
@@ -506,23 +624,39 @@ impl World {
                 let j = self.g.below(i + 1);
                 q.swap(i, j);
             }
-            q.truncate(rest.len() - 1);
+            q.truncate(rest.len().saturating_sub(1).max(1));
             let marks: Vec<u16> = rest.iter().map(|&d| r.place[d]).collect();
-            let mut arcs = cut(arc, &marks, q.len() + 1);
-            own = arcs.pop();
+            let few = self.cfg.parts().min(marks.len() / (q.len() + 1));
+            let at = marks[marks.len() - few.max(1)];
+            let start = arc.map_or(marks[0], |a| a.0);
+            let arcs = if self.cfg.own_little && at != start {
+                let rest: Vec<u16> = marks.iter().copied().take_while(|m| *m != at).collect();
+                own = Some((at, arc.map_or(start, |a| a.1)));
+                cut(Some((start, at)), &rest, q.len())
+            } else {
+                let mut arcs = cut(arc, &marks, q.len() + 1);
+                own = arcs.pop();
+                arcs
+            };
             rest = mine(r.within(own));
             let bad = linked.first().copied().filter(|b| self.cfg.bad_contact && who == writer && !r.slow[who].contains(b));
+            if let Some(o) = own.filter(|_| self.cfg.by_part) {
+                own_task = r.tasks.len();
+                r.tasks[task].open += 1;
+                r.tasks.push(Task { who, open: 0, tell: None, told: false, part: Some((task, o)) });
+            }
             for (i, a) in arcs.into_iter().enumerate() {
                 self.share(r, who, bad.unwrap_or(q[i]), a, task);
             }
         }
-        self.relay_part(r, who, own, rest, task);
+        self.relay_part(r, who, own, rest, own_task);
+        self.through(r, own_task);
         self.through(r, task);
     }
 
     fn share(&mut self, r: &mut Run, who: usize, to: usize, arc: Arc, task: usize) {
         let s = r.shared.len();
-        r.shared.push(Shared { who, to, arc, task, took: false, done: false });
+        r.shared.push(Shared { who, to, arc, task, took: false, done: false, parts: vec![] });
         r.tasks[task].open += 1;
         r.out.up[who] += DATAGRAM_B;
         let t = r.now + self.direct(who, to);
@@ -538,7 +672,7 @@ impl World {
         }
         let (on, off): (Vec<usize>, Vec<usize>) = rest.iter().partition(|&&d| self.believes(who, d));
         let parts = if self.on.len() <= PAIRWISE_MAX { usize::MAX } else { self.cfg.parts() };
-        let marks: &[usize] = if on.len() < self.cfg.parts() && self.cfg.guess { &rest } else { &on };
+        let marks: &[usize] = if self.guesses(who, on.len()) { &rest } else { &on };
         if rest.len() <= parts || marks.is_empty() {
             for d in on {
                 self.send(r, who, d, (None, vec![]), task, true);
@@ -554,15 +688,21 @@ impl World {
         }
     }
 
+    /// Whether a device with so many believed on in an arc cuts it by all devices, and draws helpers.
+    fn guesses(&self, who: usize, in_arc: usize) -> bool {
+        let few = |n: usize| n < self.cfg.parts();
+        self.cfg.guess && few(in_arc) && (!self.cfg.guess_in_group || few((0..self.on.len()).filter(|&d| d != who && self.believes(who, d)).count()))
+    }
+
     /// Gives an arc to a device in it that is believed on and wasn't tried; without one serves it.
     fn give(&mut self, r: &mut Run, who: usize, arc: Arc, tried: Vec<usize>, task: usize) {
         let linked = &self.links[who];
-        let rest: Vec<usize> = r.within(Some(arc)).into_iter().filter(|&d| d != who && d != r.out.writer && !linked.contains(&d)).collect();
+        let rest: Vec<usize> = r.within(Some(arc)).into_iter().filter(|&d| d != who && d != r.out.writer && !linked.contains(&d) && r.has[who].get(d) != Some(&true)).collect();
         let mut c: Vec<usize> = rest.iter().copied().filter(|&d| !tried.contains(&d) && self.believes(who, d)).collect();
-        if c.is_empty() && self.cfg.guess {
+        if c.is_empty() && self.guesses(who, 0) {
             c = rest.iter().copied().filter(|d| !tried.contains(d)).collect();
         }
-        if c.is_empty() || rest.len() == 1 || r.now > ARC_LIFE {
+        if c.is_empty() || rest.len() == 1 || r.now > self.cfg.arc_life {
             for d in rest {
                 if !tried.contains(&d) {
                     let on = self.believes(who, d);
@@ -576,6 +716,14 @@ impl World {
     }
 
     fn send(&mut self, r: &mut Run, who: usize, to: usize, (arc, tried): (Option<Arc>, Vec<usize>), task: usize, first: bool) {
+        if self.capped(r, who) {
+            // open for good, so that nobody hears "served"
+            r.tasks[task].open += 1;
+            return;
+        }
+        if let Some(h) = r.has[who].get_mut(to) {
+            *h = true;
+        }
         let n = r.sent.len();
         let counts = first || !self.cfg.served_early;
         r.sent.push(Sent { who, to, arc, tried, task, done: false, counts });
@@ -592,10 +740,21 @@ impl World {
         }
     }
 
+    /// It has made as many stamps for this message as it does for others.
+    fn capped(&self, r: &Run, who: usize) -> bool {
+        who != r.out.writer && r.out.stamps[who] >= self.cfg.cap_message
+    }
+
     /// The copy `n` has its stamp: from the device to its anchor, from there to the receiver.
     fn leave(&mut self, r: &mut Run, n: usize) {
         let (who, to, arc) = (r.sent[n].who, r.sent[n].to, r.sent[n].arc);
         r.out.stamps[who] += 1;
+        if who != r.out.writer {
+            r.out.made.push((who, r.now));
+            if self.cfg.cap_minute < usize::MAX {
+                self.spent[who].push_back(self.clock + r.now);
+            }
+        }
         r.out.up[who] += DATAGRAM_B;
         if arc.is_some() {
             r.at(r.now + HAND_WAIT, Ev::Late { n });
@@ -619,8 +778,12 @@ impl World {
         // the DHT
         let miss = self.cfg.dht.miss;
         let (mut found, mut asked) = (None, 0);
+        let known = self.led.get(&(x, to)).filter(|v| self.cfg.remember && v.iter().any(|y| self.anchors[to].contains(y))).cloned();
         let tries = if self.cfg.again == Again::Never { 1 } else { 3 };
         if self.cfg.known > 0.0 && self.g.f() < self.cfg.known {
+            found = Some(t);
+        }
+        if known.is_some() {
             found = Some(t);
         }
         while found.is_none() && asked < tries {
@@ -637,7 +800,16 @@ impl World {
             let back = t + self.hop(Some(who), x, 0);
             return r.at(back, Ev::Not { n });
         };
-        for y in self.anchors[to].clone() {
+        let mut relays = self.anchors[to].clone();
+        match known {
+            // it goes to those that it found then, and one that has gone since isn't there
+            Some(v) => relays.retain(|y| v.contains(y)),
+            None if self.cfg.remember => {
+                self.led.insert((x, to), relays.clone());
+            }
+            None => {}
+        }
+        for y in relays {
             // a link that is there, one that is being made, or a new one: the handshake, the hello
             let k = (x.min(y), x.max(y));
             let idle = LINK_IDLE_TIMEOUT.as_secs_f64();
@@ -680,12 +852,34 @@ impl World {
     }
 
     fn got(&mut self, r: &mut Run, d: usize, from: Option<usize>) {
+        if let Some(h) = from.and_then(|f| r.has[d].get_mut(f)) {
+            *h = true;
+        }
         if r.out.got[d].is_none() {
             r.out.got[d] = Some(r.now);
             self.links_first(r, d, from);
+            if self.cheat == Some(d) && d != r.out.writer {
+                self.send_to_all(r, d);
+            }
         }
         // the message itself is a sign of its writer
         self.sign[d][r.out.writer] = self.clock;
+    }
+
+    /// The cheat: a copy for everybody who is on, each with the whole ring but its own place. It makes
+    /// 100 stamps a second, and its relays don't hold it up.
+    fn send_to_all(&mut self, r: &mut Run, d: usize) {
+        let p = r.place[d];
+        let task = r.tasks.len();
+        r.tasks.push(Task { who: d, open: 0, tell: None, told: true, part: None });
+        let to: Vec<usize> = (0..self.on.len()).filter(|&i| i != d && i != r.out.writer && self.on[i]).collect();
+        for (i, to) in to.into_iter().enumerate() {
+            let n = r.sent.len();
+            let arc = Some((p.wrapping_add(1), p));
+            r.sent.push(Sent { who: d, to, arc, tried: vec![], task, done: false, counts: false });
+            let t = r.now + 0.01 * (i + 1) as f64 + self.hold() + 0.3;
+            r.at(t, Ev::Copy { who: d, to, arc, n });
+        }
     }
 
     /// A task with nothing open is through: whoever shared the arc hears "served".
@@ -693,11 +887,23 @@ impl World {
         let t = &mut r.tasks[task];
         if t.open == 0 && !t.told {
             t.told = true;
+            if let Some((up, arc)) = t.part {
+                self.part_done(r, up, arc);
+                return self.close(r, up);
+            }
             if let Some(share) = t.tell {
                 let (who, to) = (t.who, r.shared[share].who);
                 let at = r.now + self.direct(who, to);
                 r.at(at, Ev::Served { share });
             }
+        }
+    }
+
+    /// This much of a task's arc is served: whoever gave the arc hears it.
+    fn part_done(&mut self, r: &mut Run, task: usize, arc: Arc) {
+        if let Some(share) = r.tasks[task].tell.filter(|_| self.cfg.by_part) {
+            let at = r.now + self.direct(r.tasks[task].who, r.shared[share].who);
+            r.at(at, Ev::Part { share, arc });
         }
     }
 
@@ -709,6 +915,19 @@ impl World {
     fn on_event(&mut self, r: &mut Run, e: Ev) {
         match e {
             Ev::Stamped(d) => {
+                if d != r.out.writer {
+                    let at = self.clock + r.now;
+                    let (made, first) = if self.cfg.cap_minute < usize::MAX { self.in_minute(d, at) } else { (0, 0.0) };
+                    let wait = made >= self.cfg.cap_minute.saturating_add(self.cfg.cap_minute_more * self.plan.iter().filter(|t| **t > at - 60.0 && **t <= at).count());
+                    if self.capped(r, d) || wait && r.now + first + 60.0 - at > self.cfg.arc_life {
+                        // for good: nobody hears of it
+                        r.queue[d] = Queue::default();
+                        return;
+                    }
+                    if wait {
+                        return r.at(r.now + first + 60.001 - at, Ev::Stamped(d));
+                    }
+                }
                 let q = &mut r.queue[d];
                 if let Some(n) = q.first.pop_front().or_else(|| q.then.pop_front()) {
                     let more = !q.first.is_empty() || !q.then.is_empty();
@@ -747,12 +966,13 @@ impl World {
                     && !self.idle[to]
                 {
                     let t = r.tasks.len();
-                    r.tasks.push(Task { who: to, open: 0, tell: None, told: false });
+                    r.tasks.push(Task { who: to, open: 0, tell: None, told: false, part: None });
                     self.hand(r, to, Some(a), None, t);
                 }
             }
             Ev::Ack { n } => {
-                self.sign[r.sent[n].who][r.sent[n].to] = self.clock;
+                let (who, to) = (r.sent[n].who, r.sent[n].to);
+                self.sign[who][to] = self.clock;
                 r.sent[n].arc = None;
                 self.close_copy(r, n);
             }
@@ -773,15 +993,23 @@ impl World {
                     return;
                 }
                 let k = r.tasks.len();
-                r.tasks.push(Task { who: to, open: 0, tell: Some(share), told: false });
+                r.tasks.push(Task { who: to, open: 0, tell: Some(share), told: false, part: None });
                 self.hand(r, to, Some(arc), Some(from), k);
             }
             Ev::Took { share } => r.shared[share].took = true,
             Ev::Served { share } => {
                 if !r.shared[share].done {
                     r.shared[share].done = true;
-                    let task = r.shared[share].task;
+                    let (task, arc) = (r.shared[share].task, r.shared[share].arc);
+                    self.part_done(r, task, arc);
                     self.close(r, task);
+                }
+            }
+            Ev::Part { share, arc } => {
+                if !r.shared[share].done {
+                    r.shared[share].parts.push(arc);
+                    let task = r.shared[share].task;
+                    self.part_done(r, task, arc);
                 }
             }
             Ev::ShareLate { share } => {
@@ -818,7 +1046,9 @@ impl World {
         r.shared[share].done = true;
         let (who, to, arc, task) = (r.shared[share].who, r.shared[share].to, r.shared[share].arc, r.shared[share].task);
         r.slow[who].push(to);
-        self.hand(r, who, Some(arc), None, task);
+        for a in without(arc, &r.shared[share].parts.clone()) {
+            self.hand(r, who, Some(a), None, task);
+        }
         self.close(r, task);
     }
 }

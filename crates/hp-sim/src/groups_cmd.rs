@@ -1,4 +1,4 @@
-//! `hp-sim groups g1|g1b|g1c|g2|g3|g18|dht [--runs N]`: M5b's piece S. The report is `docs/reports/M5b-sim.md`.
+//! `hp-sim groups g1|g1b|g1c|g2|g3|g18|dht|decided|writers|few|cheat|lively|memory [--runs N]`: M5b's piece S. The report is `docs/reports/M5b-sim.md`.
 
 use hp_sim::groups::dht::{Net, Timing};
 use hp_sim::groups::load::{self, Queue};
@@ -46,10 +46,10 @@ fn g1_line(what: &str, c: &Config, runs: u64) -> Vec<Outcome> {
         median(r.iter().map(|o| o.until(0.5)).collect()),
         median(r.iter().map(|o| o.until(0.95)).collect()),
         quantile(r.iter().map(|o| o.until(0.95)).collect(), 0.95),
-        median(r.iter().map(|o| f64::from(o.stamps[0])).collect()),
+        median(r.iter().map(|o| f64::from(o.stamps[o.writer])).collect()),
         median(r.iter().map(|o| f64::from(o.stamps.iter().copied().max().unwrap_or(0))).collect()),
         mean(r.iter().map(|o| f64::from(o.stamps.iter().sum::<u32>()) / o.on.len() as f64)),
-        median(r.iter().map(|o| o.up[0] as f64 / 1000.0).collect()),
+        median(r.iter().map(|o| o.up[o.writer] as f64 / 1000.0).collect()),
     );
     r
 }
@@ -102,6 +102,211 @@ fn g1_belief(runs: u64) {
                 g1_line("  ... and relays that say 'away'", &c, runs);
             }
         }
+    }
+}
+
+/// Stamps for others that each device made which is on, without the writer and the cheat: the mean, the
+/// 95th percentile and the most.
+fn for_others(r: &[Outcome], cheat: bool) -> [f64; 3] {
+    let mut v: Vec<f64> = Vec::new();
+    for o in r {
+        let bad = if cheat { (1..o.on.len()).find(|&d| o.on[d]) } else { None };
+        v.extend((0..o.on.len()).filter(|&d| o.on[d] && d != o.writer && Some(d) != bad).map(|d| f64::from(o.stamps[d])));
+    }
+    [mean(v.iter().copied()), quantile(v.clone(), 0.95), quantile(v, 1.0)]
+}
+
+/// G1 and G3 again under the rules that orch decided (issue #1, 8217466793), with the cap for a message.
+fn decided(runs: u64) {
+    println!("The decided rules: G1, a quiet group and G3, {runs} runs.");
+    for cap in [u32::MAX, 96] {
+        println!("{}", if cap == 96 { "With at most 96 stamps for one message of somebody else:" } else { "Without a cap:" });
+        for (members, contacts) in [(5, 2.0), (5, 4.0), (30, 2.0), (30, 4.0), (250, 0.0), (250, 2.0), (250, 4.0)] {
+            for stamp in [S24, SLOW_2018] {
+                let mut c = Config::decided(members, contacts, stamp);
+                c.cap_message = cap;
+                g1_line("1 in 10 wrongly believed on", &c, runs);
+                if members < 250 {
+                    continue;
+                }
+                for hour in [0, 8, 40] {
+                    c.belief = Belief::Signs(hour);
+                    g1_line(&format!("{hour:2} messages in the hour before"), &c, runs);
+                }
+                c.belief = Belief::Wrong(0.1);
+                for (share, liar) in [(0.05, false), (0.05, true), (0.2, false), (0.2, true)] {
+                    (c.idle, c.liar) = (share, liar);
+                    g1_line(&format!("{:.0} % {}", 100.0 * share, if liar { "take arcs and lie" } else { "take arcs and do nothing" }), &c, runs);
+                }
+                if contacts > 0.0 {
+                    (c.idle, c.liar, c.bad_contact) = (0.0, false, true);
+                    g1_line("a contact takes every arc", &c, runs);
+                }
+            }
+        }
+    }
+}
+
+/// Does it matter who writes? The spec's rules at 6be4e738, and the decided ones.
+fn writers(runs: u64) {
+    println!("Device 0 writes, or anybody who is on, {runs} runs.");
+    for (members, contacts) in [(5, 2.0), (5, 4.0), (30, 2.0), (30, 4.0), (250, 0.0), (250, 2.0), (250, 4.0)] {
+        for stamp in [S24, SLOW_2018] {
+            for (rules, mut c) in [("before", Config { again: Again::After(5.0), ..Config::new(members, contacts, stamp) }), ("decided", Config::decided(members, contacts, stamp))] {
+                for any in [false, true] {
+                    c.any_writer = any;
+                    g1_line(&format!("{rules}: {}", if any { "anybody" } else { "device 0" }), &c, runs);
+                }
+                c.own_little = true;
+                g1_line(&format!("{rules}: anybody, own part little"), &c, runs);
+            }
+        }
+    }
+}
+
+/// Change 3 asks how many are believed on: in the arc that is cut, or in the whole group?
+fn few(runs: u64) {
+    println!("Fewer believed on than GROUP_PARTS, in the arc or in the group, {runs} runs.");
+    for (members, contacts) in [(30, 2.0), (30, 4.0), (250, 0.0), (250, 2.0), (250, 4.0)] {
+        for stamp in [S24, SLOW_2018] {
+            for (what, belief) in [("1 in 10 wrong", Belief::Wrong(0.1)), ("quiet", Belief::Signs(0)), ("8 messages", Belief::Signs(8)), ("40 messages", Belief::Signs(40))] {
+                for (rule, guess, group) in [("never", false, false), ("in the arc", true, false), ("in the group", true, true)] {
+                    let mut c = Config::decided(members, contacts, stamp);
+                    (c.belief, c.guess, c.guess_in_group) = (belief, guess, group);
+                    g1_line(&format!("{what}: {rule}"), &c, runs);
+                }
+            }
+        }
+    }
+}
+
+/// One member sends each message on to all, each time with nearly the whole ring (8217290501, point 1).
+fn cheat(runs: u64) {
+    println!("Arcs as a weapon: 250 members, {runs} runs. Stamps for others: of each device that is on, without the cheat.");
+    for (contacts, stamp) in [(0.0, S24), (0.0, SLOW_2018), (2.0, S24), (2.0, SLOW_2018), (4.0, S24), (4.0, SLOW_2018)] {
+        for hour in [None, Some(0)] {
+            for cap in [u32::MAX, 96, 48, 24] {
+                let mut line = format!("{contacts} contacts, {}, {} | cap {:>4} |", if stamp < 0.1 { "S24 " } else { "2018" }, if hour.is_some() { "quiet" } else { "busy " }, if cap == u32::MAX { "none".into() } else { cap.to_string() });
+                for bad in [false, true] {
+                    let mut c = Config::decided(250, contacts, stamp);
+                    if let Some(h) = hour {
+                        c.belief = Belief::Signs(h);
+                    }
+                    (c.cap_message, c.cheat) = (cap, bad);
+                    let r = seeds(runs, |s| World::new(c.clone(), s).measure());
+                    let [m, q, most] = for_others(&r, bad);
+                    let missed = 100.0 * r.iter().map(Outcome::missed).sum::<usize>() as f64 / r.iter().map(Outcome::live).sum::<usize>().max(1) as f64;
+                    line += &format!(" {} stamps mean {m:5.1}, p95 {q:4.0}, most {most:4.0}; 95 % after {:5.1} s, never {missed:.2} % |", if bad { "cheat: " } else { "honest:" }, median(r.iter().map(|o| o.until(0.95)).collect()));
+                }
+                println!("{line}");
+            }
+        }
+    }
+}
+
+/// A lively group, and a cap for all its messages in a minute.
+fn lively(runs: u64) {
+    println!("A lively group: 250 members, 2 min, {runs} runs, at most 96 stamps for one message. Stamps for others: of each device in its busiest minute.");
+    for rate in [5, 20, 60] {
+        for (cap, more) in [(usize::MAX, 0), (240, 0), (96, 4), (96, 8)] {
+            let mut line = format!("2 contacts, S24, {rate:2} messages a minute | {:>18} |", if cap == usize::MAX { "no cap".into() } else { format!("{cap} and {more} a message") });
+            for bad in [false, true] {
+                if bad && (cap == usize::MAX || rate > 20) {
+                    continue;
+                }
+                let mut c = Config::decided(250, 2.0, S24);
+                (c.cap_message, c.cap_minute, c.cap_minute_more, c.cheat) = (96, cap, more, bad);
+                let r = seeds(runs, |s| lively_group(&c, s, 2 * rate));
+                let most: Vec<f64> = r.iter().flat_map(|x| x.0.clone()).collect();
+                let until: Vec<f64> = r.iter().flat_map(|x| x.3.clone()).collect();
+                line += &format!(
+                    " {} median {:4.0}, p99 {:4.0}, most {:4.0}; 95 % after {:5.1} s (p95 {:5.1}), never {:.2} % |",
+                    if bad { "cheat: " } else { "honest:" },
+                    median(most.clone()),
+                    quantile(most.clone(), 0.99),
+                    quantile(most, 1.0),
+                    median(until.clone()),
+                    quantile(until, 0.95),
+                    100.0 * r.iter().map(|x| x.1).sum::<usize>() as f64 / r.iter().map(|x| x.2).sum::<usize>().max(1) as f64
+                );
+            }
+            println!("{line}");
+        }
+    }
+}
+
+/// `n` messages within 2 min, by members who are on and aren't the cheat. The stamps for others of each
+/// device in its busiest minute; devices that lack a message, and that should have it; and the seconds
+/// until 95 % have it. *Each message has the devices for itself:* stamps for two messages don't wait
+/// for each other, but count together.
+fn lively_group(c: &Config, seed: u64, n: usize) -> (Vec<f64>, usize, usize, Vec<f64>) {
+    let mut w = World::new(c.clone(), seed);
+    let live: Vec<usize> = (0..w.on.len()).filter(|&i| w.on[i] && Some(i) != w.cheat()).collect();
+    let mut g = hp_sim::model::Rng(seed ^ 0x11FE);
+    let mut at: Vec<f64> = (0..n).map(|_| 120.0 * g.f()).collect();
+    at.sort_by(f64::total_cmp);
+    w.plan = at.clone();
+    let mut made: Vec<Vec<f64>> = vec![vec![]; w.on.len()];
+    let mut o: Vec<Outcome> = Vec::new();
+    for t in at {
+        let m = w.message_at(t, live[g.below(live.len())]);
+        for (d, x) in &m.made {
+            made[*d].push(t + x);
+        }
+        o.push(m);
+    }
+    let busiest = |d: usize| {
+        let mut v = made[d].clone();
+        v.sort_by(f64::total_cmp);
+        let mut from = 0;
+        let mut most = 0;
+        for i in 0..v.len() {
+            while v[from] <= v[i] - 60.0 {
+                from += 1;
+            }
+            most = most.max(i + 1 - from);
+        }
+        most as f64
+    };
+    (live.iter().map(|&d| busiest(d)).collect(), o.iter().map(Outcome::missed).sum(), o.iter().map(Outcome::live).sum(), o.iter().map(|o| o.until(0.95)).collect())
+}
+
+/// An anchor that remembers for a day where a tag led, and anchors that change.
+fn memory(runs: u64) {
+    println!("An anchor that remembers where a tag led, {runs} groups, 20 messages in a day of 16 h, the decided rules.");
+    let q = Net::public(1, 0.2).mean(false, false, 200, 5)[2];
+    for (members, contacts) in [(5, 2.0), (30, 2.0), (250, 4.0)] {
+        for (remember, life) in [(false, f64::INFINITY), (true, f64::INFINITY), (true, 24.0), (true, 4.0), (true, 1.0)] {
+            let mut c = Config::decided(members, contacts, S24);
+            (c.remember, c.anchor_life_h) = (remember, life);
+            let mut line = format!("{members:3} members, {}, an anchor for {life:>3} h |", if remember { "remembers" } else { "forgets  " });
+            for n in [5, 20, 100] {
+                if n > 20 && members > 30 && runs > 20 {
+                    continue;
+                }
+                let r = seeds(runs, |s| {
+                    let (w, d) = see::day(&c, s, n);
+                    let asked: u32 = d.iter().flat_map(|(_, o)| o.lookups.values()).sum();
+                    let missed: usize = d.iter().map(|(_, o)| o.missed()).sum();
+                    let all: usize = d.iter().map(|(_, o)| o.live()).sum();
+                    (see::by_lookup(&w, &d, 0.01, q, 0.1, s).0, f64::from(asked) / n as f64, median(d.iter().map(|(_, o)| o.until(0.95)).collect()), missed as f64 / all.max(1) as f64)
+                });
+                line += &format!(
+                    " {n:3} messages: {:3.0} % in one heap, {:3.0} lookups a message, 95 % after {:4.1} s, never {:.2} % |",
+                    100.0 * mean(r.iter().map(|x| x.0)),
+                    mean(r.iter().map(|x| x.1)),
+                    median(r.iter().map(|x| x.2).collect()),
+                    100.0 * mean(r.iter().map(|x| x.3))
+                );
+            }
+            println!("{line}");
+        }
+    }
+    for s in [1.0, 5.0] {
+        let mut c = Config::decided(250, 4.0, S24);
+        c.again = Again::After(s);
+        let r = seeds(runs, |x| World::new(c.clone(), x).measure());
+        println!("Looked again after {s} s: {:.0} lookups for one message in a group of 250", mean(r.iter().map(|o| f64::from(o.lookups.values().sum::<u32>()))));
     }
 }
 
@@ -295,11 +500,17 @@ pub fn run(args: &[String]) {
         Some("g2") => g2(runs),
         Some("g3") => g3(runs),
         Some("g18") => g18(runs),
+        Some("decided") => decided(runs),
+        Some("writers") => writers(runs),
+        Some("few") => few(runs),
+        Some("cheat") => cheat(runs),
+        Some("lively") => lively(runs),
+        Some("memory") => memory(runs),
         Some("dht") => {
             dht();
         }
         _ => {
-            eprintln!("usage: hp-sim groups g1|g1b|g1c|g2|g3|g18|dht [--runs 200]");
+            eprintln!("usage: hp-sim groups g1|g1b|g1c|g2|g3|g18|dht|decided|writers|few|cheat|lively|memory [--runs 200]");
             std::process::exit(2);
         }
     }

@@ -7,7 +7,7 @@ use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
 use hp_route::{Input, Output, RouteEvent, RouteParams, Router, TagSource};
 use hp_sim::groups::dht::{Net, Timing};
 use hp_sim::groups::load::{places, until_found, Config as Load, Queue};
-use hp_sim::groups::pass::{cut, in_arc, Again, Belief, Config, Outcome, Seen, World, S24, SLOW_2018};
+use hp_sim::groups::pass::{cut, in_arc, without, Again, Belief, Config, Outcome, Seen, World, S24, SLOW_2018};
 use hp_sim::groups::quiet::{self, Pattern};
 use hp_sim::groups::see;
 use hp_sim::model::Rng as SimRng;
@@ -154,8 +154,8 @@ fn a_device_goes_to_its_own_anchor_only() {
 #[test]
 fn a_small_group_is_served_by_the_writer() {
     for o in run(&Config::new(12, 0.0, S24), 0..10) {
-        assert_eq!(o.stamps[0], 23);
-        assert!(o.stamps[1..].iter().all(|s| *s == 0));
+        assert_eq!(o.stamps[o.writer], 23);
+        assert!(o.stamps.iter().enumerate().all(|(d, s)| d == o.writer || *s == 0));
     }
 }
 
@@ -181,9 +181,10 @@ fn in_a_quiet_group_nobody_is_believed_to_be_on() {
     c.belief = Belief::Signs(0);
     let o = World::new(c.clone(), 1).measure();
     assert_eq!(o.believed, 0);
-    assert_eq!(o.stamps[0], 499);
+    assert_eq!(o.stamps[o.writer], 499);
     c.guess = true;
-    assert!(World::new(c, 1).measure().stamps[0] < 200);
+    let o = World::new(c, 1).measure();
+    assert!(o.stamps[o.writer] < 200);
 }
 
 /// After one message everybody believes one device to be on. The ring can't be cut by it alone.
@@ -255,4 +256,95 @@ fn heads_that_both_sides_answer_close_the_gap_sooner() {
     };
     let (as_is, cured) = (late(c), late(quiet::Config { both: true, aim: 0.8, ..c }));
     assert!(as_is > 0.3 && cured < 0.03, "{as_is} and {cured}");
+}
+
+/// What is left of an arc once parts of it are served: every place of it that no part has, once.
+#[test]
+fn what_is_left_of_an_arc() {
+    let mut g = SimRng(8);
+    for _ in 0..300 {
+        let mut draw = || (g.next_u64() as u16, g.next_u64() as u16);
+        let (arc, parts) = (draw(), [draw(), draw(), draw()]);
+        let left = without(arc, &parts);
+        for p in (0..=u16::MAX).step_by(7) {
+            let want = in_arc(arc, p) && !parts.iter().any(|a| in_arc(*a, p));
+            assert_eq!(left.iter().filter(|a| in_arc(**a, p)).count(), usize::from(want), "place {p} of {arc:?} without {parts:?}: {left:?}");
+        }
+    }
+}
+
+/// The rules as orch decided them: nobody is left out, and "served" for each part saves stamps when
+/// some take an arc and do nothing.
+#[test]
+fn the_decided_rules_leave_nobody_out() {
+    for (members, contacts, stamp, belief) in [(5, 2.0, S24, Belief::Wrong(0.1)), (30, 2.0, SLOW_2018, Belief::Wrong(0.3)), (250, 2.0, S24, Belief::Signs(0)), (250, 4.0, SLOW_2018, Belief::Wrong(0.1))] {
+        let mut c = Config::decided(members, contacts, stamp);
+        c.belief = belief;
+        c.dht.miss = 0.0;
+        for (s, o) in run(&c, 0..8).iter().enumerate() {
+            assert_eq!(o.missed(), 0, "{members} members, {contacts} contacts, seed {s}");
+        }
+    }
+    let stamps = |by_part| {
+        let mut c = Config::decided(250, 4.0, SLOW_2018);
+        (c.idle, c.by_part) = (0.05, by_part);
+        run(&c, 0..30).iter().map(|o| o.stamps.iter().sum::<u32>()).sum::<u32>()
+    };
+    let (parts, whole) = (stamps(true), stamps(false));
+    println!("stamps with \"served\" for each part {parts}, for the whole {whole}");
+    assert!(parts < whole);
+}
+
+/// Somebody sends a message on to all with nearly the whole ring each time. The cap holds the others'
+/// stamps, and an honest group doesn't meet it.
+#[test]
+fn a_cap_stops_arcs_as_a_weapon() {
+    let most = |cheat, cap| {
+        let mut c = Config::decided(250, 2.0, S24);
+        (c.cheat, c.cap_message) = (cheat, cap);
+        let r = run(&c, 0..6);
+        assert_eq!(r.iter().map(Outcome::missed).sum::<usize>(), 0);
+        let of_others = r.iter().flat_map(|o| o.stamps.iter().enumerate().filter(|(d, _)| *d != o.writer).map(|(_, s)| *s)).collect::<Vec<u32>>();
+        of_others.iter().sum::<u32>() / 6
+    };
+    let (honest, capped, free) = (most(false, 48), most(true, 48), most(true, u32::MAX));
+    println!("stamps for others in one message: honest {honest}, a cheat {free}, with the cap {capped}");
+    assert!(free > 20 * honest && capped < free / 2);
+}
+
+/// Stamps above the cap for a minute wait, and nothing is lost by it.
+#[test]
+fn what_is_above_the_cap_of_a_minute_waits() {
+    let mut c = Config::decided(250, 2.0, S24);
+    c.dht.miss = 0.0;
+    c.cap_minute = 30;
+    let mut w = World::new(c, 3);
+    let live: Vec<usize> = (0..500).filter(|&d| w.on[d]).collect();
+    let mut made = vec![vec![]; 500];
+    for (i, writer) in live.into_iter().take(8).enumerate() {
+        let at = 5.0 * i as f64;
+        let o = w.message_at(at, writer);
+        assert_eq!(o.missed(), 0);
+        for (d, t) in o.made {
+            made[d].push(at + t);
+        }
+    }
+    let most = made.iter().map(|v: &Vec<f64>| v.iter().map(|t| v.iter().filter(|x| **x > t - 60.0 && *x <= t).count()).max().unwrap_or(0)).max();
+    // a message that came later counts what the earlier ones will still make, but not the other way round
+    assert!(most <= Some(45), "{most:?}");
+}
+
+/// An anchor that remembers where a tag led asks less, and somebody with 1 in 100 of the DHT's nodes
+/// puts the group together all the same.
+#[test]
+fn an_anchor_that_remembers_hides_no_group() {
+    let day = |remember| {
+        let mut c = Config::decided(30, 2.0, S24);
+        c.remember = remember;
+        let (w, d) = see::day(&c, 2, 40);
+        (d.iter().flat_map(|(_, o)| o.lookups.values()).sum::<u32>(), see::by_lookup(&w, &d, 0.01, 150.0, 0.1, 2).0)
+    };
+    let ((asked, heap), (asked_less, heap_still)) = (day(false), day(true));
+    println!("{asked} lookups and {asked_less}; in one heap {heap:.2} and {heap_still:.2}");
+    assert!(asked_less < asked / 2 && heap > 0.9 && heap_still > 0.9);
 }

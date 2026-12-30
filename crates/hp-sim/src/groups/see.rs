@@ -16,7 +16,7 @@ pub fn day(cfg: &Config, seed: u64, n: usize) -> (World, Vec<(f64, Outcome)>) {
     let live: Vec<usize> = (0..w.on.len()).filter(|&i| w.on[i]).collect();
     let mut at: Vec<f64> = (0..n).map(|_| g.f() * DAY_S).collect();
     at.sort_by(f64::total_cmp);
-    let out = at.into_iter().map(|t| (t, w.message(live[g.below(live.len())]))).collect();
+    let out = at.into_iter().map(|t| (t, w.message_at(t, live[g.below(live.len())]))).collect();
     (w, out)
 }
 
