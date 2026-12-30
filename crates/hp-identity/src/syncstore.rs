@@ -507,10 +507,25 @@ fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], news: &mu
         }
         None if was && !st.blocks.is_empty() => {
             tx.execute("DELETE FROM blocklist WHERE account_id = ?1", [&account[..]])?;
+            forget_blocked_contact(tx, account)?;
             Ok(Some(Effect::Unblocked(*account)))
         }
         None => Ok(None),
     }
+}
+
+/// The ops of a contact that a block deleted go with the block's end: they stand for nothing any
+/// more. Else the account's next `ContactAdded` would never be made, since there is one already
+/// ([`contact_changed_in`]), and one that came here during the block, which kept its row without its
+/// effect, would look applied to the repair. Every own device does the same at the same op.
+fn forget_blocked_contact(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result<()> {
+    if tx.query_row("SELECT 1 FROM contact WHERE account_id = ?1", [&account[..]], |_| Ok(())).optional()?.is_none() {
+        tx.execute(
+            "DELETE FROM sync_lww WHERE kind IN (?1, ?2, ?3) AND substr(key, 1, 32) = ?4",
+            params![sync_kind::CONTACT_ADDED, sync_kind::CONTACT_PREKEY, sync_kind::CONTACT_UPDATE, &account[..]],
+        )?;
+    }
+    Ok(())
 }
 
 /// The rows `account::block` deletes but the sessions and their numbers, which the caller does (its

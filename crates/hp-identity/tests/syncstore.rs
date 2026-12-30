@@ -2555,3 +2555,39 @@ fn lead_2_a_contact_added_leaves_a_request_in_that_contacts_name_apart() {
     assert_eq!(s.proven.iter().map(|x| x.from).collect::<Vec<_>>(), [[0xF2; 32]]);
     assert_eq!((sessions_with(&p.n_store, &did, &dev), sessions_with(&p.n_store, &[0xF1; 32], &dev)), (1, 1));
 }
+
+/// Somebody who was blocked, unblocked and became a contact again on E is one on N as well: with
+/// every op delivered in its turn, and when N was away for all of it. In the second case the new
+/// `ContactAdded` comes before the `Unblock` (a lower kind), so it has no effect on N, and the repair
+/// has to bring it once more.
+#[test]
+fn a_contact_added_again_after_a_block_reaches_the_other_device() {
+    for away in [false, true] {
+        let mut p = linked(&format!("ss-c-again-{away}"), 1210);
+        let d = Node::new(&format!("ss-c-again-d-{away}"), 1215);
+        let did = d.account.account_id;
+        full_contact(&mut p.e.store, &d, T0 + 10, 1);
+        drain(&mut p, T0 + 20);
+        assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), Some(false));
+        syncstore::block_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &did, 1, T0 + 30, &mut rng()).unwrap();
+        if !away {
+            drain(&mut p, T0 + 40);
+            assert!(blocked(&p.n_store, &did));
+            assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), None);
+        }
+        syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &did, T0 + 50, &mut rng()).unwrap();
+        if !away {
+            drain(&mut p, T0 + 60);
+            assert!(!blocked(&p.n_store, &did));
+            same_digests(&p);
+        }
+        full_contact(&mut p.e.store, &d, T0 + 70, 2);
+        drain(&mut p, T0 + 80);
+        round(&mut p, T0 + 90);
+        assert!(!blocked(&p.n_store, &did) && !blocked(&p.e.store, &did));
+        assert_eq!(account::contact_state(&p.e.store, &did).unwrap(), Some(false), "a contact on E, away: {away}");
+        assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), Some(false), "and on N, away: {away}");
+        assert_eq!(contact_view(&p.n_store, &did), contact_view(&p.e.store, &did));
+        same_digests(&p);
+    }
+}
