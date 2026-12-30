@@ -80,7 +80,7 @@ pub mod state_kind {
     pub const CONTACT_MANIFEST: u8 = 6;
     pub const CONTACT_PREKEY: u8 = 7;
     pub const CONTACT_AKS: u8 = 8;
-    pub const BLOCK: u8 = 9;
+    // 9 was a block's row; since M5c a block comes whole, as its op
     pub const INVITE: u8 = 10;
     pub const INVITE_PREKEY: u8 = 11;
     pub const SETTING: u8 = 12;
@@ -99,6 +99,9 @@ pub mod state_kind {
     /// E's own device, the one that sends the stream (orch, issue #1, 7925413089): exactly once,
     /// right after `OwnManifest`; a device link only, never a backup (§7.3).
     pub const LINKED_BY: u8 = 23;
+    /// One sync op, whole (M5c layouts §6).
+    pub const OP: u8 = 24;
+    pub(super) const WAS_BLOCK: u8 = 9;
     /// A body of zero bytes, any length (the stream's 64 KiB steps).
     pub const PADDING: u8 = 0xFF;
 }
@@ -502,7 +505,7 @@ enum RecordList {
 impl RecordList {
     fn kind_ok(self, k: u8) -> bool {
         match self {
-            Self::State => (state_kind::ROOT_SEED..=state_kind::LINKED_BY).contains(&k) || k == state_kind::PADDING,
+            Self::State => ((state_kind::ROOT_SEED..=state_kind::OP).contains(&k) && k != state_kind::WAS_BLOCK) || k == state_kind::PADDING,
             Self::History => (history_kind::CONVERSATION..=history_kind::PARENT_EDGE).contains(&k),
         }
     }

@@ -22,7 +22,7 @@ use crate::consts::{
     INVITE_LABEL_MAX, MAILBOXES_MAX, PREKEY_RECORD_LEN, REACTION_EMOJI_MAX, SYNC_COUNTER_MAX, SYNC_KEY_HASH_LEN, SYNC_LWW_KEY_MAX, TAG_LEN,
 };
 use crate::devlink::{history_kind, state_kind, Record};
-use crate::sync::{sync_kind, OpId};
+use crate::sync::{sync_kind, OpId, SyncOp};
 use crate::error::{ErrorKind, Field, Result, WireError};
 use crate::identity::{AddressKeySet, OwnAddressKeySet, SecretKey32};
 use crate::manifest::{Manifest, PrekeyRecord};
@@ -132,6 +132,8 @@ pub struct ContactRow {
     pub added_ms: u64,
     /// §6.3; none for contacts made before migration 8.
     pub reintro_secret: Option<SecretKey32>,
+    /// They came in by the user's link and the user hasn't answered yet (M5c layouts §6).
+    pub unanswered: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,6 +147,7 @@ const CONTACT_FLAG_VERIFIED: u8 = 1;
 const CONTACT_FLAG_PROVISIONAL: u8 = 2;
 const CONTACT_FLAG_ORIGIN: u8 = 4;
 const CONTACT_FLAG_REINTRO: u8 = 8;
+const CONTACT_FLAG_UNANSWERED: u8 = 16;
 /// `ContactRow`'s body length.
 pub const CONTACT_ROW_LEN: usize = ACCOUNT_ID_LEN + 2 * (1 + DISPLAY_NAME_MAX) + 1 + 8 + DEVICE_ID_LEN + 16 + TAG_LEN + 8 + 32;
 
@@ -157,7 +160,8 @@ impl ContactRow {
         let flags = bit(self.verified, CONTACT_FLAG_VERIFIED)
             | bit(self.provisional.is_some(), CONTACT_FLAG_PROVISIONAL)
             | bit(self.origin_invite_tag.is_some(), CONTACT_FLAG_ORIGIN)
-            | bit(self.reintro_secret.is_some(), CONTACT_FLAG_REINTRO);
+            | bit(self.reintro_secret.is_some(), CONTACT_FLAG_REINTRO)
+            | bit(self.unanswered, CONTACT_FLAG_UNANSWERED);
         v.push(flags);
         match &self.provisional {
             Some(p) => {
@@ -185,7 +189,7 @@ impl ContactRow {
         let nickname = read_padded(r, DISPLAY_NAME_MAX, Field::Name)?;
         let f_at = r.offset();
         let flags = r.u8()?;
-        if flags & !(CONTACT_FLAG_VERIFIED | CONTACT_FLAG_PROVISIONAL | CONTACT_FLAG_ORIGIN | CONTACT_FLAG_REINTRO) != 0 {
+        if flags & !(CONTACT_FLAG_VERIFIED | CONTACT_FLAG_PROVISIONAL | CONTACT_FLAG_ORIGIN | CONTACT_FLAG_REINTRO | CONTACT_FLAG_UNANSWERED) != 0 {
             return Err(WireError::new(ErrorKind::ReservedNonZero, f_at));
         }
         let p_at = r.offset();
@@ -226,11 +230,21 @@ impl ContactRow {
             }
             None
         };
-        Ok(Self { account_id, display_name, nickname, verified: flags & CONTACT_FLAG_VERIFIED != 0, provisional, origin_invite_tag, added_ms, reintro_secret })
+        Ok(Self {
+            account_id,
+            display_name,
+            nickname,
+            verified: flags & CONTACT_FLAG_VERIFIED != 0,
+            provisional,
+            origin_invite_tag,
+            added_ms,
+            reintro_secret,
+            unanswered: flags & CONTACT_FLAG_UNANSWERED != 0,
+        })
     }
 }
 
-/// An own invite (§2.5 step 3.6; M1a `invite`). 169 B. The sealed invite bundle is not sent:
+/// An own invite (§2.5 step 3.6; M1a `invite`). 201 B. The sealed invite bundle is not sent:
 /// it names the device that made it, and any device can build its own.
 #[derive(Debug)]
 pub struct InviteRow {
@@ -240,6 +254,9 @@ pub struct InviteRow {
     pub seed: SecretKey32,
     /// Reusable with an access word only.
     pub access_key: Option<SecretKey32>,
+    /// Reusable always, never with a single-use one: of this the words and tags in the copies of the
+    /// link are made (M5c layouts §6). Not zero.
+    pub key_secret: Option<SecretKey32>,
     pub label: UserText,
     pub created_ms: u64,
     /// Unix minutes as in the link; 0 = none.
@@ -252,7 +269,7 @@ pub struct InviteRow {
 }
 
 /// `InviteRow`'s body length.
-pub const INVITE_ROW_LEN: usize = TAG_LEN + 1 + 32 + 1 + 32 + 1 + INVITE_LABEL_MAX + 8 + 4 + 1 + 1 + DEVICE_ID_LEN;
+pub const INVITE_ROW_LEN: usize = TAG_LEN + 1 + 32 + 1 + 32 + 32 + 1 + INVITE_LABEL_MAX + 8 + 4 + 1 + 1 + DEVICE_ID_LEN;
 
 /// An own address key set, with its `beacon_seed`, and how long this account listens on it.
 /// 350 B.
@@ -300,15 +317,17 @@ pub enum Setting {
     DisappearDefault(u32),
     /// `4`: the account's display name, `len (1) ‖ 64 B`.
     DisplayName(UserText),
+    /// `5`: "Ask me first", 1 B, 0 or 1 (M5c layouts §4).
+    AskFirst(bool),
 }
 
-/// The newest sync op applied for one key (`sync_lww`, §4.2).
+/// The newest sync op applied for one key (`sync_lww`, §4.2). Kinds 1 to 20 but `Block`, and
+/// `Answered`: those of M5c whose body isn't in another record come as [`StateItem::Op`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncLww {
     /// The `SyncOp` kind.
     pub kind: u8,
-    /// 1..=`SYNC_LWW_KEY_MAX` (56) B; for kinds 5 and 6 exactly a `block_key` (56 B) naming the
-    /// row's own op id (kind 5) or its `undoes` (kind 6).
+    /// 1..=`SYNC_LWW_KEY_MAX` (56) B; for kind 6 exactly a `block_key` (56 B) naming its `undoes`.
     pub key: Vec<u8>,
     pub counter: u64,
     pub device_id: [u8; DEVICE_ID_LEN],
@@ -317,11 +336,18 @@ pub struct SyncLww {
     /// `counter (8, BE) ‖ device_id (16)`. It is present exactly for kind 6 (`Unblock`) and all
     /// zero for every other kind; anything else is refused.
     pub undoes: Option<OpId>,
-    /// A `Block` row's own `blocked_ms` and `source` (§4.3; orch, 2026-12-17), so a new device
-    /// never invents them. On the wire, `blocked_ms (8) ‖ source (1)` after `undoes`: for kind 5
-    /// `source` is 1 to 3; for every other kind both are zero, and anything else is refused.
-    pub blocked_ms: u64,
-    pub source: u8,
+}
+
+/// Whether a `SyncLww` record may have this kind.
+fn lww_kind(kind: u8) -> bool {
+    ((sync_kind::CONTACT_ADDED..=sync_kind::CONTACT_PRESENCE).contains(&kind) && kind != sync_kind::BLOCK) || kind == sync_kind::ANSWERED
+}
+
+/// Whether ops of this kind go to a new device whole, as [`StateItem::Op`], and to the backup
+/// (M5c layouts §6; blocks have a section of their own there).
+pub fn whole_op_kind(kind: u8) -> bool {
+    use sync_kind::*;
+    matches!(kind, BLOCK | CAME | MARK | LINK_SHARED | DOOR_OPENED | HEARD_AHEAD | DOOR_LIST | BLOCKED_BY)
 }
 
 /// A `sync_gone` row (§4.4, §7.3; orch, 2026-12-17): a deletion, or a `Block` and its `Unblock`,
@@ -358,30 +384,23 @@ fn undoes_fits(kind: u8, undoes: Option<&OpId>) -> bool {
     }
 }
 
-/// `SyncLww.blocked_ms` and `source` are a `Block`'s (source 1 to 3) for kind 5 and zero for every
-/// other kind.
-fn block_body_fits(kind: u8, blocked_ms: u64, source: u8) -> bool {
-    if kind == sync_kind::BLOCK { (1..=3).contains(&source) } else { blocked_ms == 0 && source == 0 }
-}
-
-/// The key of a kind 5 or 6 row is a [`crate::sync::block_key`] (§4.4; orch, 7808384432): for
-/// a `Block` it names the row's own op id, for an `Unblock` the `Block` in its `undoes`. Other
-/// kinds: any key.
+/// The key of a kind 6 row is the [`crate::sync::block_key`] of the `Block` in its `undoes` (§4.4;
+/// orch, 7808384432). Other kinds: any key.
 fn block_key_fits(l: &SyncLww) -> bool {
-    let named = match l.kind {
-        sync_kind::BLOCK => OpId { counter: l.counter, device_id: l.device_id },
-        sync_kind::UNBLOCK => match l.undoes {
-            Some(u) => u,
-            None => return false,
-        },
-        _ => return true,
-    };
-    crate::sync::split_block_key(&l.key).is_some_and(|(_, id)| id == named)
+    match (l.kind, l.undoes) {
+        (sync_kind::UNBLOCK, Some(u)) => crate::sync::split_block_key(&l.key).is_some_and(|(_, id)| id == u),
+        (sync_kind::UNBLOCK, None) => false,
+        _ => true,
+    }
 }
 
 impl InviteRow {
     pub fn encode_into(&self, v: &mut Vec<u8>) -> Result<()> {
-        if !(1..=2).contains(&self.kind) || !(1..=4).contains(&self.state) || (self.access_key.is_some() && self.kind != 2) {
+        let key_fits = match &self.key_secret {
+            Some(k) => self.kind == 2 && k.expose_secret() != &[0u8; 32],
+            None => self.kind == 1,
+        };
+        if !(1..=2).contains(&self.kind) || !(1..=4).contains(&self.state) || (self.access_key.is_some() && self.kind != 2) || !key_fits {
             return Err(bad(TAG_LEN));
         }
         v.extend_from_slice(&self.invite_tag);
@@ -389,6 +408,10 @@ impl InviteRow {
         v.extend_from_slice(self.seed.expose_secret());
         v.push(u8::from(self.access_key.is_some()));
         match &self.access_key {
+            Some(k) => v.extend_from_slice(k.expose_secret()),
+            None => v.extend_from_slice(&[0u8; 32]),
+        }
+        match &self.key_secret {
             Some(k) => v.extend_from_slice(k.expose_secret()),
             None => v.extend_from_slice(&[0u8; 32]),
         }
@@ -418,6 +441,13 @@ impl InviteRow {
             1 if kind == 2 => Some(ak),
             _ => return Err(bad(a_at)),
         };
+        let s_at = r.offset();
+        let k = secret(r)?;
+        let key_secret = match (kind, k.expose_secret() == &[0u8; 32]) {
+            (1, true) => None,
+            (2, false) => Some(k),
+            _ => return Err(bad(s_at)),
+        };
         let label = read_padded(r, INVITE_LABEL_MAX, Field::Name)?;
         let created_ms = r.u64()?;
         let expiry_min = r.u32()?;
@@ -428,7 +458,7 @@ impl InviteRow {
         }
         let min_work = r.u8()?;
         let creator_device_id = nonzero_id::<DEVICE_ID_LEN>(r, Field::Device)?;
-        Ok(Self { invite_tag, kind, seed, access_key, label, created_ms, expiry_min, state, min_work, creator_device_id })
+        Ok(Self { invite_tag, kind, seed, access_key, key_secret, label, created_ms, expiry_min, state, min_work, creator_device_id })
     }
 }
 
@@ -455,7 +485,7 @@ impl Setting {
     /// `id (1) ‖ value`.
     pub fn encoded_len(&self) -> usize {
         match self {
-            Self::ReadReceipts(_) | Self::LinkPreviews(_) => 2,
+            Self::ReadReceipts(_) | Self::LinkPreviews(_) | Self::AskFirst(_) => 2,
             Self::DisappearDefault(_) => 5,
             Self::DisplayName(_) => 2 + DISPLAY_NAME_MAX,
         }
@@ -473,6 +503,7 @@ impl Setting {
                 v.push(4);
                 write_padded(v, &n.0, DISPLAY_NAME_MAX, Field::Name)?;
             }
+            Self::AskFirst(b) => v.extend_from_slice(&[5, u8::from(*b)]),
         }
         Ok(())
     }
@@ -480,14 +511,18 @@ impl Setting {
     pub fn decode_from(r: &mut Reader<'_>) -> Result<Self> {
         let at = r.offset();
         Ok(match r.u8()? {
-            id @ (1 | 2) => {
+            id @ (1 | 2 | 5) => {
                 let b_at = r.offset();
                 let b = match r.u8()? {
                     0 => false,
                     1 => true,
                     _ => return Err(bad(b_at)),
                 };
-                if id == 1 { Self::ReadReceipts(b) } else { Self::LinkPreviews(b) }
+                match id {
+                    1 => Self::ReadReceipts(b),
+                    2 => Self::LinkPreviews(b),
+                    _ => Self::AskFirst(b),
+                }
             }
             3 => Self::DisappearDefault(r.u32()?),
             4 => Self::DisplayName(read_padded(r, DISPLAY_NAME_MAX, Field::Name)?),
@@ -585,9 +620,7 @@ pub enum StateItem {
     ContactPrekey { account_id: [u8; ACCOUNT_ID_LEN], record: PrekeyRecord },
     /// `account_id (32) ‖ AddressKeySet (318)`; the newest two per contact.
     ContactAks { account_id: [u8; ACCOUNT_ID_LEN], set: AddressKeySet },
-    /// `account_id (32) ‖ blocked_ms (8) ‖ source (1: 1 contact, 2 group member, 3 request)`.
-    Block { account_id: [u8; ACCOUNT_ID_LEN], blocked_ms: u64, source: u8 },
-    /// `InviteRow` (169).
+    /// `InviteRow` (201).
     Invite(InviteRow),
     /// `invite_tag (8) ‖ prekey_id (4) ‖ created_s (8) ‖ seed (32) ‖ superseded_ms (8) ‖
     /// delete_after_ms (8)`.
@@ -605,8 +638,11 @@ pub enum StateItem {
     /// `counter (8)`, below `SYNC_COUNTER_MAX`.
     SyncClock(u64),
     /// `kind (1) ‖ key_len (1) ‖ key ‖ counter (8) ‖ device_id (16) ‖ tombstone_until_ms (8) ‖
-    /// undoes (24) ‖ blocked_ms (8) ‖ source (1)`.
+    /// undoes (24)`.
     SyncLww(SyncLww),
+    /// One sync op as it is encoded, header included, of a kind that [`whole_op_kind`] names (M5c
+    /// layouts §6).
+    Op(Box<SyncOp>),
     /// `kind (1) ‖ key_hash (8) ‖ counter (8) ‖ device_id (16)`: a `sync_gone` row (kind 22,
     /// after the `SyncLww` rows in the stream).
     SyncGone(SyncGone),
@@ -664,7 +700,6 @@ impl StateItem {
             Self::ContactManifest(_) => CONTACT_MANIFEST,
             Self::ContactPrekey { .. } => CONTACT_PREKEY,
             Self::ContactAks { .. } => CONTACT_AKS,
-            Self::Block { .. } => BLOCK,
             Self::Invite(_) => INVITE,
             Self::InvitePrekey { .. } => INVITE_PREKEY,
             Self::Setting(_) => SETTING,
@@ -674,6 +709,7 @@ impl StateItem {
             Self::MailboxDuty(_) => MAILBOX_DUTY,
             Self::SyncClock(_) => SYNC_CLOCK,
             Self::SyncLww(_) => SYNC_LWW,
+            Self::Op(_) => OP,
             Self::SyncGone(_) => SYNC_GONE,
             Self::SyncTombstone { .. } => SYNC_TOMBSTONE,
             Self::DeviceLabel { .. } => DEVICE_LABEL,
@@ -693,7 +729,6 @@ impl StateItem {
             Self::Contact(_) => CONTACT_ROW_LEN,
             Self::ContactPrekey { .. } => ACCOUNT_ID_LEN + PREKEY_RECORD_LEN,
             Self::ContactAks { .. } => ACCOUNT_ID_LEN + ADDRESS_KEY_SET_LEN,
-            Self::Block { .. } => ACCOUNT_ID_LEN + 8 + 1,
             Self::Invite(_) => INVITE_ROW_LEN,
             Self::InvitePrekey { .. } => INVITE_PREKEY_LEN,
             Self::Setting(s) => s.encoded_len(),
@@ -702,7 +737,8 @@ impl StateItem {
             Self::MailboxExclude(_) => ACCOUNT_ID_LEN,
             Self::MailboxDuty(_) => MAILBOX_ROW_LEN,
             Self::SyncClock(_) => 8,
-            Self::SyncLww(l) => 2 + l.key.len() + 8 + DEVICE_ID_LEN + 8 + 8 + DEVICE_ID_LEN + 8 + 1,
+            Self::SyncLww(l) => 2 + l.key.len() + 8 + DEVICE_ID_LEN + 8 + 8 + DEVICE_ID_LEN,
+            Self::Op(o) => o.encoded_len(),
             Self::SyncGone(_) => SYNC_GONE_LEN,
             Self::SyncTombstone { .. } => ACCOUNT_ID_LEN + 8,
             Self::DeviceLabel { .. } => DEVICE_ID_LEN + 1 + DEVICE_LABEL_MAX + 8,
@@ -739,14 +775,6 @@ impl StateItem {
                 v.extend_from_slice(account_id);
                 put_aks(&mut v, set)?;
             }
-            Self::Block { account_id, blocked_ms, source } => {
-                if !(1..=3).contains(source) {
-                    return Err(bad(40));
-                }
-                v.extend_from_slice(account_id);
-                v.extend_from_slice(&blocked_ms.to_be_bytes());
-                v.push(*source);
-            }
             Self::Invite(i) => i.encode_into(&mut v)?,
             Self::InvitePrekey { invite_tag, prekey_id, created_s, seed, superseded_ms, delete_after_ms } => {
                 put_invite_prekey(&mut v, invite_tag, *prekey_id, *created_s, seed, *superseded_ms, *delete_after_ms)
@@ -767,7 +795,7 @@ impl StateItem {
                 v.extend_from_slice(&c.to_be_bytes());
             }
             Self::SyncLww(l) => {
-                if !(1..=sync_kind::CONTACT_PRESENCE).contains(&l.kind) || l.key.is_empty() || l.key.len() > SYNC_LWW_KEY_MAX || l.counter >= SYNC_COUNTER_MAX || !undoes_fits(l.kind, l.undoes.as_ref()) || !block_key_fits(l) || !block_body_fits(l.kind, l.blocked_ms, l.source) {
+                if !lww_kind(l.kind) || l.key.is_empty() || l.key.len() > SYNC_LWW_KEY_MAX || l.counter >= SYNC_COUNTER_MAX || !undoes_fits(l.kind, l.undoes.as_ref()) || !block_key_fits(l) {
                     return Err(bad(1));
                 }
                 v.push(l.kind);
@@ -779,8 +807,12 @@ impl StateItem {
                 let u = l.undoes.unwrap_or(OpId { counter: 0, device_id: [0; DEVICE_ID_LEN] });
                 v.extend_from_slice(&u.counter.to_be_bytes());
                 v.extend_from_slice(&u.device_id);
-                v.extend_from_slice(&l.blocked_ms.to_be_bytes());
-                v.push(l.source);
+            }
+            Self::Op(o) => {
+                if !whole_op_kind(o.body.kind()) {
+                    return Err(oor(Field::SyncKind, 1));
+                }
+                v.extend_from_slice(&o.encode()?);
             }
             Self::SyncGone(g) => {
                 if !gone_kind(g.kind) || g.counter == 0 || g.counter >= SYNC_COUNTER_MAX || g.device_id == [0; DEVICE_ID_LEN] {
@@ -826,16 +858,6 @@ impl StateItem {
             CONTACT_MANIFEST => Self::ContactManifest(get_manifest(r)?),
             CONTACT_PREKEY => Self::ContactPrekey { account_id: *r.array()?, record: get_prekey(r)? },
             CONTACT_AKS => Self::ContactAks { account_id: *r.array()?, set: get_aks(r)? },
-            BLOCK => {
-                let account_id = *r.array()?;
-                let blocked_ms = r.u64()?;
-                let at = r.offset();
-                let source = r.u8()?;
-                if !(1..=3).contains(&source) {
-                    return Err(bad(at));
-                }
-                Self::Block { account_id, blocked_ms, source }
-            }
             INVITE => Self::Invite(InviteRow::decode_from(r)?),
             INVITE_PREKEY => {
                 let (invite_tag, prekey_id, created_s, seed, superseded_ms, delete_after_ms) = get_invite_prekey(r)?;
@@ -856,7 +878,7 @@ impl StateItem {
             SYNC_LWW => {
                 let k_at = r.offset();
                 let kind = r.u8()?;
-                if !(1..=sync_kind::CONTACT_PRESENCE).contains(&kind) {
+                if !lww_kind(kind) {
                     return Err(bad(k_at));
                 }
                 let at = r.offset();
@@ -878,17 +900,18 @@ impl StateItem {
                 if !undoes_fits(kind, undoes.as_ref()) {
                     return Err(bad(u_at));
                 }
-                let b_at = r.offset();
-                let blocked_ms = r.u64()?;
-                let source = r.u8()?;
-                if !block_body_fits(kind, blocked_ms, source) {
-                    return Err(bad(b_at));
-                }
-                let l = SyncLww { kind, key, counter, device_id, tombstone_until_ms, undoes, blocked_ms, source };
+                let l = SyncLww { kind, key, counter, device_id, tombstone_until_ms, undoes };
                 if !block_key_fits(&l) {
                     return Err(bad(at));
                 }
                 Self::SyncLww(l)
+            }
+            OP => {
+                let o = SyncOp::decode(r.bytes(r.remaining())?)?;
+                if !whole_op_kind(o.body.kind()) {
+                    return Err(oor(Field::SyncKind, 1));
+                }
+                Self::Op(Box::new(o))
             }
             SYNC_GONE => {
                 let k_at = r.offset();

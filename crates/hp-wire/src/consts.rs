@@ -279,6 +279,37 @@ pub const INTRO_REST: [Duration; 2] = [secs(90 * DAY), secs(365 * DAY)];
 /// The key in each copy of the user's link, and the tag in it (M5c §3.1).
 pub const INVITE_KEY_LEN: usize = 16;
 pub const INVITE_KEY_TAG_LEN: usize = 12;
+/// Tags to which requests with a key go, for each personal link (M5c §3.1).
+pub const KEY_TAGS: u8 = 4;
+/// How long a friend's introduction is good (M5c §3.3), and how many one friend makes a day at most.
+pub const INTRO_FOR: Duration = secs(7 * DAY);
+pub const INTRO_A_DAY: u8 = 10;
+/// A device's mark (M5c §3.2).
+pub const MARK_LEN: usize = 8;
+/// Marks of one device for one account: one for each place where the platform keeps its secret.
+pub const MARKS_PER_DEVICE: usize = 2;
+/// A device's marks change at most this often, the first ones at once (orch, issue #1, 8219843462).
+pub const MARK_EVERY: Duration = secs(DAY);
+/// Rows about people who came by a key, were removed and are kept for the key's sake alone (orch,
+/// issue #1, 8221655943). Implementation.
+pub const CAME_KEPT_MAX: usize = 4_096;
+/// For how long somebody has to have been a contact before their messages count for the clock
+/// (orch, issue #1, 8221655943). Implementation.
+pub const CLOCK_FRIEND_AFTER: Duration = secs(7 * DAY);
+/// Marks in the list behind a personal link, real ones and made-up ones (M5c §3.2).
+pub const MARK_SLOTS: usize = 128;
+pub const MARK_LIST_LEN: usize = MARK_SLOTS * MARK_LEN;
+/// Devices of a blocked account that the `Block` op names as told: all that a manifest can have.
+pub const BLOCK_TOLD_DEVICES: usize = MANIFEST_MAX_DEVICES as usize;
+/// A shared copy's app and note as `LinkShared` keeps them, UTF-8 bytes (M5c layouts §4).
+pub const LINK_APP_MAX: usize = 32;
+pub const LINK_NOTE_MAX: usize = 64;
+/// A device's clock is taken as right for this long after two contacts' content has confirmed it
+/// (M5c layouts §4). Implementation.
+pub const CLOCK_CONFIRMED_FOR: Duration = secs(7 * DAY);
+/// The unblock object's plaintext and its sealed form (M5c layouts §5).
+pub const UNBLOCK_PLAIN_LEN: usize = 1 + 1 + INVITE_SEED_LEN + 4;
+pub const UNBLOCK_SEALED_LEN: usize = 2 + XNONCE_LEN + UNBLOCK_PLAIN_LEN + AEAD_TAG_LEN;
 /// Most frequent address-key-set rotation (HLD §5.6).
 pub const KEY_ROTATION_BATCH: Duration = secs(HOUR);
 /// Grace period of the previous signed prekey (HLD §5.1; M1a spec §12).
@@ -620,6 +651,9 @@ pub const DISPLAY_NAME_MAX: usize = 64;
 pub const SUITE_V2: u8 = 0x02;
 /// Format version of every key-carrying object in M0.
 pub const OBJECT_FMT_V1: u8 = 0x01;
+/// Format version of the invite link and code since M5c: a personal link has a word in it (M5c layouts
+/// §2). Format 1 is refused; it was never released.
+pub const INVITE_FMT_V2: u8 = 0x02;
 /// Format version of `AddressKeySet` since M5a step 6a added `manifest_version` (310 → 318 B;
 /// orch's ruling 1 of 2026-12-16, M5a §7.4). Formats 1 (278 B, before `beacon_pub`) and 2 (310 B,
 /// before `manifest_version`) are refused; neither was released.
@@ -725,14 +759,15 @@ pub const RELAY_POW_BITS: u32 = 11;
 /// M4 §4.2: a relay announces on `IH_relay(day)` this often.
 pub const RELAY_ANNOUNCE: Duration = secs(20 * MIN);
 /// M4 §5: the net channel's message format version (first byte of every net message).
-pub const NET_VERSION: u8 = 3;
+pub const NET_VERSION: u8 = 4;
 /// M4 §6.1: tags an anchor serves for one client. Two key sets, own and old, with 20 invites are 64.
 pub const ANCHOR_CLIENT_TAGS_MAX: u32 = 64;
 /// M4 §8: tags per `Register` / `Registered` / `Unregister` message.
 pub const REGISTER_MAX: u32 = 20;
 /// M4 §8: largest sealed invite bundle carried by `CacheBundle` / `BundleReply`. 7 200 since M4c
-/// (was 6 144): eight 900 B DHT pieces (spec D7), room for the 7 185 B sealed bundle.
-pub const INVITE_BUNDLE_MAX: usize = 7_200;
+/// (was 6 144): eight 900 B DHT pieces (spec D7), room for the 7 185 B sealed bundle. 8 224 since
+/// M5c: a personal link's has the list of marks in it, 8 209 B sealed. That one has no DHT items.
+pub const INVITE_BUNDLE_MAX: usize = 8_224;
 /// M4 §4.5: the punch request's plaintext, fixed size: `n` u8 ‖ 3 × candidate `Endpoint`
 /// (unused ones zero) ‖ the initiator's `node_key` 32 ‖ nonce 16 ‖ timestamp u64.
 pub const PUNCH_PLAIN_LEN: usize = 1 + 3 * ENDPOINT_LEN + 32 + 16 + 8;
@@ -747,14 +782,17 @@ pub const INVITE_BUNDLE_LEN: usize = 2 + 1 + ACCOUNT_ID_LEN + AIK_PUBLIC_KEY_LEN
     + INVITE_MBOX_EPOCHS * INVITE_MBOX_SLOTS * TAG_LEN;
 /// Sealed invite bundle: header ‖ nonce ‖ ciphertext ‖ tag.
 pub const INVITE_BUNDLE_SEALED_LEN: usize = 2 + XNONCE_LEN + INVITE_BUNDLE_LEN + AEAD_TAG_LEN;
+/// The bundle of a personal link, with the list of marks at its end (M5c layouts §2), and sealed.
+pub const INVITE_BUNDLE_PERSONAL_LEN: usize = INVITE_BUNDLE_LEN + MARK_LIST_LEN;
+pub const INVITE_BUNDLE_PERSONAL_SEALED_LEN: usize = INVITE_BUNDLE_SEALED_LEN + MARK_LIST_LEN;
 /// Fixed part of a contact request before the setup message (M1a spec §6.4).
 pub const CONTACT_REQUEST_HEADER_LEN: usize = 2 + 1 + TAG_LEN + 1 + 8 + POSTAGE_NONCE_LEN + 2;
 /// Offset of `work_nonce` in a contact request.
 pub const CONTACT_REQUEST_WORK_NONCE_OFFSET: usize = 12;
 /// Offset of `postage_nonce` in a contact request.
 pub const CONTACT_REQUEST_POSTAGE_OFFSET: usize = 20;
-/// Request body (M1a spec §6.6, C1).
-pub const REQUEST_BODY_LEN: usize = 936;
+/// Request body (M1a spec §6.6, C1; 936 before M5c put the link's word into it).
+pub const REQUEST_BODY_LEN: usize = 952;
 /// Address key set payload (M1a spec §8.4; M5a §7.4 adds `beacon_pub`, 278 → 310, and
 /// `manifest_version`, 310 → 318).
 pub const ADDRESS_KEY_SET_LEN: usize = 318;
@@ -775,9 +813,10 @@ pub const RATCHET_HEADER_LEN: usize = 60;
 pub const RATCHET_BODY_LEN: usize = 299;
 /// Contact-mode setup message (M1b §3.3; M4c: XWH `ct_s`, S7 §9.3).
 pub const SETUP_CONTACT_LEN: usize = 7176;
-/// Invite-mode setup message (M1b §3.3, C2; M4c).
-pub const SETUP_INVITE_LEN: usize = 9296;
-/// A contact request: its header and an invite-mode setup message (25 fragments).
+/// Invite-mode setup message (M1b §3.3, C2; M4c; 9 296 before M5c put the word into the request).
+pub const SETUP_INVITE_LEN: usize = 9312;
+/// A contact request, 9 342 B: its header and an invite-mode setup message (25 fragments, which hold
+/// up to 9 459 B).
 pub const CONTACT_REQUEST_LEN: usize = CONTACT_REQUEST_HEADER_LEN + SETUP_INVITE_LEN;
 
 // ---------------------------------------------------------------------------------------------
@@ -837,9 +876,9 @@ pub const DEVLINK_NONCE_LEN: usize = 16;
 /// `ResumeHello.resume_id`.
 pub const DEVLINK_RESUME_ID_LEN: usize = 16;
 /// `ver` of every device-link message body, of the sealed associated data, of `th_3'` and of
-/// every state and history record (§7.2). `0x02` since `HistoryEnd`; `0x01` was never released
-/// and is accepted nowhere. `LinkCode` keeps its own version.
-pub const DEVLINK_VERSION: u8 = 0x02;
+/// every state and history record (§7.2). `0x03` since M5c's `Op` records; the ones before were
+/// never released and are accepted nowhere. `LinkCode` keeps its own version.
+pub const DEVLINK_VERSION: u8 = 0x03;
 /// Largest device-link message: `ROUTE_MSG_PARTS_MAX` parts of an M frame (the part header is
 /// the route channel's).
 pub const DEVLINK_MSG_MAX: usize = ROUTE_MSG_PARTS_MAX as usize * (FRAME_M_CAP - crate::route::PART_HEADER_LEN);
@@ -878,7 +917,9 @@ pub const BACKUP_V2_SEAL_OVERHEAD: usize = 12 + AEAD_TAG_LEN;
 /// Largest sealed backup v2.
 pub const BACKUP_V2_SEALED_MAX: usize = BACKUP_V2_MAX + BACKUP_V2_SEAL_OVERHEAD;
 /// Largest backup piece (`ver ‖ index ‖ count ‖ data`): one cached bundle (M5a §6.1; provisional).
-pub const BACKUP_PIECE_MAX: usize = INVITE_BUNDLE_MAX;
+/// It stayed where it was when M5c let a personal link's bundle be longer.
+pub const BACKUP_PIECE_MAX: usize = 7_200;
+const _: () = assert!(BACKUP_PIECE_MAX <= INVITE_BUNDLE_MAX);
 /// Sealed-blob bytes per backup piece.
 pub const BACKUP_PIECE_DATA_MAX: usize = BACKUP_PIECE_MAX - 3;
 /// Pieces of the largest sealed backup v2.
@@ -1060,10 +1101,13 @@ mod tests {
         assert_eq!(PRESENCE_SEALED_LEN, 554);
         assert_eq!(INVITE_BUNDLE_LEN, 7143);
         assert_eq!(INVITE_BUNDLE_SEALED_LEN, 7185);
+        assert_eq!((INVITE_BUNDLE_PERSONAL_LEN, INVITE_BUNDLE_PERSONAL_SEALED_LEN), (8167, 8209));
+        assert_eq!((MARK_LIST_LEN, UNBLOCK_PLAIN_LEN, UNBLOCK_SEALED_LEN), (1024, 38, 80));
+        assert_eq!(fragment_count(UNBLOCK_SEALED_LEN), Some(1));
         assert_eq!(MANIFEST_MIN_LEN, 16_513);
         assert_eq!(MANIFEST_MAX_LEN, 39_593);
         assert_eq!(CONTACT_REQUEST_HEADER_LEN, 30);
-        assert_eq!(CONTACT_REQUEST_LEN, 9326);
+        assert_eq!(CONTACT_REQUEST_LEN, 9342);
         assert_eq!(fragment_count(CONTACT_REQUEST_LEN), Some(25));
         assert_eq!(fragment_count(SETUP_CONTACT_LEN), Some(19));
         assert_eq!(fragment_count(INVITE_BUNDLE_SEALED_LEN), Some(19));
@@ -1075,7 +1119,7 @@ mod tests {
         assert_eq!(PREKEY_RECORD_LEN.div_ceil(CONTENT_CHUNK_DATA_LEN), 19);
         assert_eq!(MANIFEST_MIN_LEN.div_ceil(CONTENT_CHUNK_DATA_LEN), 46);
         assert_eq!(INVITE_BUNDLE_SEALED_LEN.div_ceil(900), 8);
-        const { assert!(INVITE_BUNDLE_SEALED_LEN <= INVITE_BUNDLE_MAX) };
+        const { assert!(INVITE_BUNDLE_PERSONAL_SEALED_LEN <= INVITE_BUNDLE_MAX) };
         const { assert!(CONTACT_REQUEST_LEN - CONTACT_REQUEST_HEADER_LEN <= SETUP_MAX_LEN) };
         assert_eq!(AIK_PUBLIC_KEY_LEN, HYBRID_PUBLIC_KEY_LEN + 32);
         assert_eq!(AIK_SIGNATURE_LEN, HYBRID_SIGNATURE_LEN + 7856);
@@ -1084,7 +1128,7 @@ mod tests {
         // 17 contact requests (25 bundles each, charged with the store's item overhead) per
         // reserved invite tag (M4c D7, Q2)
         assert_eq!(INVITE_TAG_QUOTA / (25 * (BUNDLE_LEN as u64 + STORE_ITEM_OVERHEAD)), 17);
-        assert_eq!(REQUEST_BODY_LEN, 2 + ACCOUNT_ID_LEN + 1 + DISPLAY_NAME_MAX + 32 + 1 + 32 + 1 + INTRO_TOKENS as usize * INTRO_TOKEN_LEN + 3);
+        assert_eq!(REQUEST_BODY_LEN, 2 + ACCOUNT_ID_LEN + 1 + DISPLAY_NAME_MAX + 32 + 1 + 32 + 1 + INTRO_TOKENS as usize * INTRO_TOKEN_LEN + 1 + INVITE_KEY_LEN + 2);
         assert_eq!(ADDRESS_KEY_SET_LEN, 2 + 8 + 8 + 8 + 32 + 32 + 1 + 32 + 1 + INVITE_MBOX_SLOTS * 32 + 32 + 2);
         assert_eq!(COVER_NONCE_LEN + ENVELOPE_LEN, BUNDLE_PAYLOAD_LEN);
         assert_eq!(9 + RATCHET_HEADER_LEN + 16 + RATCHET_BODY_LEN + 16, ENVELOPE_LEN);

@@ -8,11 +8,12 @@ use crate::codec::{Reader, Writer};
 use crate::consts::{
     ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, AKS_FMT_V3, AEAD_TAG_LEN, AIK_PUBLIC_KEY_LEN, CONTACT_REQUEST_HEADER_LEN, CONTACT_REQUEST_POSTAGE_OFFSET,
     CONTACT_REQUEST_WORK_NONCE_OFFSET, DEVICE_ID_LEN, DISPLAY_NAME_MAX, INTRO_TOKENS,
-    INTRO_TOKEN_LEN, INVITE_BUNDLE_LEN, INVITE_BUNDLE_SEALED_LEN, INVITE_MBOX_EPOCHS, INVITE_MBOX_SLOTS,
+    INTRO_TOKEN_LEN, INVITE_BUNDLE_LEN, INVITE_BUNDLE_PERSONAL_LEN, INVITE_KEY_LEN, INVITE_MBOX_EPOCHS, INVITE_MBOX_SLOTS,
     OBJECT_FMT_V1, OWN_ADDRESS_KEY_SET_LEN, REQUEST_BODY_LEN, REQUEST_WORK_BASE, REQUEST_WORK_MAX, SETUP_MAX_LEN, SUITE_V2, TAG_LEN,
     VAULT_BLOB_LEN, VAULT_BLOB_MAX, VAULT_SALT_LEN, XNONCE_LEN, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
 use crate::error::{ErrorKind, Field, Result, WireError};
+use crate::block::{MarkList, Word, WordKind};
 use crate::invite::InviteKind;
 
 fn header(r: &mut Reader<'_>) -> Result<()> {
@@ -94,7 +95,8 @@ impl core::fmt::Debug for SecretKey32 {
 /// Mailbox tags of an invite bundle: 8 epochs × 5 slots.
 pub type MailboxRows = [[[u8; TAG_LEN]; INVITE_MBOX_SLOTS]; INVITE_MBOX_EPOCHS];
 
-/// Invite bundle plaintext (M1a spec §6.3; M4c S7 §9.3), 7 143 B.
+/// Invite bundle plaintext (M1a spec §6.3; M4c S7 §9.3), 7 143 B; a personal link's has the list of
+/// marks at its end (M5c layouts §2), 8 167 B.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InviteBundle {
     pub kind: InviteKind,
@@ -118,6 +120,8 @@ pub struct InviteBundle {
     /// Tag epoch of row 0; 0 iff `mbox_count == 0`.
     pub mbox_first_epoch: u32,
     pub mbox_tags: Box<MailboxRows>,
+    /// In a personal (reusable) link always, in a one-time one never.
+    pub marks: Option<MarkList>,
 }
 
 impl InviteBundle {
@@ -138,12 +142,23 @@ impl InviteBundle {
         if self.name.len() > DISPLAY_NAME_MAX {
             return Err(WireError::new(ErrorKind::OutOfRange(Field::Name), Self::NAME_OFFSET));
         }
+        if self.marks.is_some() != (self.kind == InviteKind::Reusable) {
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::Mark), INVITE_BUNDLE_LEN));
+        }
         check_mailboxes(self.mbox_count, self.mbox_first_epoch, &self.mbox_tags, Self::MBOX_OFFSET)
+    }
+
+    /// The encoding's length, by the kind of link.
+    pub fn len_of(kind: InviteKind) -> usize {
+        match kind {
+            InviteKind::SingleUse => INVITE_BUNDLE_LEN,
+            InviteKind::Reusable => INVITE_BUNDLE_PERSONAL_LEN,
+        }
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        let mut out = vec![0u8; INVITE_BUNDLE_LEN];
+        let mut out = vec![0u8; Self::len_of(self.kind)];
         let mut w = Writer::new(&mut out);
         write_header(&mut w)?;
         w.u8(self.kind as u8)?;
@@ -161,6 +176,11 @@ impl InviteBundle {
         for row in self.mbox_tags.iter() {
             for slot in row {
                 w.bytes(slot)?;
+            }
+        }
+        if let Some(l) = &self.marks {
+            for m in l.marks() {
+                w.bytes(m)?;
             }
         }
         w.finish()?;
@@ -188,6 +208,10 @@ impl InviteBundle {
                 *slot = *r.array::<TAG_LEN>()?;
             }
         }
+        let marks = match kind {
+            InviteKind::SingleUse => None,
+            InviteKind::Reusable => Some(MarkList::read(&mut r)?),
+        };
         r.finish()?;
         let b = Self {
             kind,
@@ -203,6 +227,7 @@ impl InviteBundle {
             mbox_count,
             mbox_first_epoch,
             mbox_tags,
+            marks,
         };
         b.validate()?;
         Ok(b)
@@ -235,13 +260,13 @@ fn check_mailboxes(count: u8, first_epoch: u32, rows: &MailboxRows, at: usize) -
     Ok(())
 }
 
-/// Sealed invite bundle (M1a spec §6.3; M4c), 7 185 B: `suite ‖ fmt ‖ nonce (24) ‖ ciphertext ‖ tag`.
-/// XChaCha20-Poly1305 under `bundle_key`, AAD = bytes `0..2`.
+/// Sealed invite bundle (M1a spec §6.3; M4c), 7 185 B, or 8 209 B for a personal link: `suite ‖ fmt ‖
+/// nonce (24) ‖ ciphertext ‖ tag`. XChaCha20-Poly1305 under `bundle_key`, AAD = bytes `0..2`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InviteBundleSealed {
     pub nonce: [u8; XNONCE_LEN],
-    /// Ciphertext ‖ tag.
-    pub ciphertext: Box<[u8; INVITE_BUNDLE_LEN + AEAD_TAG_LEN]>,
+    /// Ciphertext ‖ tag: one of two lengths, by the kind of link.
+    pub ciphertext: Vec<u8>,
 }
 
 impl InviteBundleSealed {
@@ -249,7 +274,7 @@ impl InviteBundleSealed {
     pub const AAD: [u8; 2] = [SUITE_V2, OBJECT_FMT_V1];
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(INVITE_BUNDLE_SEALED_LEN);
+        let mut out = Vec::with_capacity(2 + XNONCE_LEN + self.ciphertext.len());
         out.extend_from_slice(&Self::AAD);
         out.extend_from_slice(&self.nonce);
         out.extend_from_slice(&self.ciphertext[..]);
@@ -260,7 +285,10 @@ impl InviteBundleSealed {
         let mut r = Reader::new(input);
         header(&mut r)?;
         let nonce = *r.array::<XNONCE_LEN>()?;
-        let ciphertext = boxed::<{ INVITE_BUNDLE_LEN + AEAD_TAG_LEN }>(&mut r)?;
+        // of any other length it's told as what a reader of a fixed size would say
+        let left = r.remaining();
+        let n = if left < INVITE_BUNDLE_PERSONAL_LEN + AEAD_TAG_LEN { INVITE_BUNDLE_LEN } else { INVITE_BUNDLE_PERSONAL_LEN };
+        let ciphertext = r.bytes(n + AEAD_TAG_LEN)?.to_vec();
         r.finish()?;
         Ok(Self { nonce, ciphertext })
     }
@@ -365,7 +393,7 @@ fn zero_range(v: &mut [u8], at: usize, n: usize) {
 
 // ------------------------------------------------------------------------------- request body
 
-/// Request body (M1a spec §6.6, C1), 936 B, inside the session.
+/// Request body (M1a spec §6.6, C1; M5c layouts §2), 952 B, inside the session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestBody {
     /// The claimed account (M1a spec §6.9).
@@ -378,9 +406,12 @@ pub struct RequestBody {
     pub access_mac: Option<[u8; 32]>,
     /// Single-use: empty; reusable: exactly 48.
     pub tokens: Vec<[u8; INTRO_TOKEN_LEN]>,
+    /// The word that was in the link: with a personal (reusable) one always, else never.
+    pub word: Option<Word>,
 }
 
 const TOKENS_OFFSET: usize = 165;
+const REQUEST_WORD_OFFSET: usize = TOKENS_OFFSET + INTRO_TOKENS as usize * INTRO_TOKEN_LEN;
 
 impl RequestBody {
     fn validate(&self, kind: InviteKind) -> Result<()> {
@@ -396,6 +427,9 @@ impl RequestBody {
         }
         if !tokens_ok {
             return Err(WireError::new(ErrorKind::OutOfRange(Field::TokenCount), 164));
+        }
+        if self.word.is_some() != (kind == InviteKind::Reusable) {
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::LinkWord), REQUEST_WORD_OFFSET));
         }
         Ok(())
     }
@@ -418,7 +452,14 @@ impl RequestBody {
             w.bytes(t)?;
         }
         w.zeros((INTRO_TOKENS as usize - self.tokens.len()) * INTRO_TOKEN_LEN)?;
-        w.zeros(3)?;
+        match &self.word {
+            Some(x) => {
+                w.u8(x.kind as u8)?;
+                w.bytes(&x.word)?;
+            }
+            None => w.zeros(1 + INVITE_KEY_LEN)?,
+        }
+        w.zeros(2)?;
         w.finish()?;
         Ok(out)
     }
@@ -453,10 +494,18 @@ impl RequestBody {
             tokens.push(*r.array::<INTRO_TOKEN_LEN>()?);
         }
         r.zeros((INTRO_TOKENS as usize - tc) * INTRO_TOKEN_LEN, ErrorKind::PaddingNonZero)?;
-        r.zeros(3, ErrorKind::PaddingNonZero)?;
+        let w_at = r.offset();
+        let word = match r.u8()? {
+            0 => {
+                r.zeros(INVITE_KEY_LEN, ErrorKind::PaddingNonZero)?;
+                None
+            }
+            k => Some(Word { kind: WordKind::from_u8(k, w_at)?, word: *r.array()? }),
+        };
+        r.zeros(2, ErrorKind::PaddingNonZero)?;
         r.finish()?;
         debug_assert_eq!(TOKENS_OFFSET, tc_at + 1);
-        let b = Self { requester_id, name, reply_key, access_mac, tokens };
+        let b = Self { requester_id, name, reply_key, access_mac, tokens, word };
         b.validate(kind)?;
         Ok(b)
     }

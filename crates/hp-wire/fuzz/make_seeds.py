@@ -18,14 +18,14 @@ SEEDS = {
     "bundle": ["bundle_*.hex"],
     "symbol_payload": ["symbol_payload.hex"],
     "invite_payload": ["invite_*.hex"],
-    "invite_link": ["invite_single.txt", "invite_reusable.txt"],
+    "invite_link": ["invite_single.txt", "invite_reusable.txt", "invite_introduced.txt"],
     "invite_qr": ["invite_*.txt"],
     "manifest": ["manifest_*.hex"],
     "prekey_record": ["prekey_record.hex"],
     "presence_plain": ["presence_plain_*.hex"],
     "presence_sealed": ["presence_sealed.hex"],
     "invite_bundle": ["invite_bundle_single.hex", "invite_bundle_reusable.hex"],
-    "invite_bundle_sealed": ["invite_bundle_sealed.hex"],
+    "invite_bundle_sealed": ["invite_bundle_sealed.hex", "invite_bundle_sealed_personal.hex"],
     "contact_request": ["contact_request_*.hex"],
     "address_key_set": ["address_key_set_*.hex"],
     "vault_blob": ["vault_blob.hex"],
@@ -75,7 +75,10 @@ DEVLINK_MSG_SEEDS = [("devlink_hello.hex", 0x01), ("devlink_offer.hex", 0x02), (
 BODY_N_SEEDS = [("ratchet_body.hex", 3)]
 
 # request_body: the target reads a kind byte first (even = single-use, odd = reusable).
-BODY_SEEDS = [("request_body_single.hex", 0), ("request_body_reusable.hex", 1)]
+BODY_SEEDS = [("request_body_single.hex", 0), ("request_body_reusable.hex", 1), ("request_body_introduced.hex", 1)]
+
+# block_object: the target reads one byte first, which of the five it is (M5c layouts §2, §3, §5).
+BLOCK_SEEDS = [("mark_list.hex", 0), ("marks_one.hex", 1), ("marks_two.hex", 1), ("block_notice.hex", 2), ("unblock_plain.hex", 3), ("unblock_plain_link.hex", 3), ("unblock_sealed.hex", 4)]
 
 
 def main():
@@ -139,7 +142,7 @@ def main():
         with open(os.path.join(out, "seed-" + name), "wb") as f:
             f.write(data)
     print(f"devlink_msg: {len(DEVLINK_MSG_SEEDS)} seeds")
-    for target, seeds in (("mailbox_msg", MAILBOX_MSG_SEEDS), ("reintro_notice", REINTRO_NOTICE_SEEDS), ("reintro_msg", REINTRO_MSG_SEEDS)):
+    for target, seeds in (("mailbox_msg", MAILBOX_MSG_SEEDS), ("reintro_notice", REINTRO_NOTICE_SEEDS), ("reintro_msg", REINTRO_MSG_SEEDS), ("block_object", BLOCK_SEEDS)):
         out = os.path.join(HERE, "corpus", target)
         os.makedirs(out, exist_ok=True)
         for name, k in seeds:

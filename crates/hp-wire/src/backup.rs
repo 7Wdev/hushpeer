@@ -1,14 +1,15 @@
-//! The account-state backup version 2 and its pieces (M5a spec §6.2, §7.4).
+//! The account-state backup version 2 and its pieces (M5a spec §6.2, §7.4; M5c layouts §6). "Version 2"
+//! is the kind of backup; the `ver` of its bytes is 3 since M5c.
 //!
-//! - [`AccountBackupV2`]: `ver (1) = 0x02 ‖ seq (8) ‖ seq_device (16) ‖ made_week (4) ‖ body_len (4)
-//!   ‖ body ‖ pad`. The body is nine counted sections in order, each `section (1) ‖ count (2) ‖
+//! - [`AccountBackupV2`]: `ver (1) = 0x03 ‖ seq (8) ‖ seq_device (16) ‖ made_week (4) ‖ body_len (4)
+//!   ‖ body ‖ pad`. The body is ten counted sections in order, each `section (1) ‖ count (2) ‖
 //!   entries`; `pad` is zero bytes up to the next multiple of `BACKUP_V2_STEP`, and the whole is at
 //!   most `BACKUP_V2_MAX`. It is sealed in `hp-identity` with the associated data
 //!   `NET_RECOVERY_BACKUP ‖ 0x02 ‖ account_id`, with no week in it, so a weekly retag (§6.1) keeps
 //!   it readable; `seq` inside the seal orders the posts. A mailbox sees only its size, to within
 //!   16 KiB.
-//! - [`BackupPiece`]: `ver (1) = 0x02 ‖ index (1) ‖ count (1) ‖ data`, a cut of the sealed blob
-//!   small enough to be held and served as one cached bundle (`INVITE_BUNDLE_MAX`; provisional).
+//! - [`BackupPiece`]: `ver (1) = 0x03 ‖ index (1) ‖ count (1) ‖ data`, a cut of the sealed blob
+//!   small enough to be held and served as one cached bundle (`BACKUP_PIECE_MAX`; provisional).
 //!
 //! `Reintroduce` (`ver = 0x01`) is retired; its replacement is `beacon::ReintroNotice`.
 //!
@@ -20,7 +21,7 @@ use zeroize::Zeroizing;
 use crate::codec::Reader;
 use crate::consts::{
     ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, OWN_ADDRESS_KEY_SET_LEN, BACKUP_PIECES_MAX, BACKUP_PIECE_DATA_MAX, BACKUP_V2_MAX, BACKUP_V2_SEALED_MAX,
-    BACKUP_V2_STEP, DEVICE_ID_LEN, SYNC_COUNTER_MAX, DISPLAY_NAME_MAX, MAILBOXES_MAX, MANIFEST_MAX_DEVICES, TAG_LEN,
+    BACKUP_V2_STEP, DEVICE_ID_LEN, SYNC_BLOCK_KEY_LEN, SYNC_COUNTER_MAX, DISPLAY_NAME_MAX, MAILBOXES_MAX, MANIFEST_MAX_DEVICES, TAG_LEN,
 };
 use crate::devrecord::{
     get_aks, get_invite_prekey, get_own_aks, put_aks, put_own_aks, put_invite_prekey, secret, InvitePrekeyFields, InviteRow, MailboxOwn, Setting,
@@ -28,9 +29,10 @@ use crate::devrecord::{
 };
 use crate::error::{ErrorKind, Field, Result, WireError};
 use crate::identity::{AddressKeySet, OwnAddressKeySet, SecretKey32};
+use crate::sync::{block_key, sync_kind, whole_op_key, OpId, SyncOp, SYNC_HEADER_LEN};
 
 /// `ver` of `AccountBackupV2` and of a `BackupPiece`.
-pub const BACKUP_V2_VERSION: u8 = 0x02;
+pub const BACKUP_V2_VERSION: u8 = 0x03;
 /// `ver ‖ body_len`.
 pub const BACKUP_V2_HEADER_LEN: usize = 1 + 8 + DEVICE_ID_LEN + 4 + 4;
 
@@ -50,6 +52,9 @@ pub mod section {
     pub const MANIFEST_FLOOR: u8 = 8;
     /// `left_out (4)`: contacts that did not fit (count 1).
     pub const LEFT_OUT: u8 = 9;
+    /// Sync ops, whole: `len (2) ‖ op`, strictly ascending by kind and key (M5c layouts §6). 10 is
+    /// kept for groups.
+    pub const OPS: u8 = 11;
 }
 
 fn oor(f: Field, at: usize) -> WireError {
@@ -58,9 +63,10 @@ fn oor(f: Field, at: usize) -> WireError {
 
 const CONTACT_FLAG_VERIFIED: u8 = 1;
 const CONTACT_FLAG_REINTRO: u8 = 2;
+const CONTACT_FLAG_UNANSWERED: u8 = 4;
 
 /// One contact in the backup (§6.2): `account_id (32) ‖ name_len (1) ‖ name ‖ nickname_len (1) ‖
-/// nickname ‖ flags (1: 1 verified, 2 reintro) ‖ AddressKeySet (318) ‖ device_count (1, 1..=8) ‖
+/// nickname ‖ flags (1: 1 verified, 2 reintro, 4 not answered yet) ‖ AddressKeySet (318) ‖ device_count (1, 1..=8) ‖
 /// device_id (16) × device_count ‖ reintro_secret (32, when the flag is set)`. Names are length
 /// prefixed here (the blob is padded as a whole), at most `DISPLAY_NAME_MAX` bytes each.
 #[derive(Debug)]
@@ -74,6 +80,8 @@ pub struct BackupContact {
     /// Distinct, never all zero.
     pub device_ids: Vec<[u8; DEVICE_ID_LEN]>,
     pub reintro_secret: Option<SecretKey32>,
+    /// As in the contact's row (M5c layouts §6).
+    pub unanswered: bool,
 }
 
 impl BackupContact {
@@ -114,6 +122,9 @@ impl BackupContact {
         if self.reintro_secret.is_some() {
             flags |= CONTACT_FLAG_REINTRO;
         }
+        if self.unanswered {
+            flags |= CONTACT_FLAG_UNANSWERED;
+        }
         v.push(flags);
         put_aks(v, &self.aks)?;
         v.push(n as u8);
@@ -132,7 +143,7 @@ impl BackupContact {
         let nickname = text(r)?;
         let f_at = r.offset();
         let flags = r.u8()?;
-        if flags & !(CONTACT_FLAG_VERIFIED | CONTACT_FLAG_REINTRO) != 0 {
+        if flags & !(CONTACT_FLAG_VERIFIED | CONTACT_FLAG_REINTRO | CONTACT_FLAG_UNANSWERED) != 0 {
             return Err(WireError::new(ErrorKind::ReservedNonZero, f_at));
         }
         let aks = get_aks(r)?;
@@ -156,7 +167,16 @@ impl BackupContact {
         } else {
             None
         };
-        Ok(Self { account_id, name, nickname, verified: flags & CONTACT_FLAG_VERIFIED != 0, aks, device_ids, reintro_secret })
+        Ok(Self {
+            account_id,
+            name,
+            nickname,
+            verified: flags & CONTACT_FLAG_VERIFIED != 0,
+            aks,
+            device_ids,
+            reintro_secret,
+            unanswered: flags & CONTACT_FLAG_UNANSWERED != 0,
+        })
     }
 }
 
@@ -181,13 +201,81 @@ fn check_ids(ids: &[[u8; DEVICE_ID_LEN]], at: usize) -> Result<()> {
     Ok(())
 }
 
-/// A blocked account: `account_id (32) ‖ blocked_ms (8) ‖ source (1: 1 contact, 2 group member,
-/// 3 request)`, as the state record.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A `Block` that stands, with the id of its op, so that an `Unblock` can name it after a restore
+/// (M5c layouts §6): `counter (8) ‖ device_id (16) ‖ account_id (32) ‖ blocked_ms (8) ‖ source (1) ‖
+/// again (1) ‖ S (32)`. An account can have several; they're in the order of [`BackupBlock::order`].
+#[derive(Debug)]
 pub struct BackupBlock {
+    pub id: OpId,
     pub account_id: [u8; ACCOUNT_ID_LEN],
     pub blocked_ms: u64,
     pub source: u8,
+    pub again: bool,
+    /// Not zero.
+    pub secret: SecretKey32,
+}
+
+/// `BackupBlock`'s length.
+pub const BACKUP_BLOCK_LEN: usize = 8 + DEVICE_ID_LEN + ACCOUNT_ID_LEN + 8 + 1 + 1 + 32;
+
+impl BackupBlock {
+    /// `account_id ‖ counter ‖ device_id`.
+    pub fn order(&self) -> [u8; SYNC_BLOCK_KEY_LEN] {
+        block_key(&self.account_id, &self.id)
+    }
+
+    fn encode_into(&self, v: &mut Vec<u8>) -> Result<()> {
+        if !self.id.is_valid() || !(1..=3).contains(&self.source) || self.secret.expose_secret() == &[0; 32] {
+            return Err(oor(Field::DevlinkValue, v.len()));
+        }
+        v.extend_from_slice(&self.id.counter.to_be_bytes());
+        v.extend_from_slice(&self.id.device_id);
+        v.extend_from_slice(&self.account_id);
+        v.extend_from_slice(&self.blocked_ms.to_be_bytes());
+        v.extend_from_slice(&[self.source, u8::from(self.again)]);
+        v.extend_from_slice(self.secret.expose_secret());
+        Ok(())
+    }
+
+    fn decode_from(r: &mut Reader<'_>) -> Result<Self> {
+        let at = r.offset();
+        let id = OpId { counter: r.u64()?, device_id: *r.array()? };
+        let account_id = *r.array()?;
+        let blocked_ms = r.u64()?;
+        let (source, again) = (r.u8()?, r.u8()?);
+        let secret = secret(r)?;
+        if !id.is_valid() || !(1..=3).contains(&source) || again > 1 || secret.expose_secret() == &[0; 32] {
+            return Err(oor(Field::DevlinkValue, at));
+        }
+        Ok(Self { id, account_id, blocked_ms, source, again: again == 1, secret })
+    }
+}
+
+/// What a backup may say as a whole op: blocks have a section of their own, and to whom the copies
+/// of the link went isn't in it (M5c layouts §4).
+pub fn backup_op_kind(kind: u8) -> bool {
+    use sync_kind::*;
+    matches!(kind, CAME | MARK | DOOR_OPENED | HEARD_AHEAD | DOOR_LIST | BLOCKED_BY)
+}
+
+/// The order of the section `OPS`: by kind and key.
+fn op_order(op: &SyncOp) -> Option<(u8, Vec<u8>)> {
+    let kind = op.body.kind();
+    let key = whole_op_key(op)?;
+    backup_op_kind(kind).then_some((kind, key))
+}
+
+/// Whether the ops are of these kinds and strictly ascending by kind and key.
+fn ops_in_order(ops: &[SyncOp]) -> bool {
+    let mut before = None;
+    for op in ops {
+        let Some(o) = op_order(op) else { return false };
+        if before.as_ref().is_some_and(|b| *b >= o) {
+            return false;
+        }
+        before = Some(o);
+    }
+    true
 }
 
 /// An invite prekey, as the state record (68 B).
@@ -222,6 +310,7 @@ pub struct AccountBackupV2 {
     pub own_aks: OwnAddressKeySet,
     /// The newest-active contacts that fit.
     pub contacts: Vec<BackupContact>,
+    /// Strictly ascending by [`BackupBlock::order`].
     pub blocks: Vec<BackupBlock>,
     pub mailboxes: Vec<MailboxOwn>,
     /// Reusable invites (kind 2) with their options and labels.
@@ -232,6 +321,8 @@ pub struct AccountBackupV2 {
     pub manifest_floor: u64,
     /// How many contacts were left out because they did not fit.
     pub left_out: u32,
+    /// Of the kinds that [`backup_op_kind`] names, strictly ascending by kind and key.
+    pub ops: Vec<SyncOp>,
 }
 
 fn count(n: usize, at: usize) -> Result<[u8; 2]> {
@@ -241,16 +332,17 @@ fn count(n: usize, at: usize) -> Result<[u8; 2]> {
 impl AccountBackupV2 {
     /// The body's length (sections only).
     pub fn body_len(&self) -> usize {
-        9 * 3
+        10 * 3
             + OWN_ADDRESS_KEY_SET_LEN
             + self.contacts.iter().map(BackupContact::encoded_len).sum::<usize>()
-            + self.blocks.len() * (ACCOUNT_ID_LEN + 9)
+            + self.blocks.len() * BACKUP_BLOCK_LEN
             + self.mailboxes.len() * MAILBOX_ROW_LEN
             + self.invites.len() * INVITE_ROW_LEN
             + self.invite_prekeys.len() * INVITE_PREKEY_LEN
             + self.settings.iter().map(Setting::encoded_len).sum::<usize>()
             + 8
             + 4
+            + self.ops.iter().map(|o| 2 + o.encoded_len()).sum::<usize>()
     }
 
     /// The padded length: header and body, rounded up to `BACKUP_V2_STEP`. The caller drops the
@@ -274,6 +366,12 @@ impl AccountBackupV2 {
         }
         if self.invites.iter().any(|i| i.kind != 2) {
             return Err(oor(Field::Kind, 0));
+        }
+        if self.blocks.windows(2).any(|w| w.first().map(BackupBlock::order) >= w.last().map(BackupBlock::order)) {
+            return Err(WireError::new(ErrorKind::NotSorted(Field::BackupSection), 0));
+        }
+        if !ops_in_order(&self.ops) {
+            return Err(WireError::new(ErrorKind::NotSorted(Field::SyncKind), 0));
         }
         if self.seq == 0 || self.seq >= SYNC_COUNTER_MAX {
             return Err(oor(Field::BackupSeq, 1));
@@ -301,12 +399,7 @@ impl AccountBackupV2 {
         }
         head(&mut v, section::BLOCKS, self.blocks.len())?;
         for b in &self.blocks {
-            if !(1..=3).contains(&b.source) {
-                return Err(oor(Field::DevlinkValue, v.len() + 40));
-            }
-            v.extend_from_slice(&b.account_id);
-            v.extend_from_slice(&b.blocked_ms.to_be_bytes());
-            v.push(b.source);
+            b.encode_into(&mut v)?;
         }
         head(&mut v, section::MAILBOXES, self.mailboxes.len())?;
         for m in &self.mailboxes {
@@ -328,6 +421,12 @@ impl AccountBackupV2 {
         v.extend_from_slice(&self.manifest_floor.to_be_bytes());
         head(&mut v, section::LEFT_OUT, 1)?;
         v.extend_from_slice(&self.left_out.to_be_bytes());
+        head(&mut v, section::OPS, self.ops.len())?;
+        for o in &self.ops {
+            let b = o.encode()?;
+            v.extend_from_slice(&u16::try_from(b.len()).map_err(|_| oor(Field::SyncLen, 0))?.to_be_bytes());
+            v.extend_from_slice(&b);
+        }
         debug_assert_eq!(v.len(), BACKUP_V2_HEADER_LEN + self.body_len());
         v.resize(total, 0);
         Ok(v)
@@ -377,16 +476,14 @@ impl AccountBackupV2 {
             contacts.push(BackupContact::decode_from(b).map_err(wrap)?);
         }
         let n = sec(b, section::BLOCKS)?;
-        let mut blocks = Vec::with_capacity(n.min(b.remaining() / (ACCOUNT_ID_LEN + 9)));
+        let mut blocks: Vec<BackupBlock> = Vec::with_capacity(n.min(b.remaining() / BACKUP_BLOCK_LEN));
         for _ in 0..n {
-            let account_id = *b.array().map_err(wrap)?;
-            let blocked_ms = b.u64().map_err(wrap)?;
             let at = base + b.offset();
-            let source = b.u8().map_err(wrap)?;
-            if !(1..=3).contains(&source) {
-                return Err(oor(Field::DevlinkValue, at));
+            let x = BackupBlock::decode_from(b).map_err(wrap)?;
+            if blocks.last().is_some_and(|l| l.order() >= x.order()) {
+                return Err(WireError::new(ErrorKind::NotSorted(Field::BackupSection), at));
             }
-            blocks.push(BackupBlock { account_id, blocked_ms, source });
+            blocks.push(x);
         }
         let at = base + b.offset();
         let n = sec(b, section::MAILBOXES)?;
@@ -428,19 +525,30 @@ impl AccountBackupV2 {
         let n = sec(b, section::LEFT_OUT)?;
         one(n, b)?;
         let left_out = b.u32().map_err(wrap)?;
+        let ops_at = base + b.offset();
+        let n = sec(b, section::OPS)?;
+        let mut ops = Vec::with_capacity(n.min(b.remaining() / SYNC_HEADER_LEN));
+        for _ in 0..n {
+            let len = usize::from(b.u16().map_err(wrap)?);
+            let at = base + b.offset();
+            ops.push(SyncOp::decode(b.bytes(len).map_err(wrap)?).map_err(|e| WireError::new(e.kind, e.offset + at))?);
+        }
+        if !ops_in_order(&ops) {
+            return Err(WireError::new(ErrorKind::NotSorted(Field::SyncKind), ops_at));
+        }
         if b.remaining() != 0 {
             return Err(WireError::new(ErrorKind::TrailingBytes, base + b.offset()));
         }
         let pad = r.remaining();
         r.zeros(pad, ErrorKind::PaddingNonZero)?;
         r.finish()?;
-        Ok(Self { seq, seq_device, made_week, own_aks, contacts, blocks, mailboxes, invites, invite_prekeys, settings, manifest_floor, left_out })
+        Ok(Self { seq, seq_device, made_week, own_aks, contacts, blocks, mailboxes, invites, invite_prekeys, settings, manifest_floor, left_out, ops })
     }
 }
 
 // ------------------------------------------------------------------------------ pieces
 
-/// One piece of a sealed backup (§6.1; provisional, for orch): `ver (1) = 0x02 ‖ index (1) ‖
+/// One piece of a sealed backup (§6.1; provisional, for orch): `ver (1) = 0x03 ‖ index (1) ‖
 /// count (1) ‖ data`. Every piece but the last carries `BACKUP_PIECE_DATA_MAX` bytes. A piece is
 /// a cut of sealed bytes, so it reveals nothing alone; the restorer authenticates only the whole.
 #[derive(Clone, Debug, PartialEq, Eq)]

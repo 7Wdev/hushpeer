@@ -119,6 +119,17 @@ pub enum Field {
     PairMade,
     /// An all-zero pair key.
     PairKey,
+    // M5c (docs/spec/M5c-layouts.md)
+    /// The word in a personal link or a request: its kind, or one where none may be.
+    LinkWord,
+    /// A device's mark, their number or their order.
+    Mark,
+    /// An all-zero secret of a block.
+    BlockSecret,
+    /// How an account came (`Came`).
+    Way,
+    /// The number of a key.
+    KeyNumber,
 }
 
 /// What went wrong.

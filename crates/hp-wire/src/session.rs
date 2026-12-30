@@ -6,7 +6,7 @@ use zeroize::Zeroize;
 
 use crate::codec::{Reader, Writer};
 use crate::consts::{
-    fragment_count, CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENTS_MAX, FRAGMENT_DATA_LEN, FRAGMENT_FIRST_LEN, FRAGMENT_HASH_LEN, HAVE_IDS_MAX, OBJECT_FMT_V1, PQ_PIECES_MAX, PQ_PIECE_LEN, RATCHET_BODY_LEN, RATCHET_HEADER_LEN, SESSION_NUMBER_LIMIT,
+    fragment_count, CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENTS_MAX, FRAGMENT_DATA_LEN, FRAGMENT_FIRST_LEN, FRAGMENT_HASH_LEN, HAVE_IDS_MAX, OBJECT_FMT_V1, PQ_PIECES_MAX, PQ_PIECE_LEN, RATCHET_BODY_LEN, RATCHET_HEADER_LEN, REQUEST_BODY_LEN, SESSION_NUMBER_LIMIT,
     SUITE_V2, XWH_CIPHERTEXT_LEN, XWING_CIPHERTEXT_LEN,
 };
 use crate::error::{ErrorKind, Field, Result, WireError};
@@ -30,7 +30,7 @@ impl SetupMode {
     pub const fn e_len(self) -> usize {
         match self {
             Self::Contact => 48 + 16,
-            Self::Invite => 2168 + 16,
+            Self::Invite => 1_232 + REQUEST_BODY_LEN + 16,
         }
     }
     /// Length of the whole setup message.
@@ -123,6 +123,19 @@ pub const ETYPE_SETUP: u8 = 0x13;
 pub const ETYPE_REQUEST: u8 = 0x14;
 pub const ETYPE_INVITE_BUNDLE: u8 = 0x15;
 pub const ETYPE_REINTRO: u8 = 0x16;
+/// The end of a block, told to who was blocked (M5c layouts §5): always one fragment. (`0x17` is for
+/// the groups' sender keys, M5b.)
+pub const ETYPE_UNBLOCK: u8 = 0x18;
+
+/// The objects that travel in fragments.
+fn is_fragment(etype: u8) -> bool {
+    matches!(etype, ETYPE_SETUP..=ETYPE_REINTRO | ETYPE_UNBLOCK)
+}
+
+/// Those that are never longer than one.
+fn is_one_fragment(etype: u8) -> bool {
+    matches!(etype, ETYPE_REINTRO | ETYPE_UNBLOCK)
+}
 
 /// One 400 B envelope (M1b §6). A bundle carries it under its cover (§6.7).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,7 +174,7 @@ impl RatchetEnvelope {
 /// the first fragment, takes a hash (`hp-session`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fragment {
-    /// The object's type, `ETYPE_SETUP` to `ETYPE_REINTRO`.
+    /// The object's type, `ETYPE_SETUP` to `ETYPE_REINTRO`, or `ETYPE_UNBLOCK`.
     pub obj: u8,
     pub object_id: [u8; 8],
     pub part: FragmentPart,
@@ -276,11 +289,11 @@ impl Envelope {
                 let sealed = Box::new(*r.array::<{ CONTENT_CHUNK_DATA_LEN + 16 }>()?);
                 Envelope::Chunk(ContentChunk { content_id, index, count, sealed })
             }
-            obj @ ETYPE_SETUP..=ETYPE_REINTRO => {
+            obj if is_fragment(obj) => {
                 let object_id = *r.array::<8>()?;
                 let index = r.u8()?;
                 // before the number of fragments is known, and before any memory is taken
-                if usize::from(index) >= FRAGMENTS_MAX || (obj == ETYPE_REINTRO && index != 0) {
+                if usize::from(index) >= FRAGMENTS_MAX || (is_one_fragment(obj) && index != 0) {
                     return Err(oor(Field::Kind, 9));
                 }
                 let part = if index == 0 {
@@ -310,14 +323,14 @@ impl Envelope {
 }
 
 fn check_fragment(f: &Fragment) -> Result<()> {
-    if !(ETYPE_SETUP..=ETYPE_REINTRO).contains(&f.obj) {
+    if !is_fragment(f.obj) {
         return Err(oor(Field::Kind, 0));
     }
     match &f.part {
         FragmentPart::First { total_len, list, data } => {
             let tl = usize::from(*total_len);
             let count = list.len() + 1;
-            if fragment_count(tl).map(usize::from) != Some(count) || (f.obj == ETYPE_REINTRO && count != 1) {
+            if fragment_count(tl).map(usize::from) != Some(count) || (is_one_fragment(f.obj) && count != 1) {
                 return Err(oor(Field::SetupLen, 10));
             }
             if data.len() != FRAGMENT_FIRST_LEN - FRAGMENT_HASH_LEN * list.len() {
@@ -329,7 +342,7 @@ fn check_fragment(f: &Fragment) -> Result<()> {
             }
         }
         FragmentPart::Next { index, .. } => {
-            if *index == 0 || usize::from(*index) >= FRAGMENTS_MAX || f.obj == ETYPE_REINTRO {
+            if *index == 0 || usize::from(*index) >= FRAGMENTS_MAX || is_one_fragment(f.obj) {
                 return Err(oor(Field::Kind, 9));
             }
         }
@@ -702,6 +715,15 @@ pub mod ctype {
     /// M1b §6.7: `sync::MailboxFetched`, the bundles that an owner's device has got and gives no ack
     /// for. To that mailbox's device alone, on its bound link. A control type, never shown.
     pub const MAILBOX_FETCHED: u8 = 0x1E;
+    /// M5c §2.1: `block::BlockNotice`, "you're blocked". To one device, never makes a session, and
+    /// counts only from a device of that account's manifest that stands. A control type.
+    pub const BLOCK_NOTICE: u8 = 0x1F;
+    /// M5c §3.2: `block::Marks`, the sending device's marks for the account that it writes to. To all
+    /// of that account's devices. A control type, never shown.
+    pub const MARKS: u8 = 0x20;
+    /// M5c §3.2: `block::MarkList`, the list behind the sender's personal link, with their first
+    /// answer. To one device. A control type, never shown.
+    pub const DOOR_LIST: u8 = 0x21;
     /// Typing indicator; only inside an Ephemeral device message (M3 spec §6.2).
     pub const TYPING: u8 = 0x0A;
     /// Text with a link preview (M3 spec §6.2).
@@ -714,7 +736,8 @@ pub const PREVIEW_TITLE_MAX: usize = 200;
 pub const PREVIEW_DESC_MAX: usize = 500;
 
 /// Content object (§9.1). The payload is wiped on drop, because `SYNC`, `MAILBOX_ASK`,
-/// `MAILBOX_BACKUP` and `PAIR_KEY` payloads carry keys (M5a §7.4), and `Debug` prints only its length.
+/// `MAILBOX_BACKUP`, `PAIR_KEY` (M5a §7.4) and `BLOCK_NOTICE` payloads carry keys, and `Debug` prints
+/// only its length.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ContentObject {
     pub ctype: u8,
@@ -832,6 +855,11 @@ pub enum Content {
     /// A valid `pair::PairKeyMsg` (it may hold the key; decode the payload with
     /// `PairKeyMsg::decode`).
     PairKey,
+    /// A valid `block::BlockNotice` (it holds the block's secret; decode the payload with
+    /// `BlockNotice::decode`).
+    BlockNotice,
+    Marks(crate::block::Marks),
+    DoorList(crate::block::MarkList),
 }
 
 fn utf8(b: &[u8], at: usize) -> Result<String> {
@@ -986,6 +1014,12 @@ impl Content {
                 crate::pair::PairKeyMsg::decode(r.bytes(p.len())?)?;
                 Content::PairKey
             }
+            ctype::BLOCK_NOTICE => {
+                crate::block::BlockNotice::decode(r.bytes(p.len())?)?;
+                Content::BlockNotice
+            }
+            ctype::MARKS => Content::Marks(crate::block::Marks::decode(r.bytes(p.len())?)?),
+            ctype::DOOR_LIST => Content::DoorList(crate::block::MarkList::decode(r.bytes(p.len())?)?),
             _ => return Err(WireError::new(ErrorKind::UnknownType, 1)),
         };
         r.finish()?;

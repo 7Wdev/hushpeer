@@ -49,13 +49,14 @@ fn same_invite(a: &Invite, b: &Invite) {
     assert_eq!(a.account_id, b.account_id);
     assert_eq!(a.seed.expose_secret(), b.seed.expose_secret());
     assert_eq!(a.expiry, b.expiry);
+    assert_eq!(a.word, b.word);
     assert_eq!(a.nodes, b.nodes);
     assert_eq!(a.hints, b.hints);
 }
 
 #[test]
 fn golden_invites() {
-    for (name, inv) in [("invite_single", invite_single()), ("invite_reusable", invite_reusable())] {
+    for (name, inv) in [("invite_single", invite_single()), ("invite_reusable", invite_reusable()), ("invite_introduced", invite_introduced())] {
         let v = golden(name, &inv.encode_link_payload().unwrap());
         same_invite(&Invite::decode_link_payload(&v).unwrap(), &inv);
         let link = inv.to_link().unwrap();
@@ -79,7 +80,11 @@ fn invite_sizes() {
     max.hints = Hints::default();
     assert_eq!(max.encode_link_payload().unwrap().len(), 145);
     assert_eq!(max.to_link().unwrap().len(), 207);
-    assert_eq!(invite_reusable().encode_link_payload().unwrap().len(), 73);
+    // a personal link has the word and the tag of its request, 25 B (M5c layouts §2)
+    assert_eq!(invite_reusable().encode_link_payload().unwrap().len(), 73 + 25);
+    max.kind = InviteKind::Reusable;
+    max.word = invite_reusable().word;
+    assert_eq!(max.encode_link_payload().unwrap().len(), 145 + 25);
 }
 
 #[test]
@@ -324,11 +329,29 @@ fn rejects_invites() {
     assert_eq!(kind(edit(&|b| b[71] = 5)), ErrorKind::OutOfRange(Field::NodeCount));
     assert_eq!(kind(edit(&|b| b[72 + 16..72 + 18].copy_from_slice(&[0, 0]))), ErrorKind::OutOfRange(Field::Node));
     assert_eq!(kind(edit(&|b| b[72..72 + 16].copy_from_slice(&[0; 16]))), ErrorKind::OutOfRange(Field::Node));
-    // Reusable with no expiry is fine.
+    // Reusable with no expiry is fine, but never without its word.
     let mut b = invite_single().encode_link_payload().unwrap();
     b[2] = 0x02;
     b[67..71].copy_from_slice(&[0; 4]);
+    assert!(Invite::decode_link_payload(&b).is_err(), "a personal link without a word");
+    let word = [&[1u8][..], &pat::<16>(1), &pat::<8>(2)].concat();
+    b.splice(71..71, word);
     Invite::decode_link_payload(&b).unwrap();
+    for k in [0u8, 3, 0xFF] {
+        b[71] = k;
+        assert_eq!(kind(Invite::decode_link_payload(&b)), ErrorKind::OutOfRange(Field::LinkWord), "word kind {k}");
+    }
+    // The kind of the link and the word go together, for the encoder too.
+    assert!(Invite { word: None, ..invite_reusable() }.encode_link_payload().is_err());
+    assert!(Invite { word: invite_reusable().word, ..invite_single() }.encode_link_payload().is_err());
+    // Format 1, from before the word, is no longer read.
+    let mut b = invite_reusable().encode_link_payload().unwrap();
+    assert_eq!(b[1], INVITE_FMT_V2);
+    b[1] = 1;
+    assert_eq!(kind(Invite::decode_link_payload(&b)), ErrorKind::UnknownFormat);
+    // Whoever has the word comes in by it: it isn't printed.
+    let shown = format!("{:?}", invite_introduced().word);
+    assert!(shown.contains("Intro") && !shown.contains(&format!("{}", pat::<16>(0x78)[3])), "{shown}");
 
     // Hints in a link; hint rules in a QR payload.
     let qr = invite_qr().encode_qr_payload().unwrap();

@@ -6,8 +6,9 @@ use crate::base64url;
 use crate::codec::{Reader, Writer};
 use crate::consts::{
     ACCOUNT_ID_LEN, BLE_SERVICE_DATA_LEN, ENDPOINT_LEN, INVITE_LINK_PREFIX, INVITE_MAX_HINTS,
-    INVITE_MAX_NODES, INVITE_SEED_LEN, OBJECT_FMT_V1, SUITE_V2,
+    INVITE_FMT_V2, INVITE_KEY_LEN, INVITE_MAX_NODES, INVITE_SEED_LEN, SUITE_V2, TAG_LEN,
 };
+use crate::block::{LinkWord, Word, WordKind};
 use crate::endpoint::Endpoint;
 use crate::error::{ErrorKind, Field, Result, WireError};
 
@@ -63,6 +64,8 @@ pub struct Invite {
     pub seed: InviteSeed,
     /// Unix minutes; 0 = no expiry (reusable links only).
     pub expiry: u32,
+    /// In a personal (reusable) link always, in a one-time one never (M5c layouts §2).
+    pub word: Option<LinkWord>,
     /// Up to 4 DHT nodes.
     pub nodes: Vec<Endpoint>,
     /// QR payload only; must be empty in a link.
@@ -76,19 +79,34 @@ fn check_endpoint(e: &Endpoint, offset: usize, field: Field) -> Result<()> {
     Ok(())
 }
 
+/// Offset of `expiry`, and of what comes after it.
+const EXPIRY_AT: usize = 67;
+const WORD_AT: usize = EXPIRY_AT + 4;
+/// `word_kind ‖ word ‖ tag`, in a personal link.
+const WORD_LEN: usize = 1 + INVITE_KEY_LEN + TAG_LEN;
+
 impl Invite {
+    /// Offset of the number of nodes.
+    fn nodes_at(&self) -> usize {
+        WORD_AT + if self.word.is_some() { WORD_LEN } else { 0 }
+    }
+
     fn validate(&self, allow_hints: bool) -> Result<()> {
         if self.kind == InviteKind::SingleUse && self.expiry == 0 {
-            return Err(WireError::new(ErrorKind::OutOfRange(Field::Expiry), 67));
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::Expiry), EXPIRY_AT));
         }
+        if self.word.is_some() != (self.kind == InviteKind::Reusable) {
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::LinkWord), WORD_AT));
+        }
+        let nodes_at = self.nodes_at();
         if self.nodes.len() > usize::from(INVITE_MAX_NODES) {
-            return Err(WireError::new(ErrorKind::OutOfRange(Field::NodeCount), 71));
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::NodeCount), nodes_at));
         }
         for (i, n) in self.nodes.iter().enumerate() {
-            check_endpoint(n, 72 + i * ENDPOINT_LEN, Field::Node)?;
+            check_endpoint(n, nodes_at + 1 + i * ENDPOINT_LEN, Field::Node)?;
         }
         if !allow_hints && self.hints.count() > 0 {
-            return Err(WireError::new(ErrorKind::HintNotAllowed, 72 + self.nodes.len() * ENDPOINT_LEN));
+            return Err(WireError::new(ErrorKind::HintNotAllowed, nodes_at + 1 + self.nodes.len() * ENDPOINT_LEN));
         }
         if let Some(l) = &self.hints.lan {
             check_endpoint(l, 0, Field::Hint)?;
@@ -97,7 +115,7 @@ impl Invite {
     }
 
     fn encoded_len(&self) -> usize {
-        let mut n = 72 + self.nodes.len() * ENDPOINT_LEN + 1;
+        let mut n = self.nodes_at() + 1 + self.nodes.len() * ENDPOINT_LEN + 1;
         if self.hints.ble.is_some() {
             n += 2 + BLE_SERVICE_DATA_LEN;
         }
@@ -112,11 +130,16 @@ impl Invite {
         let mut out = vec![0u8; self.encoded_len()];
         let mut w = Writer::new(&mut out);
         w.u8(SUITE_V2)?;
-        w.u8(OBJECT_FMT_V1)?;
+        w.u8(INVITE_FMT_V2)?;
         w.u8(self.kind as u8)?;
         w.bytes(&self.account_id)?;
         w.bytes(self.seed.expose_secret())?;
         w.u32(self.expiry)?;
+        if let Some(l) = &self.word {
+            w.u8(l.word.kind as u8)?;
+            w.bytes(&l.word.word)?;
+            w.bytes(&l.tag)?;
+        }
         w.u8(self.nodes.len() as u8)?;
         for n in &self.nodes {
             n.write(&mut w)?;
@@ -146,7 +169,7 @@ impl Invite {
         if r.u8()? != SUITE_V2 {
             return Err(WireError::new(ErrorKind::UnknownSuite, 0));
         }
-        if r.u8()? != OBJECT_FMT_V1 {
+        if r.u8()? != INVITE_FMT_V2 {
             return Err(WireError::new(ErrorKind::UnknownFormat, 1));
         }
         let kind = match r.u8()? {
@@ -158,11 +181,20 @@ impl Invite {
         let seed = InviteSeed(*r.array::<INVITE_SEED_LEN>()?);
         let expiry = r.u32()?;
         if kind == InviteKind::SingleUse && expiry == 0 {
-            return Err(WireError::new(ErrorKind::OutOfRange(Field::Expiry), 67));
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::Expiry), EXPIRY_AT));
         }
+        let word = match kind {
+            InviteKind::SingleUse => None,
+            InviteKind::Reusable => {
+                let at = r.offset();
+                let kind = WordKind::from_u8(r.u8()?, at)?;
+                Some(LinkWord { word: Word { kind, word: *r.array()? }, tag: *r.array()? })
+            }
+        };
+        let nc_at = r.offset();
         let node_count = r.u8()?;
         if node_count > INVITE_MAX_NODES {
-            return Err(WireError::new(ErrorKind::OutOfRange(Field::NodeCount), 71));
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::NodeCount), nc_at));
         }
         let mut nodes = Vec::with_capacity(usize::from(node_count));
         for _ in 0..node_count {
@@ -202,7 +234,7 @@ impl Invite {
             }
         }
         r.finish()?;
-        Ok(Self { kind, account_id, seed, expiry, nodes, hints })
+        Ok(Self { kind, account_id, seed, expiry, word, nodes, hints })
     }
 
     /// Binary payload of an invite link (no hints).
