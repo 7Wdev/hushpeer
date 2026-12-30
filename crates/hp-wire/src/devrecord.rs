@@ -347,7 +347,7 @@ fn lww_kind(kind: u8) -> bool {
 /// (M5c layouts §6; blocks have a section of their own there).
 pub fn whole_op_kind(kind: u8) -> bool {
     use sync_kind::*;
-    matches!(kind, BLOCK | CAME | MARK | LINK_SHARED | DOOR_OPENED | HEARD_AHEAD | DOOR_LIST | BLOCKED_BY)
+    matches!(kind, BLOCK | CAME | MARK | LINK_SHARED | DOOR_OPENED | DOOR_LIST | BLOCKED_BY)
 }
 
 /// A `sync_gone` row (§4.4, §7.3; orch, 2026-12-17): a deletion, or a `Block` and its `Unblock`,

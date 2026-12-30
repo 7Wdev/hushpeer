@@ -33,6 +33,9 @@ use crate::sync::{block_key, sync_kind, whole_op_key, OpId, SyncOp, SYNC_HEADER_
 
 /// `ver` of `AccountBackupV2` and of a `BackupPiece`.
 pub const BACKUP_V2_VERSION: u8 = 0x03;
+/// `ver` of a [`BackupPiece`] (M5a §7.4), a number of its own: other objects are cut into the same
+/// pieces, and what is in the backup doesn't change them.
+pub const BACKUP_PIECE_VERSION: u8 = 0x02;
 /// `ver ‖ body_len`.
 pub const BACKUP_V2_HEADER_LEN: usize = 1 + 8 + DEVICE_ID_LEN + 4 + 4;
 
@@ -255,7 +258,7 @@ impl BackupBlock {
 /// of the link went isn't in it (M5c layouts §4).
 pub fn backup_op_kind(kind: u8) -> bool {
     use sync_kind::*;
-    matches!(kind, CAME | MARK | DOOR_OPENED | HEARD_AHEAD | DOOR_LIST | BLOCKED_BY)
+    matches!(kind, CAME | MARK | DOOR_OPENED | DOOR_LIST | BLOCKED_BY)
 }
 
 /// The order of the section `OPS`: by kind and key.
@@ -575,14 +578,14 @@ impl BackupPiece {
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.check()?;
         let mut v = Vec::with_capacity(3 + self.data.len());
-        v.extend_from_slice(&[BACKUP_V2_VERSION, self.index, self.count]);
+        v.extend_from_slice(&[BACKUP_PIECE_VERSION, self.index, self.count]);
         v.extend_from_slice(&self.data);
         Ok(v)
     }
 
     pub fn decode(input: &[u8]) -> Result<Self> {
         let mut r = Reader::new(input);
-        if r.u8()? != BACKUP_V2_VERSION {
+        if r.u8()? != BACKUP_PIECE_VERSION {
             return Err(WireError::new(ErrorKind::UnknownVersion, 0));
         }
         let index = r.u8()?;

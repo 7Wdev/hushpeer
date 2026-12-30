@@ -293,9 +293,6 @@ pub const MARK_EVERY: Duration = secs(DAY);
 /// Rows about people who came by a key, were removed and are kept for the key's sake alone (orch,
 /// issue #1, 8221655943). Implementation.
 pub const CAME_KEPT_MAX: usize = 4_096;
-/// For how long somebody has to have been a contact before their messages count for the clock
-/// (orch, issue #1, 8221655943). Implementation.
-pub const CLOCK_FRIEND_AFTER: Duration = secs(7 * DAY);
 /// Marks in the list behind a personal link, real ones and made-up ones (M5c §3.2).
 pub const MARK_SLOTS: usize = 128;
 pub const MARK_LIST_LEN: usize = MARK_SLOTS * MARK_LEN;
@@ -304,9 +301,6 @@ pub const BLOCK_TOLD_DEVICES: usize = MANIFEST_MAX_DEVICES as usize;
 /// A shared copy's app and note as `LinkShared` keeps them, UTF-8 bytes (M5c layouts §4).
 pub const LINK_APP_MAX: usize = 32;
 pub const LINK_NOTE_MAX: usize = 64;
-/// A device's clock is taken as right for this long after two contacts' content has confirmed it
-/// (M5c layouts §4). Implementation.
-pub const CLOCK_CONFIRMED_FOR: Duration = secs(7 * DAY);
 /// The unblock object's plaintext and its sealed form (M5c layouts §5).
 pub const UNBLOCK_PLAIN_LEN: usize = 1 + 1 + INVITE_SEED_LEN + 4;
 pub const UNBLOCK_SEALED_LEN: usize = 2 + XNONCE_LEN + UNBLOCK_PLAIN_LEN + AEAD_TAG_LEN;

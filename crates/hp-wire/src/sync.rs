@@ -102,9 +102,6 @@ pub mod sync_kind {
     pub const LINK_SHARED: u8 = 26;
     /// "Open now". Key the whole body.
     pub const DOOR_OPENED: u8 = 27;
-    /// An op whose maker's clock is ahead, and when it was heard. Key `kind ‖ op id ‖` the maker's
-    /// `device_id`.
-    pub const HEARD_AHEAD: u8 = 28;
     /// The list behind the link. Key one zero byte.
     pub const DOOR_LIST: u8 = 29;
     /// Who has blocked this account. Key `account_id ‖ s_id ‖ state`.
@@ -113,7 +110,7 @@ pub mod sync_kind {
 
 /// The kinds a `SyncDigest` covers and a `SyncList` may name, in order: every op kind but
 /// `RequestDone`, `BackupPosted` and `ContactPresence`, which expire or are merged (§4.4).
-pub const DIGEST_KINDS: [u8; 25] = {
+pub const DIGEST_KINDS: [u8; 24] = {
     use sync_kind::*;
     [
         CONTACT_ADDED,
@@ -138,7 +135,6 @@ pub const DIGEST_KINDS: [u8; 25] = {
         ANSWERED,
         LINK_SHARED,
         DOOR_OPENED,
-        HEARD_AHEAD,
         DOOR_LIST,
         BLOCKED_BY,
     ]
@@ -461,8 +457,6 @@ pub enum SyncBody {
     LinkShared(LinkShared),
     /// `group (32) ‖ at_ms (8)`; the zero group is the public copies' door.
     DoorOpened { group: [u8; 32], at_ms: u64 },
-    /// `kind (1) ‖ counter (8) ‖ device_id (16) ‖ heard_ms (8)`, of a `Block`, `Came` or `DoorOpened`.
-    HeardAhead { kind: u8, op: OpId, heard_ms: u64 },
     /// `(mark (8) ‖ until (4)) × 128`.
     DoorList(DoorPlaces),
     /// `account_id (32) ‖ s_id (8) ‖ day (4) ‖ state (1: 1 stands, 2 ended) ‖ s (32)`.
@@ -583,7 +577,6 @@ impl SyncBody {
             Self::Answered { .. } => ANSWERED,
             Self::LinkShared(_) => LINK_SHARED,
             Self::DoorOpened { .. } => DOOR_OPENED,
-            Self::HeardAhead { .. } => HEARD_AHEAD,
             Self::DoorList(_) => DOOR_LIST,
             Self::BlockedBy { .. } => BLOCKED_BY,
         }
@@ -616,7 +609,6 @@ impl SyncBody {
             Self::Answered { .. } => ACCOUNT_ID_LEN,
             Self::LinkShared(_) => LINK_SHARED_LEN,
             Self::DoorOpened { .. } => 32 + 8,
-            Self::HeardAhead { .. } => 1 + 8 + DEVICE_ID_LEN + 8,
             Self::DoorList(_) => DOOR_PLACES_LEN,
             Self::BlockedBy { .. } => ACCOUNT_ID_LEN + 8 + 4 + 1 + 32,
         }
@@ -744,15 +736,6 @@ impl SyncBody {
             Self::DoorOpened { group, at_ms } => {
                 v.extend_from_slice(group);
                 v.extend_from_slice(&at_ms.to_be_bytes());
-            }
-            Self::HeardAhead { kind, op, heard_ms } => {
-                if !can_be_ahead(*kind) {
-                    return Err(oor(Field::SyncKind, SYNC_HEADER_LEN));
-                }
-                op.check()?;
-                v.push(*kind);
-                op.put(v);
-                v.extend_from_slice(&heard_ms.to_be_bytes());
             }
             Self::DoorList(l) => {
                 for (m, until) in l.places() {
@@ -890,14 +873,6 @@ impl SyncBody {
                 Self::LinkShared(l)
             }
             DOOR_OPENED => Self::DoorOpened { group: *r.array()?, at_ms: r.u64()? },
-            HEARD_AHEAD => {
-                let at = r.offset();
-                let kind = r.u8()?;
-                if !can_be_ahead(kind) {
-                    return Err(oor(Field::SyncKind, at));
-                }
-                Self::HeardAhead { kind, op: OpId::get(r)?, heard_ms: r.u64()? }
-            }
             DOOR_LIST => {
                 let mut p = Box::new([([0u8; MARK_LEN], 0u32); MARK_SLOTS]);
                 for x in p.iter_mut() {
@@ -936,11 +911,6 @@ const WAY_AT: usize = ACCOUNT_ID_LEN + 8;
 const STATE_AT: usize = ACCOUNT_ID_LEN + 8 + 4;
 const STANDS: u8 = 1;
 const ENDED: u8 = 2;
-
-/// The kinds whose time the door counts, and which a `HeardAhead` may name (M5c layouts §4).
-pub fn can_be_ahead(kind: u8) -> bool {
-    matches!(kind, sync_kind::BLOCK | sync_kind::CAME | sync_kind::DOOR_OPENED)
-}
 
 /// `way (1) ‖ by (32) ‖ day (4) ‖ n (1) ‖ named (1)`.
 fn get_way(r: &mut Reader<'_>) -> Result<Way> {
@@ -993,7 +963,6 @@ pub fn whole_op_key(op: &SyncOp) -> Option<Vec<u8>> {
         SyncBody::Mark { account_id, device_id, .. } => [&account_id[..], &device_id[..]].concat(),
         SyncBody::LinkShared(l) => l.number.to_be_bytes().to_vec(),
         SyncBody::DoorOpened { group, at_ms } => [&group[..], &at_ms.to_be_bytes()[..]].concat(),
-        SyncBody::HeardAhead { kind, op: o, .. } => [&[*kind][..], &o.counter.to_be_bytes()[..], &o.device_id[..], &op.id.device_id[..]].concat(),
         SyncBody::DoorList(_) => vec![0],
         SyncBody::BlockedBy { account_id, s_id, state, .. } => {
             let state = if matches!(state, BlockedState::Ended) { ENDED } else { STANDS };
@@ -1060,7 +1029,7 @@ impl SyncOp {
 /// Kept for who waits at the door (M5c, piece 4).
 const WAITS_KEPT: u8 = 30;
 
-/// `SyncDigest`'s body: `count (1) ‖ (kind (1) ‖ digest (16)) × count`, 426 B.
+/// `SyncDigest`'s body: `count (1) ‖ (kind (1) ‖ digest (16)) × count`, 409 B.
 pub const SYNC_DIGEST_BODY_LEN: usize = 1 + DIGEST_KINDS.len() * (1 + SYNC_DIGEST_LEN);
 /// `SyncList`'s header: `kind (1) ‖ page (1) ‖ pages (1) ‖ n (2)`.
 pub const SYNC_LIST_HEADER_LEN: usize = 5;

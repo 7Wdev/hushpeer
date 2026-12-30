@@ -183,7 +183,6 @@ fn bodies() -> Vec<(&'static str, SyncBody)> {
         ("sync_answered", SyncBody::Answered { account_id: pat(0x40) }),
         ("sync_link_shared", SyncBody::LinkShared(shared())),
         ("sync_door_opened", SyncBody::DoorOpened { group: pat(0x5F), at_ms: 1_770_000_000_022 }),
-        ("sync_heard_ahead", SyncBody::HeardAhead { kind: sync_kind::BLOCK, op: id(41), heard_ms: 1_770_000_000_023 }),
         ("sync_door_list", SyncBody::DoorList(door_places())),
         ("sync_blocked_by", blocked_by(BlockedState::Stands(sk(0x62)))),
     ]
@@ -197,7 +196,7 @@ fn op_err(b: &[u8]) -> ErrorKind {
 fn sync_golden_and_round_trips() {
     let all = bodies();
     let kinds: Vec<u8> = all.iter().map(|(_, b)| b.kind()).collect();
-    let want = (sync_kind::CONTACT_ADDED..=sync_kind::BLOCKED_BY).filter(|&k| k != 30);
+    let want = (sync_kind::CONTACT_ADDED..=sync_kind::BLOCKED_BY).filter(|&k| k != 28 && k != 30);
     assert_eq!(kinds, want.collect::<Vec<_>>(), "every kind has a vector, in order");
     for (i, (name, body)) in all.into_iter().enumerate() {
         let op = SyncOp { id: id(1_000 + i as u64), body };
@@ -317,24 +316,24 @@ fn sync_rejections() {
 #[test]
 fn sync_digest_and_list() {
     // kinds 12, 19, 20 (and the repair kinds) are not in the digest, all of M5c's are
-    assert_eq!(DIGEST_KINDS.len(), 25);
-    for k in (1..=sync_kind::BLOCKED_BY).filter(|&k| k != 30) {
+    assert_eq!(DIGEST_KINDS.len(), 24);
+    for k in (1..=sync_kind::BLOCKED_BY).filter(|&k| k != 28 && k != 30) {
         let left_out = [sync_kind::REQUEST_DONE, sync_kind::BACKUP_POSTED, sync_kind::CONTACT_PRESENCE, sync_kind::SYNC_DIGEST, sync_kind::SYNC_LIST];
         assert_eq!(in_digest(k), !left_out.contains(&k), "{k}");
     }
     assert!(DIGEST_KINDS.windows(2).all(|w| w[0] < w[1]));
-    // the digest: 426 B, 456 as an op
+    // the digest: 409 B, 439 as an op
     let d = digest();
-    assert_eq!(SYNC_DIGEST_BODY_LEN, 426);
+    assert_eq!(SYNC_DIGEST_BODY_LEN, 409);
     let op = SyncOp { id: id(5), body: SyncBody::SyncDigest(d.clone()) };
-    assert_eq!(op.encoded_len(), 456);
+    assert_eq!(op.encoded_len(), 439);
     let v = op.encode().unwrap();
     assert_eq!(&v[SYNC_HEADER_LEN..], &d.encode()[..]);
     assert_eq!(SyncDigest::decode(&d.encode()).unwrap(), d);
     assert_eq!(d.get(sync_kind::CONTACT_ADDED), Some(&pat(0x80)));
     assert_eq!(d.get(sync_kind::SETTING), Some(&pat(0x80 + 11)));
     assert_eq!(d.get(sync_kind::CAME), Some(&pat(0x80 + 17)));
-    assert_eq!(d.get(sync_kind::BLOCKED_BY), Some(&pat(0x80 + 24)));
+    assert_eq!(d.get(sync_kind::BLOCKED_BY), Some(&pat(0x80 + 23)));
     assert_eq!((d.get(sync_kind::REQUEST_DONE), d.get(30)), (None, None));
     assert!(!in_digest(30) && !in_digest(32));
     // the kind 7 list: 40-byte entries, the version pair in place of the counter
@@ -401,7 +400,7 @@ fn blocking_ops() {
     // lengths, by the table
     let mut lens: Vec<(u8, usize)> = bodies().iter().map(|(_, b)| (b.kind(), b.body_len())).filter(|(k, _)| *k == 5 || *k >= 23).collect();
     lens.sort_unstable();
-    assert_eq!(lens, [(5, 203), (23, 79), (24, 65), (25, 32), (26, 152), (27, 40), (28, 33), (29, 1_536), (31, 77)]);
+    assert_eq!(lens, [(5, 203), (23, 79), (24, 65), (25, 32), (26, 152), (27, 40), (29, 1_536), (31, 77)]);
 
     // the shapes that `bodies` doesn't have
     let more = [
@@ -527,21 +526,6 @@ fn blocking_ops() {
         assert!(op(SyncBody::LinkShared(bad)).encode().is_err());
     }
 
-    // HeardAhead names only what the door counts
-    let v = bytes(SyncBody::HeardAhead { kind: sync_kind::CAME, op: id(3), heard_ms: 4 });
-    for k in 0..=0xFF {
-        let fine = [sync_kind::BLOCK, sync_kind::CAME, sync_kind::DOOR_OPENED].contains(&k);
-        assert_eq!(can_be_ahead(k), fine, "{k}");
-        let mut x = v.clone();
-        x[B] = k;
-        assert_eq!(SyncOp::decode(&x).is_ok(), fine, "{k}");
-        assert_eq!(op(SyncBody::HeardAhead { kind: k, op: id(3), heard_ms: 4 }).encode().is_ok(), fine, "{k}");
-    }
-    refused(&v, 1, &[0; 8]);
-    refused(&v, 1, &SYNC_COUNTER_MAX.to_be_bytes());
-    refused(&v, 9, &[0; 16]);
-    assert_eq!(whole_op_key(&op(SyncBody::HeardAhead { kind: 23, op: id(3), heard_ms: 4 })).unwrap(), [&[23][..], &3u64.to_be_bytes(), &pat::<16>(0x70), &pat::<16>(0x70)].concat());
-
     // DoorList: strictly ascending by mark, whatever the days say
     let v = bytes(SyncBody::DoorList(door_places()));
     assert_eq!(refused(&v, 0, &v[B + 12..B + 24]), ErrorKind::NotSorted(Field::Mark));
@@ -579,8 +563,8 @@ fn list_err(b: &[u8]) -> ErrorKind {
 fn sync_digest_rejections() {
     let d = digest().encode();
     let op = SyncOp { id: id(5), body: SyncBody::SyncDigest(digest()) }.encode().unwrap().to_vec();
-    // the count is exactly the 25 kinds
-    for n in [0u8, 1, 17, 24, 26, 32, 0xFF] {
+    // the count is exactly the 24 kinds
+    for n in [0u8, 1, 17, 23, 25, 32, 0xFF] {
         let mut v = d.clone();
         v[0] = n;
         assert_eq!(SyncDigest::decode(&v).unwrap_err().kind, ErrorKind::OutOfRange(Field::SyncLen), "{n}");
@@ -589,7 +573,7 @@ fn sync_digest_rejections() {
         assert_eq!(op_err(&v), ErrorKind::OutOfRange(Field::SyncLen), "{n}");
     }
     // each kind in its place: no kind left out, swapped, repeated or out of the digest
-    for (i, bad) in [(0usize, 0u8), (0, 2), (6, 12), (11, 12), (16, 19), (16, 20), (16, 21), (16, 22), (1, 1), (17, 22), (24, 30), (24, 32)] {
+    for (i, bad) in [(0usize, 0u8), (0, 2), (6, 12), (11, 12), (16, 19), (16, 20), (16, 21), (16, 22), (1, 1), (17, 22), (22, 28), (23, 28), (23, 30), (23, 32)] {
         let mut v = d.clone();
         v[1 + i * 17] = bad;
         assert_eq!(SyncDigest::decode(&v).unwrap_err().kind, ErrorKind::OutOfRange(Field::SyncKind), "{i} {bad}");
@@ -849,7 +833,6 @@ fn backup_ops() -> Vec<SyncOp> {
         came(by_friend()),
         SyncBody::Mark { account_id: pat(0x45), device_id: pat(0x5C), marks },
         SyncBody::DoorOpened { group: [0; 32], at_ms: 1_770_000_000_022 },
-        SyncBody::HeardAhead { kind: sync_kind::CAME, op: id(50), heard_ms: 1_770_000_000_023 },
         SyncBody::DoorList(door_places()),
         blocked_by(BlockedState::Ended),
     ];
@@ -890,7 +873,7 @@ fn backup_v2_golden_and_round_trip() {
     assert_eq!((back.contacts.len(), back.manifest_floor, back.left_out), (2, 9, 3));
     assert!(back.contacts[1].reintro_secret.is_none());
     assert_eq!((back.contacts[0].unanswered, back.contacts[1].unanswered), (false, true));
-    assert_eq!((v[0], back.blocks.len(), back.ops.len()), (3, 2, 6));
+    assert_eq!((v[0], back.blocks.len(), back.ops.len()), (3, 2, 5));
     assert_eq!((back.blocks[1].id, back.blocks[1].again, back.blocks[1].secret.expose_secret()), (OpId { counter: 98, device_id: pat(0x4D) }, true, sk(0x56).expose_secret()));
     // the body is exactly as long as its header says
     const H: usize = BACKUP_V2_HEADER_LEN;
@@ -1013,10 +996,10 @@ fn backup_v2_rejections() {
     for bad in [vec![backup_block(98), backup_block(97)], vec![backup_block(98), backup_block(98)], vec![BackupBlock { source: 0, ..backup_block(1) }], vec![BackupBlock { secret: SecretKey32::from_bytes([0; 32]), ..backup_block(1) }]] {
         assert!(AccountBackupV2 { blocks: bad, ..backup() }.encode().is_err());
     }
-    // the ops: of six kinds, ascending by kind and key, each as long as it says
+    // the ops: of five kinds, ascending by kind and key, each as long as it says
     let ops_len: usize = backup_ops().iter().map(|o| 2 + o.encoded_len()).sum();
     let o0 = H + body_len - ops_len;
-    assert_eq!((v[o0 - 3], &v[o0 - 2..o0]), (section::OPS, &6u16.to_be_bytes()[..]));
+    assert_eq!((v[o0 - 3], &v[o0 - 2..o0]), (section::OPS, &5u16.to_be_bytes()[..]));
     let first = usize::from(u16::from_be_bytes([v[o0], v[o0 + 1]]));
     assert_eq!(first, backup_ops()[0].encoded_len());
     for n in [0, first - 1, first + 1, 0xFFFF] {

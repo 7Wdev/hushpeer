@@ -8,7 +8,7 @@ use hp_wire::consts::*;
 use hp_wire::devlink::{history_kind, state_kind, Record};
 use hp_wire::devrecord::*;
 use hp_wire::block::Marks;
-use hp_wire::sync::{block_key, split_block_key, sync_kind, BlockOp, BlockedState, OpId, SyncBody, SyncOp, SYNC_VERSION};
+use hp_wire::sync::{block_key, split_block_key, BlockOp, BlockedState, OpId, SyncBody, SyncOp, SYNC_VERSION};
 use hp_wire::identity::{AddressKeySet, OwnAddressKeySet, SecretKey32};
 use hp_wire::{ErrorKind, Field};
 use zeroize::Zeroizing;
@@ -410,7 +410,6 @@ fn state_rejections() {
     for fine in [
         SyncBody::Mark { account_id: pat(1), device_id: pat(2), marks },
         SyncBody::DoorOpened { group: [0; 32], at_ms: 5 },
-        SyncBody::HeardAhead { kind: sync_kind::BLOCK, op: op.id, heard_ms: 6 },
         ended,
     ] {
         let k = fine.kind();
