@@ -1,9 +1,10 @@
 # M5b spec: groups (`hp-group`)
 
-**Status: ninth draft, 2026-12-30.** Orch has approved the seventh and its layouts (8205259894) and the key rule of the eighth (8217466793), which the reference still tries. Round 1 of §12 stands on orch's yes (8205272847), and its pieces 1, 2 and 3 are accepted (8217531303, 8217539445). **The Stand-in's yes is still to come: before it nothing goes to `main`, and no later round begins.** Drafted by a Cloud helper from `docs/briefs/M5b-groups.md` (orch), on `main` a9c430e2.
+**Status: ninth draft, 2026-12-30.** Orch has approved the seventh and its layouts (8205259894) and the key rule of the eighth (8217466793). The reference has tried that one, and it holds with six sentences more (8218446351). Round 1 of §12 stands on orch's yes (8205272847), and its pieces 1, 2 and 3 are accepted (8217531303, 8217539445). **The Stand-in's yes is still to come: before it nothing goes to `main`, and no later round begins.** Drafted by a Cloud helper from `docs/briefs/M5b-groups.md` (orch), on `main` a9c430e2.
 
 **What is new since the eighth draft (92972568)**
 - **An operation's hash holds the key that signed it** (layouts §4.1, §6.4 H11). Before, any member could have sent a worthless copy of an operation ahead of the real one, which then counted as here already (orch, 8217531303). The same thought for messages: a forged envelope uses no key up (layouts §2.2).
+- **Whose key counts (layouts §4.3)** has the reference's six sentences, all of which fit our model, and two of ours. The model was run with a stolen phone, too, and that got through in two ways: by dating an act back to before the phone was linked that revokes it, and to before the account's first `Devices`. §6.3 rules 1 and 5(a), (b) and (f) say now by what each key is judged, and `SetRole` to member can list keys.
 - **Passing on (§1.5)** has what pieces S and 3 found and orch picked (8217466793): what happens when few are believed on, "served" for each part, a cap on what one device does for others, 5 min for an arc, a third answer to an arc.
 - **Three statements were wrong,** measured by piece S (`docs/reports/M5b-sim.md` on `claude/m5b-sim`). An announce costs some 60 to 71 KB and not 12 (§3.2). The DHT does show something: whoever runs 1 in 100 of its nodes can tell that there is a group (§1.6). And a quiet group is slower than §1.2 says.
 - The heads are answered by both sides (§5.5), and anchors keep room for midnight (§3.2).
@@ -377,7 +378,7 @@ Its fields are in the layouts, §4.1: who, when, up to 8 parents, what, a key an
 | `Accept` | the new owner | §6.6 |
 | `SetTimer` | owner, admins | §5.4 |
 
-`SetRole` to admin and `TransferOwner` list the target's keys (layouts §4.3).
+`SetRole` to admin and `TransferOwner` list the target's keys, and `SetRole` to member may (layouts §4.3).
 `Remove`, `Leave`, `Mute`, `Unmute`, `SetPolicy` and `SetRole` to member carry counters (§6.5). An `Add` may name up to 16 accounts.
 
 ### 6.3 Which operations count (point 8)
@@ -416,9 +417,9 @@ An operation waits until all its parents are here. One whose signature doesn't h
 - **(c)** at level 1, its reign has ended and none of the ending offers has seen it;
 - **(d)** at level 2 or 3, an act against its author stands beside it, comes from a higher level (1 is higher than 2 and 3, and 2 than 3), and counts;
 - **(e)** at level 3, a `SetPolicy` that closes adding for members stands beside it;
-- **(f)** at level 2 or 3, a promotion of its author at level 1 stands beside it, or the start of a reign of its author is beside it, and its key isn't among those that follow from that one's list. *So the owner ends the use of a false list by promoting that person once more. It costs honest people nothing: their keys are in both.*
+- **(f)** at level 2 or 3, a promotion of its author at level 1 stands beside it, or the start of a reign of its author is beside it, and its key isn't among those that follow from that one's list, by what the operation has seen; a reign's list is the one of its first `Accept` that came, and a `SetRole` to member at level 1 that lists keys counts here like a promotion. *So the owner ends the use of a false list by promoting that person once more. It costs honest people nothing: their keys are in both.*
 
-In (a) and (b) only a `Devices` or `Leave` counts whose key is among those that count for the operation itself.
+In (a) and (b) only a `Devices` or `Leave` counts whose key follows from the list that counts for the operation itself, by what that `Devices` or `Leave` has seen *(ninth draft)*. In rule 1 a revocation is judged the same way. *Not by what the operation has seen:* a thief dates it back to before the phone was linked that revokes the stolen one.
 
 *Settled* against that `Devices` or `Leave` is an operation if somebody higher has drawn a line after it: something has seen the operation and not the `Devices` or `Leave`. At level 1 that is an ending offer of its reign. At levels 2 and 3 it's an act against its author that stands, comes from a higher level, and counts.
 
@@ -488,7 +489,8 @@ In (a) and (b) only a `Devices` or `Leave` counts whose key is among those that 
 - **9 000 honest groups that changed hands 1 to 9 times,** with things done too late by the owner's other device: owner, roles and mutes as they must be. *With the pruning the other way round, 236 of 900 were wrong. The models of all drafts before had it so, and the reference's as well.*
 - **1 140 times** two owners of before slipped in a second offer, dated back, with an operation before it: nothing changed. With offers to oneself: one solution in each of 1 177 histories, and an offer accepted after its withdrawal changed nothing (20 times).
 - Four deliberate mistakes in the new rules are each found by a case.
-- **With keys** (`key_lists.py`, layouts §4.3): 30 cases, 7 051 honest histories, 3 018 with a cheat who signs for others. In 1 639 every set was tried: one solution each.
+- **With keys** (`key_lists.py`, layouts §4.3): 37 cases, 24 743 honest histories, 10 731 with a cheat who signs for others, 20 706 with a thief who has a true key and dates acts back. In 6 019 every set was tried: one solution each.
+- **The order of pruning** in rule 1 was confirmed by the reference (8218274392): 187 774 honest histories with one to nine transfers, none wrong. The other way round, 45 % were wrong at nine.
 - **The reference** built the second draft's §6.3 from the text alone: one state in each of 82 527 histories, and the same as this model but for one point where the text was silent (now 6(g)). It then built the fifth draft's as well: one state in each of 118 046, 5 850 of them with three or more reigns and 5 503 with two accepted offers, and no difference from this model (8205002938). *Not with the time limits of §6.6, which are no rules of the log.*
 - **Beside the reference's older model,** with the second draft: 4 500 histories without transfers and revocations. The two differ in about 1 of 60. With three changes taken back (rule 6(e) "have seen every", 5's *settled*, and a promotion that has itself lost), 4 498 are the same. In the other two an admin's role hangs on a member's `Add`, which is what 6(e) cures as well.
 
@@ -774,6 +776,8 @@ M5b-2 has HLD §16's tests of group links beside these, and:
 
 *Answered in 8217466793, 8217531303 and 8217539445:* the key rule as the eighth draft changed it, what of pieces S and 3 goes in, and two holes of the same kind, a copy that comes first.
 
-**Open:** the reference on §4.3 of the layouts with rules 1, 5(f) and 6(c) of §6.3; `GROUP_HELP_RATE`; how often anchors change, and a run with an anchor that remembers (§1.6); G1 and G3 once more with this draft's §1.5.
+*Answered in 8218274392 and 8218446351:* the order of pruning, and §4.3 with its six sentences, all in.
+
+**Open:** our two sentences in §4.3 (marked *added* in rule 1, last row, and in rule 4) in the reference's model, which lets the stolen phone's act through as it stands; its vectors with the new hash; `GROUP_HELP_RATE`; how often anchors change, and a run with an anchor that remembers (§1.6); G1 and G3 once more with this draft's §1.5.
 
 **For the Stand-in:** is §9.3 what the blocking design needs from groups? The price is in its last line.

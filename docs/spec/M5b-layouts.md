@@ -1,6 +1,6 @@
 # M5b layouts: groups on the wire and in the stores
 
-**Status: fourth draft, 2026-12-30. Orch has approved the second (8205259894), and the key rule of the third (8217466793), which the reference still tries. New here: the hash of an operation holds its key (§4.1), and a forged message uses nothing up (§2.2), both found by orch (8217531303, 8217539445). The Stand-in's yes is still to come.** It belongs to `docs/spec/M5b-groups.md` (below: "the spec"). Every size here is worked out by `docs/reports/group-models/layouts.py`.
+**Status: fourth draft, 2026-12-30. Orch has approved the second (8205259894), and the key rule of the third (8217466793). The reference has tried that rule: it holds with six sentences more (8218446351), which are in here with two of ours, tried in our own model. New beside them: the hash of an operation holds its key (§4.1), and a forged message uses nothing up (§2.2), both found by orch (8217531303, 8217539445). The Stand-in's yes is still to come.** It belongs to `docs/spec/M5b-groups.md` (below: "the spec"). Every size here is worked out by `docs/reports/group-models/layouts.py`.
 
 **Conventions,** as everywhere in `hp-wire`:
 - Numbers are big-endian. `(n)` is a length in bytes, `×` repeats. Bits are counted from 0. An `ObjectRef` has 65 B, and `object_hash` and `object_tag(i)` are those of M5a §7.4. `anchors` is `count (1, 0..=3) ‖ (endpoint (18) ‖ node_key (32)) × count`, in the order in which they are to be tried.
@@ -172,7 +172,7 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 | 2 | `Add` | `count (1, 1..=16) ‖ (account (32) ‖ manifest_version (8) ‖ manifest_hash (32) ‖ join_key_hash (32)) × count, accounts ascending ‖ by_link (1) [‖ link_id (8) ‖ came_by (4)]` (spec §9.1). With `by_link` = 1 `count` is 1 |
 | 3 | `Remove` | `account (32) ‖ flags (1) ‖ cutoffs`. Flags: bit 0 "this one keeps coming back" (spec §9.2), bit 1 "had left already" (spec §6.4) |
 | 4 | `Leave` | `cutoffs` of the author's own devices |
-| 5 | `SetRole` | `account (32) ‖ role (1: 1 member, 2 admin) ‖ keys` or `cutoffs`. For 2 `keys` names at least one device. **For 1 there are `cutoffs` in its place** |
+| 5 | `SetRole` | `account (32) ‖ role (1: 1 member, 2 admin) ‖ keys`, and for 1 also `‖ cutoffs`. For 2 `keys` names at least one device; **for 1 it may be empty** *(new, orch)* |
 | 6 | `Mute` | `account (32) ‖ until_ms (8, 0 = without end) ‖ cutoffs`. `until_ms` is for the apps (spec §6.5); no rule uses it |
 | 7 | `Unmute` | `account (32) ‖ cutoffs`: each device is heard again above its counter |
 | 8 | `SetPolicy` | `fields (1: bit 0 write, bit 1 add; at least one) ‖ who_may_write (1) ‖ who_may_add (1) ‖ salt (8) ‖ count (2) ‖ (cut_id (8) ‖ seq (8)) × count`, ascending, at most 2 000. A field that isn't named is 0. The list is there only if `who_may_write` is named: with 2 it closes, with 1 it says above which counter each device is heard again. Else `salt` and `count` are 0 |
@@ -184,7 +184,7 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 | 14 | `RotateSecret` | `DERIVE(GROUP_SECRET_HASH, group_secret, 32) ‖ the same of door_key (32)`, zero if the door key stays |
 | 15, 16, 17 | `CreateLink`, `RevokeLink`, `OpenDoor` | M5b-2: `link_id (8)`, for 15 also `approval (1) ‖ max_uses (2) ‖ expiry_min (4) ‖ joins_per_hour (1)` |
 
-- **`keys` = `n (1, 0..=8) ‖ (device_id (16) ‖ op_key_hash (32)) × n`,** ascending by device, none twice. What they are for: §4.3.
+- **`keys` = `n (1, 0..=8) ‖ (device_id (16) ‖ op_key_hash (32)) × n`,** ascending by device, none twice. What they are for: §4.3. Only `SetRole` to member may have none.
 - `cutoffs` = `salt (8) ‖ count (1, 0..=40) ‖ (cut_id (8) ‖ seq (8)) × count`, ascending, none twice. **`cut_id = DERIVE(GROUP_CUT, salt ‖ account_id ‖ device_id, 8)`,** and `salt` is drawn anew for each operation (again if two were alike). *A device chooses its own id. With its first 8 bytes in this place, somebody could link a device that is like another member's there, and the group could never be made read-only again (orch).* Who may write or add: 1 all, 2 owner and admins.
 - **`cutoffs` always hold the highest `seq` seen.** What each does: spec §6.5.
 - **`Add`, `Remove`, `Mute`, `Unmute` and `SetRole` about the author themself are refused by the decoder,** an `Add` also if it names them among others.
@@ -192,9 +192,9 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 
 ### 4.3 Whose key is it?
 
-*From orch and the reference (8205053248, 8205223848, 8205259894, 8205264498). What the model changed or added is marked.*
+*From orch and the reference (8205053248, 8205223848, 8205259894, 8205264498, 8218446351). What our model changed or added is marked.*
 
-**Whoever gives power says whose keys it goes to.** `SetRole` to admin and `TransferOwner` list the keys of the target's devices, as the giver has heard them in sessions. So a chain leads from `Create` over the owner to the admins. A join key is worth something for plain members only.
+**Whoever gives power says whose keys it goes to.** `SetRole` to admin and `TransferOwner` list the keys of the target's devices, as the giver has heard them in sessions. `SetRole` to member can do it, too. So a chain leads from `Create` over the owner to the admins. A join key is worth something for plain members only.
 
 **The join key.** With sessions alone, 249 members would each need one with every newcomer before they could take its first operation. So the adder makes a pair of keys for each account that they add. Its hash is in the `Add`, the seed in the welcome. The newcomer's first `Devices` is signed with it, too, and lists all of its devices.
 
@@ -202,24 +202,30 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 
 | X, by what the operation has seen | The keys are those listed in |
 |---|---|
-| is the owner of its reign | the offer of **the first `Accept` of that reign that came** *(changed)*. In the first reign: the key of `Create` itself |
-| was the owner before, and wasn't promoted since the end of that | the same, for X's last reign |
-| was promoted | the last promotions of X that stand. If one by an owner is among them only the owners', else all of them. A later one replaces the ones before it. Whether X was demoted since isn't asked |
-| none of these | **the first `Devices` that came** which is signed with a join key of X's and has seen that `Add`. A join key signs this one and no other |
+| is the owner of its reign | the offer of **the first `Accept` of that reign that came** *(changed)*, also if that `Accept` is no start any more (spec §6.3, rule 1). In the first reign: the key of `Create` itself |
+| was the owner before, and no list was given since the end of that | the same, for X's last reign |
+| was given a list by a `SetRole` | the last standing `SetRole`s of X that list keys: every one to admin, and one to member whose `keys` isn't empty. If one by an owner is among them only the owners', else all of them. A later one replaces the ones before it. A `SetRole` to member with no keys changes nothing here |
+| none of these | **the first `Devices` that came** which is signed with the join key of a standing `Add` of X that the operation has seen, and has seen that `Add` itself. **The operation needn't have seen the `Devices`** *(added)*. A join key signs this one and no other. If there's none, the list is empty, and sessions alone say whose key it is |
 
-**2. What follows from it.** X's `Devices` are gone through in the order in which they came. One whose key counts by then adds the devices that it lists.
-- The first key named for a device stays. Another one for the same device only warns.
+- **What was before X was last out counts no longer** *(orch)*: a reign or a `SetRole` of X that a remaining `Remove` or `Leave` of X has seen, if a standing `Add` of X has seen that one in turn. Then the join key of that `Add` counts. *Not simply "since the last `Add`":* a member may add somebody who is in already, and would replace an admin's keys with their own.
+- *Why it needn't have seen the `Devices`:* a stolen phone can date an operation back to between the `Add` and that `Devices`. It would have no list then, so nothing that revokes the phone could be told by one, while a session tells the phone's own key.
+
+**2. What follows from it.** Of X's `Devices` that the operation has seen, **each whose key counts by what that `Devices` itself has seen adds the devices that it lists** *(orch)*. By the order in which they came, as the third draft had it, honest apps fell apart where a list named one device only.
+- The first key named for a device stays, by the order in which they came. Another one for the same device only warns.
 - A `Devices` that has seen a revocation of its own device names nothing.
 
-**3. A session has the last word.** What a device says of itself (`Hello`) takes the place of whatever is listed for it, whichever came first. If it differs from what the first `Devices` of a join key said, nothing of that one counts any more.
+**A key counts for a device only if the account's manifest names that device,** among its devices or its revoked ones *(orch)*. Until a manifest that does is here, the key doesn't count; then the state is worked out again. *Else an owner of before takes over an app that was off, or a newcomer's:* a second offer to D, dated back, lists a device that D doesn't have, so no key of D's own stands against it.
+
+**3. A session has the last word.** What a device says of itself (`Hello`) counts for that device from then on, in every row, **whether a list names it or not** *(orch)*. It takes the place of whatever is listed for it, whichever came first. If it differs from what the first `Devices` of a join key said, nothing of that one counts any more.
 
 **4. An operation has an effect only if its key is among these, for its device.** Otherwise it's in the log and does nothing. It doesn't wait, and to have seen it still counts as having seen it. Once its key is known the state is worked out again. *Only a missing parent makes an operation wait.*
-- **The other `Devices` and `Leave`s of X that could make it void are judged by the same keys** *(added; spec §6.3, rules 1, 5(a) and 5(b))*. Otherwise an adder could revoke an admin's phone, or let them leave.
-- Two more places in spec §6.3 ask for keys *(added)*: 5(f), the owner has listed others since; and 6(c), a `Leave` beside a promotion.
+- **The other `Devices` and `Leave`s of X that could make it void are judged by the same list, each with what follows from it by what that `Devices` or `Leave` has seen itself** *(added; spec §6.3, rules 1, 5(a) and 5(b))*. By the list, because otherwise an adder could revoke an admin's phone, or let them leave. By what *it* has seen, because a phone that was linked after the theft may be the one that revokes the stolen one. The thief's operation, dated back, hasn't seen that phone, so its key doesn't follow there, and the revocation would count for nothing.
+- A revoked device's key stays among those that count. 5(a) alone decides about its operations.
+- Two more places in spec §6.3 ask for keys *(added)*: 5(f), the owner has listed others since; and 6(c), a `Leave` beside a promotion. What follows from a list is worked out there from the `Devices` that the judged operation has seen. In 5(f) a reign's list is the one of the first row.
 - "First" is when it came to this app, also if it had no effect then. So the order in which `Accept`s and `Devices` came is kept, and goes with the log to linked devices and newcomers.
 
 **What the apps do**
-- *The giver's* sets up sessions with the target's devices before it lets the user tap, and lists those that it has heard. It needs one at least.
+- *The giver's* sets up sessions with the target's devices before it lets the user tap, and lists those that it has heard. It needs one at least. Whoever takes the admin role away lists what it has heard, too, and needs none.
 - *The target's* looks at the list. If one of its own devices is missing, a listed one writes a `Devices`. **If there's a key that isn't its own, it says so at once,** and who wrote it. A newcomer's app does the same with a `Devices` of its own account that it didn't write.
 - *Everybody's* says who wrote it when an account shows a second join key, or another key for a known device. It then sets up a session with that account, within the limits of spec §5.3.
 - **Two members who know different keys notice it:** the keys are in `S` (§4.4). Each sets up one session with that account, and they agree again.
@@ -227,18 +233,22 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 **Changed: a reign's keys come from the first `Accept` that came, not from every start that is left** (8205264498, sentence 3). *Why:* O has given the group to D. Years later O offers it to "D" once more, dated back, lists keys of O's own, and accepts as D. That `Accept` is by D's account, so it would be a start as well, and O would act as today's owner. Now such an `Accept` is a start only if its key is one that counts for D already. Where it came first, the apps differ in `S` until there's a session with D.
 
 **Tried in a small model** (`key_lists.py`, on top of `reigns.py`)
-- 30 cases, among them each attack of orch's, the reference's and this one, and a group that changes hands six times: all as they should be.
-- 7 051 random honest histories, some with lists that name one device only, some with sessions: the same state as if every key were known.
-- 3 018 of them with up to six operations by a cheat who has no rights today, and signs for the owner, admins and members with made-up keys, lists and join keys, dated back or not: nothing changed.
-- 1 639 in which every set of standing operations was tried: exactly one agrees with itself.
-- With sessions to everybody, no made-up key was left for a device that the account has (3 018). *One for a device that it never had is stopped by the manifest, which the model lacks.*
-- Eight deliberate mistakes are each found, 8205264498's third sentence among them.
-- *Not in it:* a cheat who is an admin or owner today, but for the cases; more than two devices, but for the cases; the limit of 250.
+- 37 cases, among them each attack of orch's, the reference's and ours, and a group that changes hands six times: all as they should be.
+- 24 743 random honest histories, some with lists that name one device only, some with sessions: the same state as if every key were known. *But for 8, all alike:* somebody was added by one who had no right to it, and left. Such a `Leave` counts for nothing, as the `Add` did, and an `Add` by somebody else stays.
+- **20 706 of them with a stolen phone** *(new)*: the account's other phone links a third one, which revokes it, and the thief writes up to three operations with the true key, dated back. Nothing changed. Without either of our two sentences this search finds acts that count.
+- 10 731 with up to six operations by a cheat who has no rights today, and signs for the owner, admins and members with made-up keys, lists, devices and join keys, dated back or not: nothing changed.
+- 6 019 in which every set of standing operations was tried: exactly one agrees with itself.
+- With sessions to everybody, no made-up key was left for a device that the account has (10 731).
+- Six of seven sentences, each left out, are found by a case. The seventh, rule 2 by what a `Devices` has seen, makes no difference in this model; the reference's short lists show it (6 of 6 706).
+- *Not in it:* a cheat who is an admin or owner today, but for the cases; a thief who offers or accepts the group, or links and revokes devices (the first is in spec §6.6); the limit of 250.
+
+**The reference,** from the text alone, with a list for each of these readings: 10 327 forged histories and 6 823 honest ones, nothing found with its six sentences (8218446351). *It hasn't tried our two.*
 
 **What is left**
 - **A lying adder** can be a plain member in the newcomer's name, until a session shows it. They could as well have added an account of their own. The device list must be the one of the manifest, which has the account key's signature, so no foreign device reads anything by it.
 - **An admin** can promote X with keys of their own and act as "X". That gives them nothing new (HLD §10.4: they can add an account of theirs and make that one an admin), except that X gets the blame. X's app says so at once. The owner ends it by promoting X once more, or by removing the admin.
 - **Restored from the 24 words** means new keys, which only sessions tell (spec §7.2).
+- **Whoever hands a newcomer the log also says which `Accept` and which `Devices` came first** (§5.2) *(orch)*. The newcomer can't check that until they have a session with somebody else, and compares `S` with them then.
 - *It proves nothing to outsiders:* all these keys are made for this group, and nothing in the log ties them to the account's own.
 
 ### 4.4 `log`, `state` and `state_tag`
@@ -256,7 +266,7 @@ S         = group_id ‖ reigns (2) ‖ owner (32) × reigns ‖ people (2)
 - `reigns` counts the first one, so it's never 0. `manifest_version` is that of the last `Devices` or `Add` that counts. What nobody has set with `SetProfile` has `Create`'s `op_hash`, and no picture is zero.
 - **`keys`** are those that count for an operation written now (§4.3), without revoked devices. If two promotions beside each other name two keys for one device, both are in, the smaller first; only here may a device be there twice, and `n` be up to 16. A device that no operation in the log names yet is left out, also if a session has told its key.
 - A message with a `state_tag` that the receiver doesn't have is no fault: one of the two is behind. The receiver sends `Heads`, at most once in 10 min for each device.
-- **"This group has two owners" is said only if `log` is equal, `state` isn't, and `unknown` is 0 on both sides.** If only `keys` differ, a session settles it (§4.3). With unknown keys the two ask each other first. Then both know the same operations and got them in another order (spec §6.6).
+- **"This group has two owners" is said only if `log` is equal, `state` isn't, and `unknown` is 0 on both sides.** If only `keys` differ, a session settles it (§4.3). With unknown keys the two ask each other first; one that waits for a manifest (§4.3) is unknown, too. Then both know the same operations and got them in another order (spec §6.6).
 - Each device keeps the last 64 of its tags with their states, for "an admin in the state that the message names" (spec §5.4).
 
 ---
@@ -366,4 +376,4 @@ A message is a row of `message`, with `conversation.kind = 2`. An operation, the
 
 One golden vector and one round trip for each row of §2 to §6, a fuzz target for each decoder, and for the reference: this document alone, `reigns.py`'s cases as bytes, and the state `S` of each. It sends its vectors before it sees ours.
 
-*Reviewed by orch (8205053248):* the sizes, the trial of `ack_key`s, passing on what doesn't open, and the four breaks, which are closed above. *Approved by orch (8205259894, 8205272847),* with the change that §4.3 has now. **Next:** the reference reads this draft, with §4.3 in its own model.
+*Reviewed by orch (8205053248):* the sizes, the trial of `ack_key`s, passing on what doesn't open, and the four breaks, which are closed above. *Approved by orch (8205259894, 8205272847),* with the change that §4.3 has now. **Next:** the reference's vectors for this draft, with the new hash, and our two sentences in its model.
