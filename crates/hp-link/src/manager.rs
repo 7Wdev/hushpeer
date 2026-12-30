@@ -3,7 +3,7 @@
 //! task; each link has a reader and a writer task. The node sees links only as [`LinkEvent`]s and
 //! sends frame plaintexts through [`ManagerHandle`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,13 +30,19 @@ type RtInstant = tokio::time::Instant;
 
 pub type LinkId = u64;
 
+/// A device: its account and its device id.
+pub type DeviceKey = ([u8; 32], [u8; 16]);
+
 /// What the node receives.
 #[derive(Debug)]
 pub enum LinkEvent {
     /// `dialed`: this end opened the link (its other end accepted it). Both ends agree on which of
     /// them did, so it names their two roles on the link. (M5a: a new
     /// device shows its proof only on a link it dialed.)
-    Up { id: LinkId, peer: NodeId, link_secret: [u8; 32], rtt_ms: u32, metered: bool, kind: LinkKind, dialed: bool },
+    /// `whose`: the devices that `ManagerHandle::name_node` has given `peer` as their node key; none
+    /// on a LAN, where an identity changes. It is in this event, and not in one of its own, so that
+    /// whoever reads it knows them as soon as it knows the link (M4 §15.15, the exchange).
+    Up { id: LinkId, peer: NodeId, link_secret: [u8; 32], rtt_ms: u32, metered: bool, kind: LinkKind, dialed: bool, whose: Vec<DeviceKey> },
     Frame { id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]> },
     Down { id: LinkId, reason: Option<CloseReason> },
     /// The LAN interfaces chosen at start (K2); names and families only are logged by callers.
@@ -91,6 +97,8 @@ enum Cmd {
     Close(LinkId),
     AddPeer(SocketAddr),
     Attach(Box<QuicLink>, LinkKind, NodeId),
+    NameNode(DeviceKey, NodeId),
+    KeepNames(Vec<DeviceKey>),
     OpenStream(LinkId, tokio::sync::oneshot::Sender<Option<(quinn::SendStream, quinn::RecvStream)>>),
     RotateNow,
     /// `true`: hold the LAN identity; `false`: release it (see `ManagerHandle::hold_rotation`).
@@ -199,6 +207,17 @@ impl ManagerHandle {
     /// name survives), the same way on both sides.
     pub fn attach(&self, link: QuicLink, kind: LinkKind, own: NodeId) {
         let _ = self.cmd.send(Cmd::Attach(Box::new(link), kind, own));
+    }
+    /// `node` is the node key that `device` has published, in place of the one it had: every internet
+    /// link to that node which comes up from now on says so in `LinkEvent::Up`, whichever end dialed
+    /// it and for what. Whoever names a node before it dials it can rely on that. The device's claim
+    /// is all there is to it: what proves a link is the exchange on it (M4 §15.15).
+    pub fn name_node(&self, device: DeviceKey, node: NodeId) {
+        let _ = self.cmd.send(Cmd::NameNode(device, node));
+    }
+    /// Forgets the node keys of all devices but these.
+    pub fn keep_names(&self, devices: Vec<DeviceKey>) {
+        let _ = self.cmd.send(Cmd::KeepNames(devices));
     }
     /// M4 tier 5: opens an extra stream on link `id` (`None` if the link is gone or refuses).
     pub async fn open_stream(&self, id: LinkId) -> Option<(quinn::SendStream, quinn::RecvStream)> {
@@ -398,6 +417,7 @@ impl LinkManager {
             links: HashMap::new(),
             held: Vec::new(),
             dup_held: Vec::new(),
+            names: BTreeMap::new(),
             disc: BTreeMap::new(),
             gate: Gate::new(Instant::now()),
             dials: Gate::new(Instant::now()),
@@ -446,6 +466,8 @@ struct State {
     held: Vec<HeldLink>,
     /// Inbound duplicates held for `DUP_HOLD`.
     dup_held: Vec<DupHeld>,
+    /// `ManagerHandle::name_node`.
+    names: BTreeMap<DeviceKey, NodeId>,
     disc: BTreeMap<String, Disc>,
     /// How many incoming links are taken, over all generations of the identity.
     gate: Arc<std::sync::Mutex<Gate>>,
@@ -718,7 +740,8 @@ impl State {
         // the next part of the route message for a gap (M2 §6.1) and dropped the link, while the
         // engine kept it: a first contact stalled with its link up and nothing moving on it.
         link.prefer_mask();
-        let _ = self.ev.send(LinkEvent::Up { id, peer, link_secret: link.link_secret(), rtt_ms: link.rtt_ms(), metered: self.cfg.metered, kind, dialed: link.is_client });
+        let whose = if kind == LinkKind::Lan { Vec::new() } else { self.names.iter().filter(|(_, n)| **n == peer).map(|(d, _)| *d).collect() };
+        let _ = self.ev.send(LinkEvent::Up { id, peer, link_secret: link.link_secret(), rtt_ms: link.rtt_ms(), metered: self.cfg.metered, kind, dialed: link.is_client, whose });
         let (tx, mut wrx) = mpsc::unbounded_channel::<ToWriter>();
         // writer: urgent frames first (`WriteQueue`); QUIC buffers about one congestion window,
         // so the rest waits here. When its channel closes (graceful retire), it flushes, finishes
@@ -937,6 +960,13 @@ impl State {
                     #[cfg(feature = "tap")]
                     Some(Cmd::Announced(instance, addrs)) => self.announced(instance, addrs),
                     Some(Cmd::Attach(link, kind, own)) => self.add_link_kind(ATTACHED, *link, None, kind, instance_name(&own)),
+                    Some(Cmd::NameNode(device, node)) => {
+                        self.names.insert(device, node);
+                    }
+                    Some(Cmd::KeepNames(devices)) => {
+                        let keep: BTreeSet<DeviceKey> = devices.into_iter().collect();
+                        self.names.retain(|d, _| keep.contains(d));
+                    }
                     Some(Cmd::OpenStream(id, reply)) => {
                         match self.links.get(&id) {
                             Some(e) => {

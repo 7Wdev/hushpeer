@@ -1066,8 +1066,10 @@ An unchanged backup is not posted again. Each week (`week_of`, M4 §15.8), the d
 | Contacts | One full post | Each week, unchanged |
 |---|---|---|
 | 100 | 48 KiB (7 pieces) | 65 B |
-| 650 | 256 KiB (37 pieces) | 305 B |
-| 1 300 | 512 KiB (73 pieces) | 593 B |
+| 650 | 272 KiB (39 pieces) | 321 B |
+| 1 240, the most that fits | 512 KiB (73 pieces) | 593 B |
+
+*(Corrected 2026-12-29; calculated from `encoded_len`, with a name of 12 B and 1.5 devices for each contact. A contact takes 386 B, its name and nickname, and 16 B for each device: 415 B with a name of 5 B, 422 B with 12 B, 430 B with 20 B. So 512 KiB hold about 1 260, 1 240 or 1 215 contacts, and not the 1 300 that stood here.)*
 
 - Most at once: one full post an hour (`KEY_ROTATION_BATCH`), so at most 12 MiB a day at 512 KiB, while the account keeps changing.
 - An account whose state changes 3 times a week posts about 13 full copies a month (about 6.5 MiB a month at 512 KiB), against about 17 under the old rule, which posted weekly as well as after each change.
@@ -1111,7 +1113,7 @@ The device that posts is the one that made the change; the weekly post is made b
 
 ### 6.2 Backup version 2
 
-`AccountBackupV2` (§7.4), sealed as `nonce ‖ ChaCha20-Poly1305(backup_key, nonce, NET_RECOVERY_BACKUP ‖ 0x02 ‖ account_id, ·)` (§6.1: no week in the associated data), at most `BACKUP_V2_MAX` = 512 KiB before sealing (the padded plaintext; sealed, it is at most 512 KiB + 28 B). A backed-up contact carries its newest address key set (318 B, with Q9's `beacon_pub`), so a contact is about 430 B. 512 KiB then holds about 1 200 contacts; HLD §5.5's 150 B per contact would have given 3 500. The size is the owner's, 2026-12-12: "double", from 256 KiB:
+`AccountBackupV2` (§7.4), sealed as `nonce ‖ ChaCha20-Poly1305(backup_key, nonce, NET_RECOVERY_BACKUP ‖ 0x02 ‖ account_id, ·)` (§6.1: no week in the associated data), at most `BACKUP_V2_MAX` = 512 KiB before sealing (the padded plaintext; sealed, it is at most 512 KiB + 28 B). A backed-up contact carries its newest address key set (318 B, with Q9's `beacon_pub`), so a contact is about 415 to 430 B. 512 KiB then holds about 1 215 to 1 260 contacts (§6.1); HLD §5.5's 150 B per contact would have given 3 500. The size is the owner's, 2026-12-12: "double", from 256 KiB:
 
 - version `0x02`;
 - the post's order and week: `seq`, `seq_device`, `made_week` (§6.1);
@@ -1178,7 +1180,7 @@ After `RestoreAccount` (M4 §15.8), the new device looks for 14 weeks of recover
 
 From a version 2 blob the device restores the blocklist (as M4), its own address key set and mailbox assignments (it keeps listening on the old tags, so contacts' new messages reach it), the contact list, invites and settings, and raises its manifest version above `manifest_floor`.
 
-**Contacts after a restore: the target.** The owner, 2026-12-12: at most **10 minutes from the end of the phrase entry until every contact in the backup can message the restored device R, and R can message it**. That holds for a full backup (about 1 300 contacts, 1.5 devices each), on the S24 and on the 2018 farm chips (M4c A6). Further rules:
+**Contacts after a restore: the target.** The owner, 2026-12-12: at most **10 minutes from the end of the phrase entry until every contact in the backup can message the restored device R, and R can message it**. That holds for a full backup ("about 1 300 contacts", 1.5 devices each; about 1 250 fit, §6.1), on the S24 and on the 2018 farm chips (M4c A6). Further rules:
 - The 22-bit postage stays.
 - Nothing adds a delay.
 - Nothing lowers security or privacy.
@@ -1338,7 +1340,7 @@ A probe made without the secret matches nothing, so C's silence tells the prober
 - It is stored sealed in the `contact` row on both sides (§7.7), carried to the account's other devices in the `ContactAdded` sync op and in the link transfer, and kept in backup V2.
 - Contacts made before migration 8 (test accounts only so far, M4c decision 2) have none. They get no notice and no handshake, and still find the account by its beacon.
 
-**Numbers** (estimates from the M4c farm rates, to be measured by M10; 1 300 contacts and 1 950 contact devices; a 2018 A53 is scaled from the S24 cores 0–1 row, M4c A8):
+**Numbers** (estimates from the M4c farm rates, to be measured by M10; for 1 300 contacts and 1 950 contact devices, slightly more than a full backup holds (§6.1); a 2018 A53 is scaled from the S24 cores 0–1 row, M4c A8):
 
 | Step | S24 | Slowest 2018 chip (4 × A53, CPU only) |
 |---|---|---|
@@ -1349,14 +1351,14 @@ A probe made without the secret matches nothing, so C's silence tells the prober
 | Pull: beacons (32 at a time, 0.25 s each) | about 10 s | the same |
 | Pull: objects (about 30 MB) and their checks (about 7 ms a contact on an A53) | about 30 s on Wi-Fi | about 30–60 s, plus 3 s of CPU on 4 cores |
 | **R can message every contact** | **about 1 min** | **about 1.5–2 min** |
-| One first message to a contact without a link, 1 device (20 stamps) | 0.1 s with the GPU, 1.4 s on 4 CPU threads | 3.7 s (fast end) to 7.7 s (slow end) |
-| The same, 2 devices (40 stamps) | 0.2 s with the GPU, 2.8 s on 4 CPU threads | 7.4 s (fast end) to 15.3 s (slow end) |
+| One first message to a contact without a link, 1 device (22 stamps) | 0.1 s with the GPU, 1.5 s on 4 CPU threads | 4.1 s (fast end) to 8.4 s (slow end) |
+| The same, 2 devices (44 stamps) | 0.2 s with the GPU, 3.0 s on 4 CPU threads | 8.1 s (fast end) to 16.9 s (slow end) |
 | Background push: live handshakes | 0 stamps | 0 stamps |
 | Background push: notices to the unreached contacts | ≤ 1 300 stamps: about 5 s with the GPU, about 1.5 min on 4 CPU threads | 4 min (fast end) to 8.3 min (slow end) |
 
 - The **10-minute target is met on every chip, whoever is online**, as the target is worded above: every contact *can* message R, and R *can* message it. The pull needs no stamp, and neither does a message to a contact with a direct link.
-- **R's first message to a contact device without a link costs 20 stamps** *(corrected 2026-12-29; this text said "no stamp on its path")*: it takes the setup along, which has 19 fragments (M1b §6.4), and each of these and the message itself is a bundle of its own. The table has the time.
-- **To write to all 1 300 contacts at once,** none of them with a link, takes 1 950 × 20 = 39 000 stamps. *Calculated from the stamp rates in the table, not measured, and without the network:* 2.5 min on the S24 with the GPU, 45 min on its 4 CPU threads, 2 h at the fast end and 4 h 10 min at the slow end of 2018. The 32 most active contacts (48 devices, 960 stamps): 4 s, 1.1 min, 3 min and 6 min. This has no target: **the owner decided on 2026-12-29 that it is enough that R and its contacts *can* write to each other** within the 10 min, the 32 most active within 2 min. M10 (§9.2) reports it as a number without a pass mark.
+- **R's first message to a contact device without a link costs 22 stamps** *(corrected 2026-12-29; this text said "no stamp on its path")*: 19 for the fragments of the setup that it takes along (M1b §6.4), 1 for the message, and 2 for R's new address key set, which is due to the same device (step 3). Counted in the simulator (M10); each is a bundle of its own. The table has the time.
+- **To write to all 1 300 contacts at once,** none of them with a link, takes 1 950 × 22 = 42 900 stamps. *Calculated from the stamp rates in the table, not measured, and without the network:* 2.8 min on the S24 with the GPU, 50 min on its 4 CPU threads, 2 h 10 min at the fast end and 4 h 35 min at the slow end of 2018. The 32 most active contacts (48 devices, 1 056 stamps): 4 s, 1.2 min, 3.2 min and 6.7 min. This has no target: **the owner decided on 2026-12-29 that it is enough that R and its contacts *can* write to each other** within the 10 min, the 32 most active within 2 min. M10 (§9.2) reports it as a number without a pass mark.
   - *An idea for later, not built:* R sends each contact one stamped bundle only, as the notice is, and the contact makes the setup when it is back. The price: R's message waits for the contact's answer.
 - A contact can message R at its next send: within about 1 min, the time for its race to the old devices to fail (15 s, 40 s for tier 4) plus one beacon read and one object fetch.
 - The push is background work. A chip at the slow end of its 2018 range finishes it in about 8 min.
@@ -2073,7 +2075,7 @@ Numbers marked ⚑ are proposed targets for the owner to approve (Q7); HLD gives
 | M7 | No setting or command turns duty off (D17): a test lists `Command` and `Setting` variants | none touches mailbox duty |
 | M8 | The Q5 rules (§5.3), router tests: an own bundle that matches a neighbour only in a mailbox slot | it is not placed by `place_own` and is queued as carried; with other bundles queued it is not among the link's first 4; with nothing else queued it goes at once (no added wait); after another carrier took a copy it is not sent directly to that mailbox; alone on a LAN it is handed over with no hold; its expiry has the jitter; a match on the owner's device tag is still delivered at once |
 | M9 | The Q5 leak, in `hp-sim`: 200 accounts with mailboxes, mixed LAN meetings, a week of sim time. Each mailbox guesses "the link peer is the sender" with four simple guessers: every bundle from a peer; the first bundles on a fresh link; bundles within 30 s of link-up; bundles whose expiry is within 6 h of the maximum lifetime | **a measurement, not a gate:** the report gives each guesser's precision and the base rate (the share of all bundles a mailbox receives that came first-hand from their sender), as the baseline that the mixnet (milestone M8) must improve |
-| M10 | Restore speed (§6.3): A has 1 300 contacts (1.5 devices each) and a full backup at its mailboxes, and restores from its 24 words. Three runs: every contact online, half online, none online. Each runs with A's rates as the PC, the S24, and the 2018 farm's slow and fast ends (M4c A6), 10 runs each. A fourth run leaves A's old device running with its account slot locked | **Clock 1, the target**, from the end of the phrase entry: the restored device holds the keys to write to every contact, and a contact that writes reaches the restored device, **all within 10 min** ⚑, with the 32 most active within 2 min ⚑ (the owner, 2026-12-29: it is enough that they can write to each other). The report also gives, **without a pass mark**, the time of a first message to one contact without a link, and to all 1 300 at once, and says what was measured and what calculated. No stamp is minted before the pull is done. **Clock 2, the background notices:** the report gives their stamp count and the time until the last one is minted (burst path, GPU where there is one, most active first) for each rate. In the fourth run, every contact drops the old device once the push reaches it |
+| M10 | Restore speed (§6.3): A has a full backup at its mailboxes (1 250 contacts and the mailbox, 1.5 devices each; 1 300 don't fit, §6.1), and restores from its 24 words. Three runs: every contact online, half online, none online. Each runs with A's rates as the PC, the S24, and the 2018 farm's slow and fast ends (M4c A6), 10 runs each. A fourth run leaves A's old device running with its account slot locked | **Clock 1, the target**, from the end of the phrase entry: the restored device holds the keys to write to every contact, and a contact that writes reaches the restored device, **all within 10 min** ⚑, with the 32 most active within 2 min ⚑ (the owner, 2026-12-29: it is enough that they can write to each other). The report also gives, **without a pass mark**, the time of a first message to one contact without a link, and to all of them at once, and says what was measured and what calculated. No notice's stamp is minted before the pull is done; what the user writes never waits. **Clock 2, the background notices:** the report gives their stamp count and the time until the last one is minted (burst path, GPU where there is one, most active first) for each rate. In the fourth run, every contact drops the old device once the push reaches it |
 
 ### 9.3 Real devices (decision 4)
 
