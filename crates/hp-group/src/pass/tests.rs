@@ -645,6 +645,21 @@ fn one_message_costs_a_device_one_stamp_for_each_other_at_most() {
     assert!(n <= 118, "{n}");
 }
 
+/// orch, issue #1, 8205998903: a wait must not count the engine's own delay. The engine hands in
+/// what came in the order and with the time in which it came, however late it is itself.
+#[test]
+fn an_answer_that_came_in_time_counts_however_late_it_is_read() {
+    let (mut o, f, _) = shared();
+    o.now = T + 900;
+    for (d, a) in &f {
+        o.step(Input::Took { device: device(*d), e: E, arc: *a, yes: true });
+    }
+    assert!(o.p.next_at().is_some_and(|t| t > T + GROUP_SHARE_WAIT_MS));
+    // no arc on its way: nothing to wake up for
+    let quiet = One::new(60, &[1, 2, 3], &[]);
+    assert_eq!(quiet.p.next_at(), None);
+}
+
 #[test]
 fn nothing_is_kept_of_a_message_two_minutes_later() {
     let (mut o, _, _) = shared();

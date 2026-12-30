@@ -9,11 +9,12 @@
 - **Rule 7 is the engine's and piece 7's.** The outputs hold only "this copy to the own anchor" and "this frame to a device that is linked". The code can't ask for a link to anybody.
 - `GROUP_LOOK_AGAIN` isn't in it either, that's the anchor's.
 - **All constants are in `pass/params.rs` and provisional.** They move to `hp-wire`'s `consts.rs` when the pieces are joined.
+- **Time is when an input came,** not when the engine gets to it (orch, 8205998903), and nothing asks for a regular tick: without an arc under way there is no next one.
 - One copy is stamped at a time, so that what comes to be known meanwhile still saves a stamp.
 
 ## Tests
 
-49 tests, and two tables that are run by hand (`cargo test --release -p hp-group tests::table -- --ignored --nocapture`, under a minute). The driver runs a `Pass` for each device, with the drawn times of `docs/reports/group-models/speed.py`. **It is no `hp-sim`:** relays, stamps and lookups are times out of a hat, and nothing is sealed.
+50 tests, and two tables that are run by hand (`cargo test --release -p hp-group tests::table -- --ignored --nocapture`, under a minute). The driver runs a `Pass` for each device, with the drawn times of `docs/reports/group-models/speed.py`. **It is no `hp-sim`:** relays, stamps and lookups are times out of a hat, and nothing is sealed.
 
 250 members, 200 runs each, 1 in 10 wrongly believed to be on or off. Seconds until 95 % of those who are on have the message:
 

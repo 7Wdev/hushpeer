@@ -203,6 +203,8 @@ pub struct Pass {
     leaving: Option<u64>,
     rates: Rates,
     next_id: u64,
+    /// When what is over is looked for next: not at each step.
+    tidy_ms: u64,
 }
 
 /// A device that an arc's holder has to serve.
@@ -248,6 +250,7 @@ impl Pass {
             leaving: None,
             rates: Rates::new(),
             next_id: 1,
+            tidy_ms: 0,
         }
     }
 
@@ -257,6 +260,12 @@ impl Pass {
         pieces.chain(self.held.iter().map(|h| h.until_ms)).min()
     }
 
+    /// `now_ms` is **when the input came, not when the engine gets to it,** and inputs come here in
+    /// that order. Otherwise a busy engine takes its own delay for somebody's silence, and gives an
+    /// arc away again whose "took" already waits in its queue. A [`Input::Tick`] has the time up to
+    /// which everything else has been handed in.
+    ///
+    /// Nothing here wants a regular tick: without an arc under way [`Self::next_at`] is `None`.
     pub fn step(&mut self, input: Input, now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Output> {
         let mut out = Vec::new();
         match input {
@@ -686,6 +695,10 @@ impl Pass {
             }
             !over
         });
+        if now_ms < self.tidy_ms {
+            return;
+        }
+        self.tidy_ms = now_ms.saturating_add(GROUP_ARC_LIFE_MS);
         let busy: BTreeSet<EnvelopeId> = self.duties.values().map(|d| d.e).collect();
         self.messages.retain(|e, m| busy.contains(e) || now_ms <= m.kept_ms);
         self.rates.tidy(now_ms);
