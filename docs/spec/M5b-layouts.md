@@ -222,7 +222,7 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 - **The other `Devices` and `Leave`s of X that could make it void are judged by the same list, each with what follows from it by what that `Devices` or `Leave` has seen itself** *(added; spec §6.3, rules 1, 5(a) and 5(b))*. By the list, because otherwise an adder could revoke an admin's phone, or let them leave. By what *it* has seen, because a phone that was linked after the theft may be the one that revokes the stolen one. The thief's operation, dated back, hasn't seen that phone, so its key doesn't follow there, and the revocation would count for nothing.
 - A revoked device's key stays among those that count. 5(a) alone decides about its operations.
 - Two more places in spec §6.3 ask for keys *(added)*: 5(f), the owner has listed others since; and 6(c), a `Leave` beside a promotion. What follows from a list is worked out there from the `Devices` that the judged operation has seen. In 5(f) a reign's list is the one of the first row.
-- "First" is when it came to this app, also if it had no effect then. So the order in which `Accept`s and `Devices` came is kept, and goes with the log to linked devices and newcomers.
+- "First" goes by when it came to this app, among those that have an effect by what the app knows today. What has none isn't there for the rules, so it isn't the first either, in no row *(orch, 8219490082)*. One that had none when it came, and has one now, keeps its place. So the order in which `Accept`s and `Devices` came is kept, and goes with the log to linked devices and newcomers.
 
 **What the apps do**
 - *The giver's* sets up sessions with the target's devices before it lets the user tap, and lists those that it has heard. It needs one at least. Whoever takes the admin role away lists what it has heard, too, and needs none.
@@ -242,11 +242,12 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 - Six of seven sentences, each left out, are found by a case. The seventh, rule 2 by what a `Devices` has seen, makes no difference in this model; the reference's short lists show it (6 of 6 706).
 - *Not in it:* a cheat who is an admin or owner today, but for the cases; a thief who offers or accepts the group, or links and revokes devices (the first is in spec §6.6); the limit of 250.
 
-**The reference,** from the text alone, with a list for each of these readings: 10 327 forged histories and 6 823 honest ones, nothing found with its six sentences (8218446351). *It hasn't tried our two.*
+**The reference,** from the text alone, with a list for each of these readings: 10 327 forged histories and 6 823 honest ones, nothing found with its six sentences (8218446351). *It hasn't tried our two.* It then tried cheats from inside, members and admins of today: 9 693 histories, nothing found (8219490082).
 
 **What is left**
 - **A lying adder** can be a plain member in the newcomer's name, until a session shows it. They could as well have added an account of their own. The device list must be the one of the manifest, which has the account key's signature, so no foreign device reads anything by it.
 - **An admin** can promote X with keys of their own and act as "X". That gives them nothing new (HLD §10.4: they can add an account of theirs and make that one an admin), except that X gets the blame. X's app says so at once. The owner ends it by promoting X once more, or by removing the admin.
+- **An admin can remove a plain member, add them again with a join key of their own,** and speak as them where nobody has a session with that member *(orch, accepted)*. It gives a member's voice and no more. The log shows the `Remove` and the `Add`, X's app says so at once, and a session ends it.
 - **Restored from the 24 words** means new keys, which only sessions tell (spec §7.2).
 - **Whoever hands a newcomer the log also says which `Accept` and which `Devices` came first** (§5.2) *(orch)*. The newcomer can't check that until they have a session with somebody else, and compares `S` with them then.
 - *It proves nothing to outsiders:* all these keys are made for this group, and nothing in the log ties them to the account's own.

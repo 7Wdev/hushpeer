@@ -776,7 +776,7 @@ M5b-2 has HLD §16's tests of group links beside these, and:
 
 *Answered in 8217466793, 8217531303 and 8217539445:* the key rule as the eighth draft changed it, what of pieces S and 3 goes in, and two holes of the same kind, a copy that comes first.
 
-*Answered in 8218274392 and 8218446351:* the order of pruning, and §4.3 with its six sentences, all in.
+*Answered in 8218274392, 8218446351 and 8219490082:* the order of pruning, §4.3 with its six sentences, a demotion with keys in 5(f), and what "the first" means, all in.
 
 **Open:** our two sentences in §4.3 (marked *added* in rule 1, last row, and in rule 4) in the reference's model, which lets the stolen phone's act through as it stands; its vectors with the new hash; `GROUP_HELP_RATE`; how often anchors change, and a run with an anchor that remembers (§1.6); G1 and G3 once more with this draft's §1.5.
 
