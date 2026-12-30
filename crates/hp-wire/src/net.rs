@@ -53,6 +53,9 @@ pub const CAP_HOLDING: u8 = 4;
 /// `Register` flags.
 pub const REG_RESERVED_INVITE_TAG: u8 = 1;
 pub const REG_INVITE_BUNDLE_FOLLOWS: u8 = 2;
+/// The anchor announces the tag as one whose client is away, whether it is there or not.
+pub const REG_HELD: u8 = 4;
+const REG_FLAGS: u8 = REG_RESERVED_INVITE_TAG | REG_INVITE_BUNDLE_FOLLOWS | REG_HELD;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelayHello {
@@ -222,7 +225,7 @@ impl NetMsg {
             Self::Register(items) => {
                 v.push(count(items.len())?);
                 for i in items {
-                    if i.flags & !(REG_RESERVED_INVITE_TAG | REG_INVITE_BUNDLE_FOLLOWS) != 0 {
+                    if i.flags & !REG_FLAGS != 0 {
                         return Err(WireError::new(ErrorKind::ReservedNonZero, v.len() + 12));
                     }
                     v.extend_from_slice(&i.tag);
@@ -350,7 +353,7 @@ impl NetMsg {
                     let hold_until_min = r.u32()?;
                     let at = r.offset();
                     let flags = r.u8()?;
-                    if flags & !(REG_RESERVED_INVITE_TAG | REG_INVITE_BUNDLE_FOLLOWS) != 0 {
+                    if flags & !REG_FLAGS != 0 {
                         return Err(WireError::new(ErrorKind::ReservedNonZero, at));
                     }
                     items.push(RegisterItem { tag, hold_until_min, flags });

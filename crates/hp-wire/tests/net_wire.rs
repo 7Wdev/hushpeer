@@ -15,6 +15,10 @@ fn msgs() -> Vec<(&'static str, NetMsg)> {
     vec![
         ("net_relay_hello", NetMsg::RelayHello(Box::new(RelayHello { relay_key: pat::<32>(1), week: 2_918, pow_nonce: 0x0102_0304_0506_0708, caps: CAP_DATA_RELAY | CAP_HOLDING, rate_cap_kbit: 256, sig: pat::<64>(2) }))),
         ("net_register", NetMsg::Register(reg(3))),
+        ("net_register_held", NetMsg::Register(vec![
+            RegisterItem { tag: pat::<8>(32), hold_until_min: 0, flags: REG_HELD },
+            RegisterItem { tag: pat::<8>(33), hold_until_min: 0, flags: REG_RESERVED_INVITE_TAG | REG_HELD },
+        ])),
         ("net_registered", NetMsg::Registered(vec![
             RegisteredItem { tag: pat::<8>(3), status: RegStatus::Ok, hold_until_min: 29_000_100 },
             RegisteredItem { tag: pat::<8>(4), status: RegStatus::QuotaFull, hold_until_min: 0 },
@@ -91,7 +95,7 @@ fn limits_are_enforced() {
     // register flags: reserved bits
     let mut bad = NetMsg::Register(reg(1)).encode().unwrap();
     let last = bad.len() - 1;
-    bad[last] = 0x04;
+    bad[last] = 0x08;
     assert_eq!(NetMsg::decode(msg_type::REGISTER, &bad).unwrap_err().kind, ErrorKind::ReservedNonZero);
     // RelayHello caps: reserved bits
     let NetMsg::RelayHello(h) = &msgs()[0].1 else { unreachable!() };

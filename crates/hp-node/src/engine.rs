@@ -531,7 +531,7 @@ struct Live {
     last_net_tags_ms: u64,
     /// M4 §15.16: give them at the next tick, not at the next 2-s round (an invite was opened).
     net_tags_now: bool,
-    net_tags: Vec<[u8; 8]>,
+    net_tags: (Vec<[u8; 8]>, Vec<[u8; 8]>),
     /// M4 §6.2: links to this device's anchors (private tags are shown on them only).
     anchor_links: Vec<u64>,
     /// M4 §6.2 tap: the link each received bundle came on (or the anchor it was handed to, for a
@@ -1497,7 +1497,7 @@ impl Engine {
             last_diag_ms: 0,
             last_net_tags_ms: 0,
             net_tags_now: false,
-            net_tags: Vec::new(),
+            net_tags: Default::default(),
             anchor_links: Vec::new(),
             recv_link: BTreeMap::new(),
             own_off_anchor: 0,
@@ -2597,16 +2597,21 @@ impl Engine {
         {
             live.last_net_tags_ms = now;
             live.net_tags_now = false;
+            // somebody who was blocked knows the own set, until its keys have changed
+            let known = account::own_set_is_known_outside(&live.store, &live.account.account_id).unwrap_or(true);
+            let own = if known { Vec::new() } else { live.router.own_set_tags() };
             let mine = anchor_tags(&live.router);
+            // whoever knows a tag can ask the DHT whether its client is on, but for these
+            let held: Vec<[u8; 8]> = mine.iter().filter(|t| !own.contains(t)).copied().collect();
+            let mine = (mine, held);
             if mine != live.net_tags {
                 live.net_tags = mine.clone();
-                n.send(hp_net::node::NetCmd::SetMyTags(hp_net::tagdir::Tags(mine)));
+                let tags = hp_net::tagdir::Tags;
+                n.send(hp_net::node::NetCmd::SetMyTags { tags: tags(mine.0), held: tags(mine.1) });
             }
             // the holders of the own set's tags alone are asked for, and of none while somebody who
             // was blocked knows that set: whoever is announced there gets a visit
-            let known = account::own_set_is_known_outside(&live.store, &live.account.account_id).unwrap_or(true);
-            let ask = if known { Vec::new() } else { live.router.own_set_tags() };
-            n.send(hp_net::node::NetCmd::AskHoldersOf(hp_net::tagdir::Tags(ask)));
+            n.send(hp_net::node::NetCmd::AskHoldersOf(hp_net::tagdir::Tags(own)));
             let seek = live.router.own_unlinked_tags();
             if !seek.is_empty() {
                 // which of them are a contact's matters only while no anchor can go there

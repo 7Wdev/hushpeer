@@ -2377,7 +2377,7 @@ fn a_message_is_taken_to_the_recipients_anchor_past_one_who_only_says_so() {
     let mut cfg = hp_net::node::NetConfig::new(false);
     cfg.pow_bits = 4;
     let mut y = hp_netsim::SimNode::start(&p.world, &p.store, hy, cfg, 77);
-    y.net.send(hp_net::node::NetCmd::SetMyTags(hp_net::tagdir::Tags(tags)));
+    y.net.send(hp_net::node::NetCmd::SetMyTags { tags: hp_net::tagdir::Tags(tags), held: Default::default() });
     let end = Instant::now() + Duration::from_secs(120);
     while !std::iter::from_fn(|| y.events.try_recv().ok()).any(|e| matches!(e, hp_net::node::NetEvent::Registered { ok: 2.., .. })) {
         assert!(Instant::now() < end, "X never said that it is B's anchor");
