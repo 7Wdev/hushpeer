@@ -1,6 +1,6 @@
 # M5b, piece 3: passing a message on
 
-2026-12-30, Cloud helper (groups, passing on). Code: `crates/hp-group/src/pass.rs` and `pass/`, on `claude/m5b-pass-on` from `orch/train-5` b6a02ebc. Orch accepted the first version (2d357c42) as the base; this one has its answers (8217466793, 8217531303) in. It builds `docs/spec/M5b-groups.md` §1.5, rules 1 to 6, and layouts §2.2 and §5.4 as far as they say who does what. Nothing calls it yet.
+2026-12-30, Cloud helper (groups, passing on). Code: `crates/hp-group/src/pass.rs` and `pass/`, on `claude/m5b-pass-on` from `orch/train-5` b6a02ebc. Orch accepted the first version (2d357c42) as the base; this one has its answers (8217466793, 8217531303, 8219585102) in. It builds `docs/spec/M5b-groups.md` §1.5, rules 1 to 6, and layouts §2.2 and §5.4 as far as they say who does what. Nothing calls it yet.
 
 ## What it is
 
@@ -16,89 +16,105 @@
 
 | | |
 |---|---|
-| Limit for one message | After `GROUP_HELP_COPIES` (48) copies for a message that isn't its own a device stops and says nothing. It takes no more arcs of it |
-| Limit for a minute | `GROUP_HELP_RATE`, **240 stamps for others**. Beyond it no arc is taken, and what is taken already waits. Own messages count for neither limit |
-| Few believed on | With fewer than `GROUP_PARTS` the arcs are cut by all who can ack, and one is drawn from each. Such a copy has mailbox tags |
+| Limit for one message | After `GROUP_HELP_COPIES` (**96**) copies for a message that isn't its own a device stops and says nothing. It takes no more arcs of it |
+| Limit for a minute | `GROUP_HELP_RATE`, **96 stamps for others, and `GROUP_HELP_MORE`, 8 more for each message** whose arc it has taken in that minute. Beyond it no arc is taken, and what is taken already waits. Own messages count for neither limit |
+| Few believed on | With fewer than `GROUP_PARTS` *in the whole group* the arcs are cut by all who can ack, and one is drawn from each. Such a copy has mailbox tags. **Asked once for each message:** its own acks would else make a quiet group look like a lively one after the first few, and a slow writer then sent 250 copies itself (88 s in place of 47) |
 | Arc life | 5 min |
 | "Served" for each part | Told on at once, also for others' parts. After 15 s the giver takes back only what is open. A part that says nothing new is dropped, so a flood of them goes no further |
 | When a part is done | Once those believed on are through. *One addition:* whoever has no session with us can't be told on from off, so their copies count too, until they have left |
 | `Took` | 1, 2 and 3 as in the layouts' fourth draft |
 | No ack in 4.5 s | The device counts as off and gets a copy with mailbox tags in the second round |
 
-**Two things that weren't asked for, since the limits don't work without them**
-- **For others, the message with the fewest copies made comes first.** Without that the attacked messages hold up all: at the slow end of 2018 the honest ones took 120 s in place of 20 while every second message was attacked. With it, 22 s.
-- **No arc for relays has more than 24 devices in it** (`GROUP_ARC_DEVICES`), so a slow phone cuts 499 devices into 21 arcs and not 8. A helper that has a session with the group's few writers alone serves its arc by itself, and 62 devices are more than 48 copies: 14 % went without. Now nobody does, and the times are the same (20.0 s in place of 19).
+**Why 96 for one message:** orch's test was whether 48 costs a quiet group nothing, with arcs of 24 devices. It does cost something: 0.40 % of 250 members with 2 contacts go without (S24), and it takes 20 s in place of 16. With 96 it's 0.02 %.
 
-## Why 240
+**Three things that weren't asked for**
+- **For others, the message with the fewest copies made comes first.** Without that the attacked messages hold up all: at the slow end of 2018 the honest ones took 120 s in place of 20 while every second message was attacked. With it, 21 s.
+- **No arc for relays has more than 24 devices in it** (`GROUP_ARC_DEVICES`), so a slow phone cuts 499 devices into 21 arcs and not 8.
+- **Whoever knows few asks nobody, and takes a small part of an arc.** See "Only 10 write".
 
-Stamps that one device makes for others in its worst minute, 250 members, S24. The slow end of 2018 can't make more than 156.
+## Times
 
-| | Busiest device, middle run / worst |
-|---|---|
-| 10 messages a minute | 165 / 213 |
-| 20 messages a minute, no limits | 250 / 297 |
-| 20 messages a minute, 240 | 227 / 233, and the same times |
-| 10 a minute and only 10 devices ever write, no limits | 433 / 524 |
-| The same with 240 | 240, 8.1 s in place of 7.9, 0.04 % left out in place of 0.07 |
+**Anybody who is on writes now, as in piece S since 8219553674.** Before it was always the first member, who has the most contacts. So yes, this table changes as well. 250 members, 200 runs each, 1 in 10 wrongly believed to be on or off. Seconds until 95 % of those who are on have the message, S24 / slow end of 2018:
 
-With 120, honest messages take up to twice as long while others are attacked, since an honest helper's minute is used up sooner.
+| Contacts for each member | Middle run | One in 20 | Orch's new target | The first member writes (old table) |
+|---|---|---|---|---|
+| 0 | 11.6 / 19.1 | 15 / 23 | | 11.6 / 20.0 |
+| 2 | **7.3 / 11.9** | 10 / 17 | 10 / 15 | 6.0 / 9.4 |
+| 4 | **5.1 / 8.1** | 7 / 13 | 7 / 10 | 4.0 / 6.8 |
 
-## The attack and a quiet group
+Nobody was left out, and each device makes 1.1 stamps. The new targets hold.
 
-**The attack:** a member sends somebody's message to all, each time with nearly the whole ring.
+**A quiet group:** after an hour without messages a writer knows of its links alone that they are on.
 
-| | Before | Now |
-|---|---|---|
-| Stamps for each device and message, 250 members | 19 to 109 | **16 to 17** |
-| Every second message attacked, 15 a minute: most stamps in a minute, S24 / slow | | 240 / 156 |
-| Time of the honest ones, no contacts, S24 / slow | 11.6 / 20.0 s without an attack | 16.8 / 22.1 s, nobody left out |
-
-**A quiet group,** 250 members. After an hour without messages a writer knows of its links alone that they are on:
-
-| Contacts for each member | 95 % after, S24 / slow | One in 20 | Left out |
+| Contacts | Middle run | One in 20 | Left out |
 |---|---|---|---|
-| 0 | 33.7 / 46.4 s | 48 / 61 s | 0 |
-| 2 | 11.3 / 18.2 s | 24 / 38 s | 0.3 / 0.1 % |
-| 4 | 5.0 / 10.0 s | 12 / 18 s | 0.05 / 0 % |
+| 0 | 33.0 / 47.1 | 44 / 65 | 0 |
+| 2 | 16.3 / 26.5 | 29 / 41 | 0.02 / 0 % |
+| 4 | 7.7 / 14.1 | 18 / 27 | 0 |
 
-Piece S had 10.8 / 20.1 and 6.0 / 10.6 s for 2 and 4 contacts with the same change. *So the two agree, and G1's target (8 / 12 and 5 / 8 s) is still missed in a quiet group,* but for 4 contacts on an S24. "Left out" is what the 48 copies cost there: a helper that has to guess uses up its copies on devices that are off. §5.5 finds the rest. With 8 messages in the hour before it's between the two, and up to 0.4 % are left out.
+Piece S has 18 / 30 and 9 / 15 s for 2 and 4 contacts, so the two agree.
+
+## The limit for a minute
+
+- **It costs a lively group nothing.** 250 members, 2 contacts: 7.6 / 14.3 s at 20 messages a minute, and at 60 a minute 7.7 s on an S24, with the limit and without. The busiest device makes up to 446 stamps in a minute then.
+- **It did cost a group in which few write:** 19.6 s in place of 9.5 on an S24 with 10 messages a minute. The next section cures that.
+
+## Only 10 write
+
+By §5.3 only writers have sessions with all, so a reader could ask nobody but them for help. Each link that got an arc went to them, and they carried the group.
+
+**Orch's idea, sessions with 8 members drawn at random, doesn't help here.** With 10 messages a minute and 2 contacts, S24 / slow, no limit for a minute: 9.5 / 37.8 s without them, 8.6 / 52.8 with 8, 8.6 / 19.2 with 16. The runs differ a lot, 8 of each. A reader then knows some 26 of 499, and asks them again and again.
+
+**What helps: such a reader asks nobody.** Whoever has a session with fewer than 1 in 8 of the others (`GROUP_ASK_SHARE`) serves 24 devices by itself, shares with its own links, and answers an arc with `Took` for *the first part of it.* `Took` has `from` and `to` already, so nothing changes on the wire. The giver gives the rest to others at once, and in the end the writer does, who has sessions with all.
+
+| 250 members, 10 write, 2 contacts, S24 / slow | Before | Now |
+|---|---|---|
+| One message | 8.1 / 18.4 s | 6.4 / 13.6 s |
+| 10 a minute | 19.6 / 37.8 s | 8.2 / 29.9 s |
+
+*The last number stays:* three or four slow phones that write all 10 messages make 26 to 43 stamps, 10 to 16 s, for each of their own. That's their own work and no hub's.
+
+## The attack
+
+A member sends somebody's message to all, each time with nearly the whole ring.
+
+- **19 to 32 stamps for each device and message,** with 48 for a message 16 to 17, before any limit 19 to 109.
+- **Every second message attacked, 15 a minute, no contacts:** the honest ones take 22 / 21 s in place of 11.6 / 19.1, and nobody is left out. The most stamps in a minute are 208 / 156.
+
+## A helper that takes an arc by relay and does nothing
+
+1 in 20 of them: **4.7 / 4.5 %** go without if nobody has contacts, 0.8 / 1.1 % with 2, 0.3 / 0.5 % with 4. 1 in 5: 18 / 19 % without contacts.
+
+**How long until §5.5 heals it (calculated, not simulated):** somebody who lacks a message learns it from the next message, or by a head: its own two every 6 h, or one of others that reaches it. 95 % have the message, and each head finds one of them.
+
+| Messages an hour in the group | 0 | 1 | 2 | 4 | 10 |
+|---|---|---|---|---|---|
+| Middle one waits | 82 min | 28 min | 17 min | 9 min | 4 min |
+| One in 20 | 4.7 h | 2 h | 72 min | 40 min | 17 min |
+
+**So with fewer than 4 messages an hour it's more than orch's 10 min, and the ack has to say more.** *Tried, and not in the branch:* **a second ack when the arc is served.** It costs no stamp. The giver waits 15 s for it and then gives the arc to another device. With 1 in 20 idle nobody is left out any more (0.00 % with 0 and 2 contacts), with 1 in 5 neither, in 29 / 38 s, and 0.05 % in a quiet group. Where all is well the times stay the same. At 20 messages a minute with 1 in 20 idle it's 1.3 % in place of 5.2. A cheat who acks twice and does nothing is as before.
 
 ## Tests
 
-63 tests, and four tables that are run by hand (`cargo test --release -p hp-group tests::table -- --ignored --nocapture`, some minutes; `ONLY=clock` does single rows of the faults). The driver runs a `Pass` for each device, with the drawn times of `docs/reports/group-models/speed.py`. **It is no `hp-sim`:** relays, stamps and lookups are times out of a hat, and nothing is sealed.
+67 tests, and tables that are run by hand (`cargo test --release -p hp-group tests::table -- --ignored --nocapture`, some minutes; `ONLY=clock` does single rows of the faults, and `row_by_hand` one row by the environment). The driver runs a `Pass` for each device, with the drawn times of `docs/reports/group-models/speed.py`. **It is no `hp-sim`:** relays, stamps and lookups are times out of a hat, and nothing is sealed.
 
-250 members, 200 runs each, 1 in 10 wrongly believed to be on or off. Seconds until 95 % of those who are on have the message:
-
-| Contacts for each member | S24 / slow end of 2018 | `speed.py` | Stamps for each device |
+| 250 members, 4 contacts, S24 / slow | 95 % after, s | Left out | Stamps for each device |
 |---|---|---|---|
-| 0 | 11.6 / 20.0 | 11.6 / 18.6 | 1.10 / 1.15 |
-| 2 | 6.0 / 9.4 | 6.0 / 9.7 | 1.19 / 1.14 |
-| 4 | 4.0 / 6.8 | 3.9 / 6.9 | 1.13 / 1.12 |
-| 7 | 1.0 / 1.0 | 1.8 / 2.5 | 1.08 / 1.09 |
-
-*More stamps than in the first version (1.0 to 1.2)* where a copy without mailbox tags wasn't acked and a second one follows. At most 0.02 % were left out, with 3 in 10 wrongly believed 0.04 %.
-
-| | 95 % after, s | Left out | Stamps for each device, before |
-|---|---|---|---|
-| 1 in 10 say nothing, 4 contacts | 4.4 / 7.9 | 0.02 % | 1.2 / 1.2, 1.0 / 1.2 |
-| 1 in 20 take their part and do nothing, 4 contacts | 4.3 / 7.7 | 0.1 / 0.3 % | **1.2 / 1.2**, 1.4 / 1.7 |
-| **The same without contacts** | 15.3 / 25.7 | **4.8 / 4.6 %** | 1.1 / 1.1, 1.0 / 1.0 |
-| 1 in 5 do that, 4 contacts | 17.4 / 20.0 | 0.6 / 1.5 % | 1.2 / 1.3, 1.6 / 1.9 |
-| 1 in 20 say "served" as well, 4 contacts | 4.2 / 7.5 | 1.1 / 1.5 % | 1.1 / 1.0, 0.9 / 1.0 |
-| One contact of the writer takes everything (G3) | 6.2 / 9.2 | 0.01 % | 1.2 / 1.2, 1.3 / 1.5 |
-| 3 of 40 lookups find nothing, 4 contacts | 4.2 / 7.3 | 0 | 1.2 / 1.2, 1.0 / 1.2 |
-| 2 % of the `Flow` frames are lost, 4 contacts | 4.0 / 7.0 | 0 | 1.2 / 1.1, 1.0 / 1.1 |
-| The writer's clock is 70 s behind, no contacts | 11.6 / 20.0 | 0 | 1.1 / 1.2, *it took 46 to 150 s* |
-
-**The third row was so in the first version too (4.3 / 7.9 %), and that report didn't say it.** An arc that goes by way of relays is only acked, never "served", so nobody notices a helper that acks and does nothing. §5.5 is all that helps there.
+| 1 in 10 say nothing | 5.6 / 9.6 | 0 | 1.1 / 1.2 |
+| 1 in 20 take their part and do nothing | 6.0 / 9.3 | 0.3 / 0.5 % | 1.1 / 1.1 |
+| 1 in 5 do that | 17.9 / 22.5 | 1.7 / 2.7 % | 1.1 / 1.1 |
+| 1 in 20 say "served" as well | 5.9 / 9.2 | 1.2 / 1.7 % | 1.0 / 1.0 |
+| One contact of the writer takes everything (G3) | 10.1 / 17.2 | 0.01 % | 1.1 / 1.2 |
+| 3 of 40 lookups find nothing | 5.8 / 8.9 | 0 | 1.2 / 1.2 |
+| 2 % of the `Flow` frames are lost | 5.2 / 8.3 | 0 | 1.1 / 1.1 |
+| The writer's clock is 70 s behind | 5.1 / 8.1 | 0 | 1.1 / 1.1 |
 
 ## What is open
 
-1. **A busy group in which few write.** By §5.3 only writers have sessions with all, so a helper can ask nobody but them, and they carry all: with 10 writers, 10 messages a minute and 2 contacts, slow phones take 45 s, one message in 20 takes 163 s, and 0.4 % go without. *It is as it was, only seen now.* A way for a reader to ack a helper that it has no session with would cure it. I have none that keeps rule 4, where no third member can clear away others' copies.
-2. **An idle helper without links** (the third row above).
-3. **"Served" for each part costs frames:** 300 to 1 200 for a message in all of a group of 250, so 1 to 2 for each device, and up to 56 000 under attack. For piece 7, with the limit of 4 `Flow` frames a second (M3 §6.7).
-4. An envelope that doesn't open has no `sent_ms`. The code counts its 5 min from when it came.
+1. **The second ack** (above), for orch. It changes rule 4 and the engine, and not the layouts of groups.
+2. **"Served" for each part costs frames:** 150 to 800 for a message in all of a group of 250, up to 57 000 under attack. For piece 7, with the limit of 4 `Flow` frames a second (M3 §6.7).
+3. An envelope that doesn't open has no `sent_ms`. The code counts its 5 min from when it came.
 
 ## Not done
 
-No `hp-sim`, no real link, no phone. The driver has no chains. No full gate: the crate's own tests in debug and release, clippy for it, and the privacy check, on Linux.
+No `hp-sim`, no real link, no phone. The driver has no chains and no heads. No full gate: the crate's own tests in debug and release, clippy for it, and the privacy check, on Linux.
