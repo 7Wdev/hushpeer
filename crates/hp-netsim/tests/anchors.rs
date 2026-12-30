@@ -349,7 +349,7 @@ async fn a_client_of_a_full_anchor_finds_another_one() {
     let mut r2 = SimNode::start(&world, &store, h2, cfg, 10);
     r2.net.send(NetCmd::SetOwn(own(10)));
     assert!(wait_for(&mut r2.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
-    assert!(wait_for(&mut c.events, 90, |e| matches!(e, NetEvent::Anchored { anchors: 2 })).await.is_some(), "it takes the second one too");
+    assert!(wait_for(&mut c.events, 90, |e| matches!(e, NetEvent::Anchored { anchors: 2, .. })).await.is_some(), "it takes the second one too");
     assert!(wait_for(&mut c.events, 5, registered).await.is_some(), "which has room for all");
     // the first one needs the room for itself
     r.net.send(NetCmd::SetMyTags { tags: own_tags(2_000), held: Default::default() });
@@ -410,6 +410,29 @@ async fn a_client_goes_to_nobody_who_announces_a_tag_that_others_know() {
     c.net.send(NetCmd::AskHoldersOf(Tags(vec![TAGS[0]])));
     tokio::time::sleep(Duration::from_secs(65)).await;
     assert!(!world.tapped().is_empty(), "control: X is found under a tag that the client asks for");
+    c.shutdown();
+    r.shutdown();
+}
+
+/// For the friend test (orch, issue #1, 8219585102): the event of a new anchor says whether this device
+/// had one there before, so a trace tells a change of anchor from a link that came back.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_anchor_that_comes_back_is_told_from_a_new_one() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let (mut r, hr, hc) = relay_and_client(&world, &store);
+    assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
+    let mut c = client(&world, &store, hc, 1, &TAGS);
+    let last = std::cell::Cell::new(None);
+    let anchored = |e: &NetEvent| if let NetEvent::Anchored { anchors, had } = e { last.set(Some((*anchors, *had))); true } else { false };
+    assert!(wait_for(&mut c.events, 120, anchored).await.is_some());
+    assert_eq!(last.get(), Some((1, false)), "a new one");
+    assert!(wait_for(&mut c.events, 10, |e| matches!(e, NetEvent::AnchorsHad(_))).await.is_some());
+    world.block(hr, hc);
+    assert!(wait_for(&mut c.events, 120, |e| matches!(e, NetEvent::AnchorLost { .. })).await.is_some());
+    world.unblock(hr, hc);
+    assert!(wait_for(&mut c.events, 900, anchored).await.is_some());
+    assert_eq!(last.get(), Some((1, true)), "the one that it had");
     c.shutdown();
     r.shutdown();
 }

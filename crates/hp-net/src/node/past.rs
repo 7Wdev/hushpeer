@@ -111,6 +111,11 @@ impl Past {
         AnchorsHad(v)
     }
 
+    /// Whether an anchor was at `addr` before.
+    pub(super) fn had_at(&self, addr: &SocketAddrV4) -> bool {
+        self.at.contains_key(addr)
+    }
+
     /// `peer` answered at `addr`. Whether an anchor was there before, so that its hello matters.
     pub(super) fn answered(&mut self, addr: SocketAddrV4, peer: NodeId) -> bool {
         self.at.contains_key(&addr) && !self.peers.contains(&peer) && self.unproven.insert(peer)

@@ -471,8 +471,10 @@ pub enum NetEvent {
     RelayReady { ms: u64 },
     /// Relays found in the swarm.
     RelaysFound { n: usize },
-    /// An anchor link is established (a verified `RelayHello`); anchors now.
-    Anchored { anchors: usize },
+    /// An anchor link is established (a verified `RelayHello`); anchors now, and whether this device
+    /// had one at that address before (`node/past.rs`). In a trace, a line without it is a change of
+    /// anchor, and one with it a link that came back.
+    Anchored { anchors: usize, had: bool },
     /// An anchor link was lost; anchors now.
     AnchorLost { anchors: usize },
     /// A net-channel message could not be decoded; the link was closed.
@@ -2207,7 +2209,7 @@ impl<D: DhtApi> Actor<D> {
             }
             if self.anchors.len() < usize::from(ANCHORS_MAX) {
                 self.anchors.push(AnchorLink { link, relay_node_key: peer, addr, full: false, kept: Vec::new() });
-                let _ = self.events.send(NetEvent::Anchored { anchors: self.anchors.len() });
+                let _ = self.events.send(NetEvent::Anchored { anchors: self.anchors.len(), had: self.past.had_at(&addr) });
                 self.tell_anchor_links();
                 self.register(link);
                 // it is asked at once to take there what this device went for itself so far
