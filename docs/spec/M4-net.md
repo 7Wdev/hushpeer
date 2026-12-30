@@ -332,13 +332,14 @@ Link-control frames carry route parts (M2 §6.1). M4 adds **`CHANNEL_NET = 0x02`
   - **How it announces (M5a, 2026-12-30).** One announcement takes about 3 s on the real DHT. One after another, the last of a client's 64 new tags was found after some 4 min, and a full anchor's round took two hours. So:
     1. *One queue for all, and at most 16 are under way.*
     2. *What is new goes first, and the clients take turns,* so that nobody waits for one with many tags. While a repeat is due too, every fourth that starts is one: a client that changes its tags all the time could otherwise keep the others' from being announced until the DHT forgets them.
-    3. *The repeats of a round are spread evenly over 15 min.* Nobody waits for them, and each announcement writes to some 150 addresses, for which a home router keeps entries (`docs/spikes/dht-load.md`).
+    3. *The repeats of a round start one each 2 s, a large round's within 15 min all the same.* Nobody waits for them, and each announcement writes to some 150 addresses, for which a home router keeps entries (`docs/spikes/dht-load.md`).
+    3a. *Those announced longest ago go first,* since the DHT forgets an address after some 30 min (orch, 8217466412). So 64 tags that come right after a round began are announced again within 24 min, also at a full anchor. Once, after 2 000 tags came at the same moment, some wait 29 min. Those announced within the same 3 min go by infohash.
     4. *A round begins `RELAY_ANNOUNCE` after the last one began, but not before that one is through.*
     5. What a client gives up, or whose hold ends, before its turn isn't announced any more.
     6. *In a tick it costs the same whatever the number of tags,* 60 ns on a PC. What is to be announced is worked out only after a change or for a round: 1.1 ms with 2 000 tags.
     7. It has its limit of its own, beside the lookups' (`lookups.rs`).
     - *Found after, with the DHT's measured times:* the last of 8 new tags 6.5 s, half of 64 9.4 s, the last of 64 26 s (medians of 11 runs).
-    - *What it shows:* nothing new. The DHT's nodes see the same announcements from the same address. A client's new tags came right after one another before, too, and a round goes by infohash and not by client.
+    - *What it shows:* nothing new. The DHT's nodes see the same announcements from the same address. A client's new tags came right after one another before, too. By the last time alone, each round would tell it anew, to whoever began to watch later: hence the 3 min, in which the clients are mixed.
 - **Senders.** *(Changed 2026-12-29, orch, issue #1, 8198191634 and 8199861527.)* A sender whose recipient is on no link **has its own anchors take the bundle to the recipient's.**
   - *Why.* It used to look up `IH_tag(tag0)` and `IH_held(tag0)` and go to whoever was announced there. But all contacts of the recipient know its tags. Each of them could announce an address of its own, and learned who writes to the recipient, from where, and when.
   - *The sender* sends its anchors the tags (`TakeThere`): at once, again after 5 s, then after twice the time before, up to a minute. The anchors have the bundle already as any neighbour does (case R). An anchor that comes when its copies are spent gets it too (case T, `hp-route`): one copy more, from the author alone, and only while no link takes the bundle by D.

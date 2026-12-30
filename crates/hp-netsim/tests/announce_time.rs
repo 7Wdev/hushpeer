@@ -78,20 +78,12 @@ async fn figures(n: u8) -> [f64; 3] {
 }
 
 /// The 8 tags or so of a client, and the 64 that it has at most. One after another the last of these
-/// was found after 248 s.
+/// was found after 248 s. The targets for 64 are orch's (issue #1, 8217466412). 15 s for the last can't be
+/// met: 2.5 % of the announcements take 15.7 s, so one of 64 is nearly always one of them.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn new_tags_are_found_soon() {
     let [_, _, last] = figures(8).await;
     assert!(last <= 10.0, "the last of 8 after {last:.1} s");
     let [half, _, last] = figures(64).await;
     assert!(half <= 15.0 && last <= 35.0, "half after {half:.1} s, the last after {last:.1} s");
-}
-
-/// orch's target (issue #1, 8204710261). Missed: 16 at once take about 15 s for the announcements of 64
-/// tags alone, and one of 64 is nearly always one of the 2.5 % that take 15.7 s.
-#[tokio::test(flavor = "current_thread", start_paused = true)]
-#[ignore = "missed, 26 s: the target is orch's to set"]
-async fn the_last_of_64_new_tags_is_found_within_15_s() {
-    let [_, _, last] = figures(64).await;
-    assert!(last <= 15.0, "the last tag is found after {last:.1} s");
 }
