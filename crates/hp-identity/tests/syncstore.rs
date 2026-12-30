@@ -2675,7 +2675,7 @@ fn an_unblock_that_comes_first_takes_the_contact_from_before_its_block() {
     syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &did, T0 + 40, &mut rng()).unwrap();
     let ops: Vec<SyncOp> = syncstore::waiting(&p.e.store, &on.device).unwrap().into_iter().filter_map(|w| w.op).collect();
     let of = |k: u8| ops.iter().find(|o| o.body.kind() == k).expect("made").encode().unwrap();
-    let mut to_n = |p: &mut Pair, bytes: &[u8]| syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, bytes, None, T0 + 50, &mut rng()).unwrap().effects;
+    let to_n = |p: &mut Pair, bytes: &[u8]| syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, bytes, None, T0 + 50, &mut rng()).unwrap().effects;
     assert_eq!(to_n(&mut p, &of(sync_kind::UNBLOCK)), vec![syncstore::Effect::ContactRemoved(did)]);
     assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), None);
     // N's user adds D again before the Block comes
