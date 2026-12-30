@@ -298,8 +298,12 @@ impl Engine {
     /// Once per tick, so never while a commit waits: what was found is applied, and the search
     /// ends when its time is over.
     pub(super) fn search_step(&mut self, now: u64) {
+        let heard = self.heard(now);
         let Some(live) = self.live.as_mut() else { return };
         let Some(s) = live.search.as_mut() else { return };
+        if let Some(s) = s.search.as_mut() {
+            s.heard(heard);
+        }
         // a clock set back must not make the search longer
         if s.deadline_ms > now.saturating_add(restore::RESTORE_SEARCH_MS)
             && let Ok(Some(d)) = restore::deadline(&mut live.store, now)

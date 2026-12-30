@@ -361,13 +361,15 @@ impl Reader {
         }
     }
 
-    pub fn tick(&mut self, now: u64) -> Vec<Out> {
+    /// The waits that are over. `heard`: whatever came before then has been told here. On a slow device with
+    /// much to do that is some time ago, and an answer that lies in its queue is no holder's fault.
+    pub fn tick(&mut self, now: u64, heard: u64) -> Vec<Out> {
         for j in &mut self.jobs {
             // a clock set back must not hold a read for good
-            j.reading = j.reading.map(|t| t.min(now.saturating_add(READ_WAIT_MS))).filter(|t| now < *t);
+            j.reading = j.reading.map(|t| t.min(now.saturating_add(READ_WAIT_MS))).filter(|t| heard < *t);
             if let Some(f) = j.fetch.as_mut().filter(|f| f.from.is_some()) {
                 f.until = f.until.min(now.saturating_add(HOLDER_WAIT_MS));
-                if now >= f.until {
+                if heard >= f.until {
                     f.from = None;
                 }
             }

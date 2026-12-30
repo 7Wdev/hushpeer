@@ -736,6 +736,7 @@ impl Engine {
 
     /// What the step does; `node`: there is an internet node, for which this gives the commands.
     fn beacon_work(&mut self, node: bool, now: u64) -> Vec<NetCmd> {
+        let heard = self.heard(now);
         let Some(live) = self.live.as_mut() else { return Vec::new() };
         let rng = &mut *self.plat.rng;
         // the ops of the step before are applied: `identity` is empty after each commit
@@ -804,7 +805,7 @@ impl Engine {
                 None => drop(live.beacon.again.remove(&a)),
             }
         }
-        let out = live.beacon.reader.tick(now);
+        let out = live.beacon.reader.tick(now, heard);
         live.beacon.took(out);
         std::mem::take(&mut live.beacon.asks)
     }

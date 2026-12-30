@@ -1103,6 +1103,8 @@ pub(crate) struct Engine {
     left: bool,
     /// Engine time spent in iterations, µs (benchmarks).
     busy_us: u64,
+    /// See [`Engine::heard`]; `None` while nobody runs the engine's queue (tests).
+    heard_to: Option<u64>,
     /// Tests only (`SimCpu`): the current iteration's start, the part of its work already
     /// stretched, and the time slept for it (`sim_catch_up`).
     sim_t0: Option<std::time::Instant>,
@@ -1157,6 +1159,8 @@ const REQUEST_FRAGMENTS_CHECKED: u8 = 32;
 
 /// M4 §6.4: how often a pending (batched) address-key-set rotation is checked.
 const ROTATION_CHECK_MS: u64 = 60_000;
+/// See [`Engine::heard`]. *Provisional, for orch.*
+const HEARD_MAX_MS: u64 = 60_000;
 /// How long a new contact's other devices have to set a session up themselves (M5a §6.3 step 5).
 const MET_WAIT_MS: u64 = hp_wire::consts::SETUP_RESEND.as_millis() as u64;
 
@@ -1248,7 +1252,7 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, left: false, crash_n: [0; 11], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default(), steps: Default::default() }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, left: false, crash_n: [0; 11], crashed: false, busy_us: 0, heard_to: None, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default(), steps: Default::default() }
     }
 
     pub(crate) fn steps(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
@@ -1298,6 +1302,16 @@ impl Engine {
         self.plat.clock.now_ms()
     }
 
+    /// Whatever came before this time has been taken in when a tick runs, which is the last of its round
+    /// ([`one_tick`]): the time at which the queue was empty last. A wait for an answer that ends by `now`
+    /// alone blames the other end for what lies here; on a slow device one round can take seconds.
+    /// At most [`HEARD_MAX_MS`] ago, so that a queue that never gets empty doesn't keep a wait for good. An
+    /// engine that is further behind blames others again, as it did for every delay before; it only waits
+    /// that minute longer. What a restore's pull loses so is read again (`beacon::State::missed`).
+    fn heard(&self, now: u64) -> u64 {
+        self.heard_to.map_or(now, |t| t.min(now).max(now.saturating_sub(HEARD_MAX_MS)))
+    }
+
     /// The engine thread: start, then process inputs until `Shutdown`.
     pub(crate) fn run(mut self, mut rx: mpsc::UnboundedReceiver<EngineInput>) {
         let has = self.cfg.dir.join(hp_store::MAIN_DB).exists();
@@ -1340,7 +1354,10 @@ impl Engine {
             while batch.len() < 256 {
                 match rx.try_recv() {
                     Ok(i) => batch.push(i),
-                    Err(_) => break,
+                    Err(_) => {
+                        self.heard_to = Some(self.now());
+                        break;
+                    }
                 }
             }
             one_tick(&mut batch);

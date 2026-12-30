@@ -141,8 +141,8 @@ fn a_beacon_with_nothing_new_is_only_read() {
     assert_eq!(asked(&r.item(ask, 1, 1, &b_new, T0)).len(), 1);
     // no end is heard: it has one all the same
     r.gone(70);
-    assert_eq!(asked(&r.tick(T0 + 1)).len(), 1, "the anchor's turn");
-    assert!(ended(r.tick(T0 + READ_WAIT_MS)).unwrap().object.is_none());
+    assert_eq!(asked(&r.tick(T0 + 1, T0 + 1)).len(), 1, "the anchor's turn");
+    assert!(ended(r.tick(T0 + READ_WAIT_MS, T0 + READ_WAIT_MS)).unwrap().object.is_none());
     assert_eq!(r.room(), REINTRO_PARALLEL);
 }
 
@@ -173,8 +173,8 @@ fn a_holder_that_is_no_use_is_followed_by_the_next() {
     if o.object.piece_count > 1 {
         assert!(r.piece(&[9; 32], &t, Some(&p), T0 + 4).is_empty());
     }
-    assert!(r.tick(T0 + 3 + HOLDER_WAIT_MS - 1).is_empty());
-    assert_eq!(asked(&r.tick(T0 + 3 + HOLDER_WAIT_MS))[0].0, Holder::Anchor(anchor(10)));
+    assert!(r.tick(T0 + 3 + HOLDER_WAIT_MS - 1, T0 + 3 + HOLDER_WAIT_MS - 1).is_empty());
+    assert_eq!(asked(&r.tick(T0 + 3 + HOLDER_WAIT_MS, T0 + 3 + HOLDER_WAIT_MS))[0].0, Holder::Anchor(anchor(10)));
     let e = ended(give(&mut r, 10, &o, T0 + 20_000)).unwrap();
     assert!(e.object.is_some());
 }
@@ -304,4 +304,27 @@ fn the_lookups_that_go_on_are_bounded() {
     assert_eq!(started, READS_MAX);
     let out = r.clear();
     assert_eq!(out, [[0; 32]; 0], "none of them has to be read anew");
+}
+
+/// An answer that lies in the engine's queue is no fault of who gave it: a holder's time, and that of the
+/// lookups, is over only by what has been told here.
+#[test]
+fn a_busy_engine_blames_no_holder() {
+    let mut w = world("busy");
+    let o = w.object(1);
+    let b = w.beacon(0, 1, &o, &[8, 9]);
+    let mut r = Reader::default();
+    let q = w.request(None, &[]);
+    let ask = start(&mut r, q);
+    assert_eq!(asked(&r.item(ask, 0, 1, &b, T0)).len(), 1);
+    // half a minute of other work, and what came since its first second waits
+    let now = T0 + 30_000;
+    assert!(r.tick(now, T0 + 1_000).is_empty());
+    assert!(ended(give(&mut r, 8, &o, now)).is_none(), "the lookups go on");
+    assert!(ended(r.end(ask, now)).unwrap().object.is_some());
+    // control: all has been told, and nothing came of the first holder
+    let q = w.request(None, &[]);
+    let ask = start(&mut r, q);
+    r.item(ask, 0, 1, &b, T0);
+    assert_eq!(asked(&r.tick(T0 + HOLDER_WAIT_MS, T0 + HOLDER_WAIT_MS))[0].0, Holder::Anchor(anchor(9)));
 }

@@ -205,8 +205,9 @@ impl Engine {
 
     /// Once per tick, so never while a commit waits.
     pub(super) fn push_step(&mut self, now: u64) {
+        let heard = self.heard(now);
         if let Some(live) = self.live.as_mut() {
-            live.push_work(now, &mut *self.plat.rng);
+            live.push_work(now, heard, &mut *self.plat.rng);
         }
     }
 }
@@ -600,8 +601,11 @@ impl Live {
     }
 
     /// What the tick does, for both sides.
-    fn push_work(&mut self, now: u64, rng: &mut dyn CryptoRng) {
-        let over = |until: u64| now >= until || until - now > SHAKE_MS;
+    ///
+    /// `heard`: whatever came before then has been told here (`Engine::heard`), so a step that lies in the
+    /// engine's queue is not late.
+    fn push_work(&mut self, now: u64, heard: u64, rng: &mut dyn CryptoRng) {
+        let over = |until: u64| heard >= until || until.saturating_sub(now) > SHAKE_MS;
         for l in self.push.links.values_mut() {
             l.asked.take_if(|a| over(a.until));
             l.said.take_if(|s| over(s.until));
