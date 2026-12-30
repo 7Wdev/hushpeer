@@ -50,10 +50,33 @@ class KeyReadings:
     reset: str = "none"
     # 3. SetRole to member has `keys` too; if not empty, it takes the place of the lists before it.
     demote_keys: bool = False
+    # The ninth draft's two (5c7961ff): a Devices or Leave that could make an operation void (5(a),
+    # 5(b), and rule 1's revocation) is judged by the list that counts for the operation, followed
+    # by what that Devices or Leave has seen itself ("itself"), or by what the operation has seen
+    # ("op", before).
+    against: str = "op"
+    # Row 4: the operation must have seen the first join-signed Devices ("must"), or needn't
+    # ("neednt"; it has seen the Add, and the Devices has seen that Add).
+    join_seen: str = "must"
+    # Not in the text (found with the thief): a Leave by a revoked device. "none": it stands like
+    # every Leave (rule 2); "seen": one that has seen a revocation of its own device that counts
+    # has no effect, as an offer or Accept (rule 1); "beside": also one that such a revocation
+    # hasn't seen (5(a) for a Leave).
+    leave_revoked: str = "none"
+    # The circle of members' Adds (tenth draft 9a6633dc, and orch's wider form): while levels 1
+    # and 2 are settled, an Add of level 3 gives no key to a Leave ("narrow"), or isn't there for
+    # the key rule at all: no key hangs on it and it ends no list ("wide"); "none": neither.
+    l3: str = "none"
+    # Found with the thief: a Leave that has no effect itself (its key doesn't count by what it
+    # has seen, or it is a revoked device's) makes nothing void either, in 5(b) (True). Not for a
+    # Devices: the ninth draft judges a revocation by the operation's list on purpose.
+    against_effect: bool = False
 
 
 KTEXT = KeyReadings()
 V9 = KeyReadings(session="add", devices="seen", manifest=True, reset="orch", demote_keys=True)
+V10 = replace(V9, against="itself", join_seen="neednt")
+V11 = replace(V10, l3="narrow", leave_revoked="beside", against_effect=True)
 
 
 class VDict(dict):
@@ -90,6 +113,7 @@ class KeyGroup(D2.Group):
         default X1, X2 and X3 for every account X (the model has no manifests of its own)."""
         self.kcfg = kcfg
         self.manifests = manifests
+        self._phase12 = False
         self.sessions = dict(sessions or {})
         self._lists = {}
         self._building = True
@@ -170,7 +194,53 @@ class KeyGroup(D2.Group):
             f = min(left, key=lambda h: self.arrival[h])
         return keys_of(L.ops[L.ops[f].arg("transfer")])
 
-    def base_for(self, x, seen, k):
+    def _l3_out(self, a, for_leave):
+        """Is the Add a not there for the key rule just now (the circle's cure)?"""
+        if self.kcfg.l3 == "none" or not self._phase12:
+            return False
+        if self.kcfg.l3 == "narrow" and not for_leave:
+            return False
+        return self.level(a) == 3
+
+    def _value(self, h):
+        if self.kcfg.l3 == "none":
+            return super()._value(h)
+        prev = self._phase12
+        self._phase12 = True
+        try:
+            if self.level(h) in (1, 2):
+                return self.right(h) and self.void(h) is None
+        finally:
+            self._phase12 = prev
+        return self.right(h) and self.void(h) is None
+
+    def level(self, h):
+        """With the circle's cure: an operation that levels 1 and 2 settle keeps the level that it
+        had there, also while level 3 and the state are worked out."""
+        if self.kcfg.l3 == "none" or self._phase12 or self._building:
+            return super().level(h)
+        self._phase12 = True
+        try:
+            lv = super().level(h)
+        finally:
+            self._phase12 = False
+        if lv in (1, 2):
+            return lv
+        return super().level(h)
+
+    def _may_stand(self, h):
+        if self.kcfg.l3 == "none":
+            return self.right(h)
+        prev = self._phase12
+        self._phase12 = True
+        try:
+            if self.level(h) in (1, 2):
+                return self.right(h)
+        finally:
+            self._phase12 = prev
+        return self.right(h)
+
+    def base_for(self, x, seen, k, for_leave=False):
         """(base list, row, join base) for an op by X that has seen `seen`, in reign k."""
         L = self.log
         if x == self.owners[k]:
@@ -183,7 +253,7 @@ class KeyGroup(D2.Group):
             rem, _, _ = self.remaining(x, S, k)
             outs = [r for r in rem if L.ops[r].kind in ("Remove", "Leave")]
             adds = [a for a in seen if L.ops[a].kind == "Add" and L.ops[a].arg("member") == x
-                    and self.stands(a)]
+                    and self.stands(a) and not (self.kcfg.l3 == "wide" and self._l3_out(a, True))]
             cut = [r for r in outs if any(r in L.anc[a] for a in adds)]
             if cut:
                 before = frozenset().union(*(L.anc[r] for r in cut))
@@ -214,11 +284,12 @@ class KeyGroup(D2.Group):
                     m.setdefault(dev, key)
             return m, "promoted", None
         adds = [a for a in seen if L.ops[a].kind == "Add" and L.ops[a].arg("member") == x
-                and (self.kcfg.join_add == "any" or self.stands(a))]
+                and (self.kcfg.join_add == "any" or self.stands(a)) and not self._l3_out(a, for_leave)]
         if join_after is not None:
             adds = [a for a in adds if a in join_after]
         joins = {L.ops[a].arg("join"): a for a in adds if L.ops[a].arg("join")}
-        cands = [d for d in seen if L.ops[d].kind == "Devices" and L.ops[d].author == x
+        pool = L.order if self.kcfg.join_seen == "neednt" else seen
+        cands = [d for d in pool if L.ops[d].kind == "Devices" and L.ops[d].author == x
                  and d not in self.inert and L.ops[d].arg("join") in joins and joins[L.ops[d].arg("join")] in L.anc[d]]
         # "A join key signs this one and no other": the first that came of each join key.
         firsts = {}
@@ -255,7 +326,7 @@ class KeyGroup(D2.Group):
         return [d for d in L.order if L.ops[d].kind == "Devices" and L.ops[d].author == x
                 and L.ops[d].arg("join") and d not in self.inert]
 
-    def list_for(self, x, seen, k):
+    def list_for(self, x, seen, k, for_leave=False):
         """device -> key that counts for an operation by X that has seen `seen`, in reign k;
         and the devices revoked by what counts."""
         L = self.log
@@ -266,15 +337,16 @@ class KeyGroup(D2.Group):
         st = tuple(sorted((p, self.stands(p)) for p in rel))
         adds = frozenset(a for a in seen if L.ops[a].kind == "Add" and L.ops[a].arg("member") == x)
         st2 = tuple(sorted((a, self.stands(a)) for a in adds)) if self.kcfg.join_add == "stands" else ()
-        ck = (x, seen, k, st, st2)
+        filt = self.kcfg.l3 != "none" and self._phase12 and (self.kcfg.l3 == "wide" or for_leave)
+        ck = (x, seen, k, st, st2, filt)
         if ck not in self._lists:
-            base, row, jb = self.base_for(x, seen, k)
+            base, row, jb = self.base_for(x, seen, k, for_leave)
             m, rev = self.follow(base, x, seen)
             self._lists[ck] = (self.with_sessions(x, m, jb), rev, row)
         return self._lists[ck]
 
     def key_ok(self, h):
-        ck = (h, VDict.version, self.partial)
+        ck = (h, VDict.version, self.partial, self._phase12)
         memo = self.__dict__.setdefault("_key_ok_memo", {})
         if ck not in memo:
             if len(memo) > 200000:
@@ -289,7 +361,7 @@ class KeyGroup(D2.Group):
             return True
         if o.kind == "Accept":
             return True                            # judged in rule 1 (good, starts)
-        m, _, _ = self.list_for(o.author, L.anc[h], self.reign[h])
+        m, _, _ = self.list_for(o.author, L.anc[h], self.reign[h], o.kind == "Leave")
         return m.get(o.device) == o.arg("key")
 
     # -- the hooks of draft2 --------------------------------------------------------------------
@@ -301,7 +373,26 @@ class KeyGroup(D2.Group):
         o = self.log.ops[h]
         if o.kind == "Accept":
             return not any(h in s for s in self.starts)
-        return not self.key_ok(h)
+        if not self.key_ok(h):
+            return True
+        if o.kind == "Leave" and self.kcfg.leave_revoked != "none":
+            return self._leave_revoked(h)
+        return False
+
+    def _leave_revoked(self, l):
+        L, o = self.log, self.log.ops[l]
+        base, _, jb = self.base_for(o.author, L.anc[l], self.reign[l], True)
+        for r in L.order:
+            ro = L.ops[r]
+            if ro.kind != "Devices" or ro.author != o.author or ro.arg("revoke") != o.device or r in self.inert:
+                continue
+            if self.kcfg.leave_revoked == "seen" and r not in L.anc[l]:
+                continue
+            if l in L.anc[r]:
+                continue                               # the revocation has seen the Leave
+            if self._counts_by_itself(base, jb, r):
+                return True
+        return False
 
     def _counts_for(self, d, h):
         """A Devices or Leave d of X counts against h only if its key counts for h (rules 1,
@@ -313,8 +404,23 @@ class KeyGroup(D2.Group):
             return False
         if self._building:
             return False                           # rule 1 asks _revoked_seen, below
-        m, _, _ = self.list_for(o.author, L.anc[h], self.reign[h])
+        if do.kind == "Leave" and self.kcfg.leave_revoked != "none" and self._leave_revoked(d):
+            return False                           # a Leave without effect makes nothing void
+        if self.kcfg.against_effect and do.kind == "Leave" and self._no_effect(d):
+            return False
+        if self.kcfg.against == "itself":
+            base, _, jb = self.base_for(o.author, L.anc[h], self.reign[h], do.kind == "Leave")
+            return self._counts_by_itself(base, jb, d)
+        m, _, _ = self.list_for(o.author, L.anc[h], self.reign[h], do.kind == "Leave")
         return m.get(do.device) == do.arg("key")
+
+    def _counts_by_itself(self, base, jb, d):
+        """The ninth draft: d's key follows from `base` by what d itself has seen, and d hasn't
+        seen a revocation of its own device that counts."""
+        L, do = self.log, self.log.ops[d]
+        m, rev = self.follow(base, do.author, L.anc[d])
+        m = self.with_sessions(do.author, m, jb)
+        return m.get(do.device) == do.arg("key") and do.device not in rev
 
     def _good_keys(self, t, a):
         """The offer's key counts for the reign's owner; the Accept's key is one that the offer
@@ -354,6 +460,10 @@ class KeyGroup(D2.Group):
             base = self.reign_list(k)
         else:
             base = keys_of(L.ops[o.arg("transfer")])
+        if self.kcfg.against == "itself":
+            return any(L.ops[r].kind == "Devices" and L.ops[r].author == o.author
+                       and L.ops[r].arg("revoke") == o.device and r not in self.inert
+                       and self._counts_by_itself(base, None, r) for r in L.anc[h])
         _, rev = self.follow(base, o.author, L.anc[h])
         return o.device in rev
 

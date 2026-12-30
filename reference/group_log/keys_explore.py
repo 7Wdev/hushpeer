@@ -178,6 +178,69 @@ def cheat_ops(rng, ops, g, F, added, inside=False):
 KCFG = K.KTEXT
 
 
+def thief_ops(rng, ops, F):
+    """A stolen phone: V1 links V3, then V3 revokes V1 (both honest, last). The thief writes 1 to
+    3 operations with V1's true key, dated back to anywhere or after the revocation: acts as V's
+    role allows or not, a Leave, an offer (accepted by an accomplice with its true key), an
+    Accept of an open offer to V, a link (a Devices naming V2, V3 or a device that isn't in the
+    manifest, with the thief's key), a revocation of V2 or V3."""
+    V = F.owner if rng.random() < 0.35 else rng.choice(sorted(F.roles))
+    L = Log(ops)
+    heads = [h for h in L.order if not any(h in L.ops[q].preds for q in L.order)]
+    ln = mk(V, f"{V}1", "Devices", heads, nonce=7001, key=T(f"{V}1"), keys=((f"{V}3", T(f"{V}3")),),
+            revoke=None, join=None)
+    rv = mk(V, f"{V}3", "Devices", [ln.h], nonce=7002, key=T(f"{V}3"), keys=(), revoke=f"{V}1", join=None)
+    honest = [ln, rv]
+    pool = ops + honest
+    new, kinds = [], set()
+    for i in range(rng.randint(1, 3)):
+        r = rng.random()
+        if r < 0.6:
+            pre = [rng.choice(ops[1:] or ops).h]                    # dated back
+        elif r < 0.8 and new:
+            pre = [new[-1].h]
+        else:
+            pre = [rv.h]                                            # not dated back
+        y = rng.choice([p for p in H.PEOPLE if p != V])
+        n = 7100 + i
+        k = rng.choice(["act", "act", "Leave", "Offer", "Accept", "Link", "Revoke"])
+        dev, key = f"{V}1", T(f"{V}1")
+        if k == "act":
+            a = rng.choice(["Remove", "Mute", "Add", "Promote", "Demote"])
+            if a == "Promote":
+                o = mk(V, dev, "SetRole", pre, nonce=n, key=key, member=y, role="admin", keys=((f"{y}1", T(f"{y}1")),))
+            elif a == "Demote":
+                o = mk(V, dev, "SetRole", pre, nonce=n, key=key, member=y, role="member")
+            elif a == "Add":
+                o = mk(V, dev, "Add", pre, nonce=n, key=key, member=y, join=f"j:{y}:t{n}")
+            else:
+                o = mk(V, dev, a, pre, nonce=n, key=key, member=y)
+            new.append(o)
+        elif k == "Leave":
+            new.append(mk(V, dev, "Leave", pre, nonce=n, key=key))
+        elif k == "Offer":
+            t = mk(V, dev, "TransferOwner", pre, nonce=n, key=key, to=y, keys=((f"{y}1", T(f"{y}1")),))
+            a = mk(y, f"{y}1", "Accept", [t.h], nonce=n, key=T(f"{y}1"), transfer=t.h)
+            new += [t, a]
+        elif k == "Accept":
+            offers = [q for q in pool if q.kind == "TransferOwner" and q.arg("to") == V]
+            if not offers:
+                continue
+            t = rng.choice(offers)
+            new.append(mk(V, dev, "Accept", list({t.h} | set(pre)), nonce=n, key=key, transfer=t.h))
+        elif k == "Link":
+            d = rng.choice([f"{V}2", f"{V}3", f"{V}9"])
+            new.append(mk(V, dev, "Devices", pre, nonce=n, key=key, keys=((d, "k:thief"),), revoke=None, join=None))
+        else:
+            d = rng.choice([f"{V}2", f"{V}3"])
+            new.append(mk(V, dev, "Devices", pre, nonce=n, key=key, keys=(), revoke=d, join=None))
+        L2 = Log(pool + new)
+        after = rv.h in L2.anc[new[-2 if k == "Offer" else -1].h]
+        kinds.add(k + ("(after)" if after else "(back)"))
+        pool += new[-2:] if k == "Offer" else new[-1:]
+    return V, honest, new, kinds
+
+
 def place_first(arr, ops, new):
     """Each new op as early as its parents allow."""
     out = list(arr)
@@ -219,15 +282,53 @@ def solve(ops, arrival=None, sessions=None, inert=frozenset()):
     return g.final(sol), g
 
 
+THIEF = False
+
+
+def thief_round(rng, part, bump, show):
+    hands = rng.randint(1, 9)
+    mixed = rng.random() < 0.5
+    raw = H.mixed(rng, hands) if mixed else H.honest(rng, hands)[0]
+    ops, added = keyed(raw, rng, part)
+    F, g = solve(ops, [o.h for o in ops])
+    if F is None:
+        return
+    V, honest, new, kinds = thief_ops(rng, ops, F)
+    if not new:
+        return
+    base_ops = ops + honest
+    arr = [o.h for o in base_ops]
+    ses = sessions_all(base_ops)
+    ses[(V, f"{V}3")] = T(f"{V}3")
+    cls = ("passphrase: " if any(k.startswith(("Offer", "Revoke")) for k in kinds) else "") + "+".join(sorted(kinds))
+    bump("thief histories")
+    for place in ("first", "last"):
+        arrc = place_first(arr, base_ops, new) if place == "first" else arr + [o.h for o in new]
+        for name, sess in (("no sessions", None), ("sessions", ses)):
+            F0, _ = solve(base_ops, arr, sess)
+            F1, g1 = solve(base_ops + new, arrc, sess)
+            if F0 is None or F1 is None:
+                bump("thief: walk not a solution")
+                continue
+            bump(f"thief tried ({place}, {name})")
+            if F0.key() != F1.key():
+                bump(f"THIEF CHANGED ({place}, {name}) [{cls}]")
+                show(f"thief changed ({place}, {name}) [{cls}]", base_ops + new,
+                     f"V={V}: {describe(F0)} -> {describe(F1)}")
+
+
 def main():
     secs = float(sys.argv[1]) if len(sys.argv) > 1 else 60
     seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
     part = (sys.argv[3] if len(sys.argv) > 3 else "full") == "part"
-    global KCFG
+    global KCFG, THIEF
     places = ("last",)
-    for kv in sys.argv[4:]:                       # readings, e.g. devices=seen; v9; place=both
-        if kv == "v9":
-            KCFG = K.V9
+    for kv in sys.argv[4:]:                       # readings, e.g. devices=seen; v9; v10; thief
+        if kv in ("v9", "v10", "v11"):
+            KCFG = {"v9": K.V9, "v10": K.V10, "v11": K.V11}[kv]
+            continue
+        if kv == "thief":
+            THIEF = True
             continue
         k, v = kv.split("=")
         if k == "place":
@@ -248,6 +349,9 @@ def main():
             print(f"\n--- {kind}: {note}\n{Log(ops).show()}")
 
     while time.time() - t0 < secs:
+        if THIEF:
+            thief_round(rng, part, bump, show)
+            continue
         hands = rng.randint(1, 9)
         mixed = rng.random() < 0.5
         raw = H.mixed(rng, hands) if mixed else H.honest(rng, hands)[0]

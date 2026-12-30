@@ -418,11 +418,119 @@ def k_reset_dated_back_remove():
         assert S.roles.get("X") == "admin" and "D" in S.roles
 
 
+@case
+def k_thief_before_link():
+    """Ninth draft, hole 1 (orch): X is promoted with X1's key only. X1 links X3, X1 is stolen,
+    X3 revokes it. The thief removes M with X1's true key, dated back to before X3 was linked.
+    Judged by what the Remove has seen, X3's key counts for nothing, nor does the revocation
+    (V9: M is out). Judged by the Remove's list but followed by what the revocation has seen
+    itself, X3's key counts, and the Remove is void (V10: M stays). No session with X3."""
+    ops, last = base(admins=())
+    p = op("O", "O1", "SetRole", [last], member="X", role="admin", keys=lst("X1"))
+    ln = op("X", "X1", "Devices", [p], keys=lst("X3"), revoke=None, join=None)
+    rv = op("X", "X3", "Devices", [ln], keys=(), revoke="X1", join=None)
+    th = op("X", "X1", "Remove", [p], nonce=7, member="M")         # dated back, true key
+    res = {}
+    for name, kc in (("V9", K.V9), ("V10", K.V10)):
+        S, st, g = one(ops + [p, ln, rv, th], kcfg=kc, quiet=True)
+        res[name] = S
+        print(f"    {name}: {describe(S)}")
+    assert "M" not in res["V9"].roles, "the hole should be open under V9"
+    assert "M" in res["V10"].roles
+
+
+@case
+def k_thief_before_first_devices():
+    """Ninth draft, hole 2 (orch): X is added, X1 writes X's first Devices (X1, X2) with the join
+    key; later X2 revokes X1, which was stolen. The thief adds Y (members may add) with X1's true
+    key, dated back to between the Add and that Devices. The app has a session with the stolen
+    phone only. With the operation having to have seen the Devices there is no list, the session
+    tells X1's key, and X2's key follows from nothing (V9: Y is in). If it needn't have seen it,
+    the list is that Devices', X2's revocation counts and the Add is void (V10: Y stays out)."""
+    ops, last = base(members=("M", "B"), admins=(), members_add=True)
+    a = op("O", "O1", "Add", [last], member="X", join="j:X")
+    d = op("X", "X1", "Devices", [a], keys=lst("X1", "X2"), revoke=None, join="j:X")
+    rv = op("X", "X2", "Devices", [d], keys=(), revoke="X1", join=None)
+    th = op("X", "X1", "Add", [a], nonce=7, member="Y", join="j:Y")  # dated back, true key
+    sess = {("X", "X1"): T("X1")}
+    res = {}
+    for name, kc in (("V9", K.V9), ("V10", K.V10)):
+        S, st, g = one(ops + [a, d, rv, th], kcfg=kc, sessions=sess, quiet=True)
+        res[name] = S
+        print(f"    {name}: {describe(S)}")
+    assert "Y" in res["V9"].roles, "the hole should be open under V9"
+    assert "Y" not in res["V10"].roles
+
+
+def _circle():
+    ops, last = base(members=("M", "N"), admins=(), members_add=True)
+    half = []
+    for adder, x, victim in (("M", "B", "N"), ("N", "C", "M")):
+        a = op(adder, f"{adder}1", "Add", [last], member=x, join=f"j:{x}:{adder}")
+        d = op(x, f"{x}1", "Devices", [a], keys=lst(f"{x}1", f"{x}2"), revoke=None, join=f"j:{x}:{adder}")
+        lv = op(x, f"{x}1", "Leave", [d])
+        p = op("O", "O1", "SetRole", [d], member=x, role="admin", keys=lst(f"{x}1", f"{x}2"))
+        r = op(x, f"{x}1", "Remove", [lv, p], member=victim)
+        half += [a, d, lv, p, r]
+    return ops + half
+
+
+@case
+def k_circle():
+    """The log helper's circle (tenth draft 9a6633dc). Members may add; M and N are plain
+    members, the two halves beside each other. M adds B, B's first Devices with that join key, B
+    leaves, beside it O promotes B with B's keys, B (having seen both) removes N; the same with N,
+    C and M. If M's Add stands, B's Leave counts, B is out, N's Add stands ... and if it doesn't,
+    B is an admin, N is removed ... Two states under V10; one with either form of the cure."""
+    ops = _circle()
+    res = {}
+    for name, kc in (("V10", K.V10), ("narrow", replace(K.V10, l3="narrow")), ("wide", replace(K.V10, l3="wide"))):
+        states, g = run(ops, kcfg=kc, quiet=True)
+        res[name] = states
+        print(f"    {name}: {len(states)} state(s): " + " | ".join(describe(S) for S, _ in states))
+    assert len(res["V10"]) == 2, "the circle should give two states under V10"
+    for name in ("narrow", "wide"):
+        assert len(res[name]) == 1
+        S = res[name][0][0]
+        assert S.roles.get("B") == "admin" and S.roles.get("C") == "admin" and "M" not in S.roles \
+            and "N" not in S.roles
+
+
+@case
+def k_thief_revokes_first():
+    """Orch's: a thief with the owner's phone O1 (and the passphrase, which a revocation needs)
+    revokes O2 first. O2's revocation of O1 has seen that, so it names nothing, and the thief
+    removes A. O restores a new phone O3 (a session tells its key, the manifest names it) and
+    revokes O1 from there: the thief's acts after that are void. The thief answers with a
+    revocation of O3 dated back to before O3's: it counts by what it has seen, so O3 is revoked as
+    well, and so is every new phone of O's in the same way. Shows how far it goes in the model
+    (V10 with the narrow cure, a revoked device's Leave without effect, beside)."""
+    kc = replace(K.V10, l3="narrow", leave_revoked="beside", against_effect=True)
+    ops, last = base()
+    r2 = op("O", "O1", "Devices", [last], keys=(), revoke="O2", join=None)        # the thief
+    r1 = op("O", "O2", "Devices", [r2], keys=(), revoke="O1", join=None)          # too late
+    ra = op("O", "O1", "Remove", [r1], member="A")                                 # the thief
+    sess = {("O", "O3"): T("O3")}
+    S, st, g = one(ops + [r2, r1, ra], kcfg=kc, sessions=sess, quiet=True)
+    print(f"    after O2's late revocation: {describe(S)}")
+    assert "A" not in S.roles
+    r3 = op("O", "O3", "Devices", [ra], keys=lst("O3"), revoke="O1", join=None)    # O, restored
+    rb = op("O", "O1", "Remove", [r3], member="B")                                 # thief, after
+    S2, st2, _ = one(ops + [r2, r1, ra, r3, rb], kcfg=kc, sessions=sess, quiet=True)
+    print(f"    O3 revokes O1, the thief removes B after it: {describe(S2)}")
+    assert "B" in S2.roles
+    r4 = op("O", "O1", "Devices", [ra], nonce=4, keys=(), revoke="O3", join=None)  # thief, dated back
+    rd = op("O", "O3", "Remove", [r3, r4], member="D")                             # O3 acts
+    S3, st3, _ = one(ops + [r2, r1, ra, r3, rb, r4, rd], kcfg=kc, sessions=sess, quiet=True)
+    print(f"    the thief revokes O3 dated back; O3 removes D: {describe(S3)}")
+    assert "D" in S3.roles, "found: O3's acts are void, too"
+
+
 def main():
     global KC
     args = sys.argv[1:]
-    if args and args[0] == "--v9":
-        KC = K.V9
+    if args and args[0] in ("--v9", "--v10", "--v11"):
+        KC = {"--v9": K.V9, "--v10": K.V10, "--v11": K.V11}[args[0]]
         args = args[1:]
     names = args or list(CASES)
     fails = 0

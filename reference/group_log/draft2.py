@@ -443,8 +443,16 @@ class Group:
             return self._void_f(h, lo)
         return None
 
+    def _may_stand(self, h):
+        """The solver's pruning: h can stand only if it has the right (rule 4)."""
+        return self.right(h)
+
+    def _value(self, h):
+        """What h's status must be by rules 4 and 5, from the others'."""
+        return self.right(h) and self.void(h) is None
+
     def equation(self, h):
-        return self.st[h] == (self.right(h) and self.void(h) is None)
+        return self.st[h] == self._value(h)
 
     # -- rules 6 and 7 -------------------------------------------------------------------------
     def state(self, S, k):
@@ -547,7 +555,7 @@ class Group:
                     and not any(self.seen(q, h) for q in rl)])
         muted = any(L.ops[h].kind == "Mute" for h in mus)
         if self.cfg.rules == "v5":
-            gk = [(self.level(h), L.depth[h], h) for h in ops if L.ops[h].kind == "Add" or is_promotion(L.ops[h])]
+            gk = [(self.level(h) or 9, L.depth[h], h) for h in ops if L.ops[h].kind == "Add" or is_promotion(L.ops[h])]
         else:
             gk = [(L.depth[h], h) for h in ops if L.ops[h].kind == "Add" or is_promotion(L.ops[h])]
         if not inn:
@@ -582,7 +590,7 @@ class Group:
                 return
             h = free[i]
             try:
-                ok = self.right(h)
+                ok = self._may_stand(h)
                 vals = [True, False] if ok else [False]
             except Unknown:
                 vals = [True, False]
@@ -613,10 +621,10 @@ class Group:
                         continue
                     if want == 2 and self.level(h) != 2:
                         continue
-                    self.st[h] = self.right(h) and self.void(h) is None
+                    self.st[h] = self._value(h)
             for h in free:
                 if h not in self.st:
-                    self.st[h] = self.right(h) and self.void(h) is None
+                    self.st[h] = self._value(h)
         finally:
             self.partial = False
             self.cache_state, self.cache_level = {}, {}
