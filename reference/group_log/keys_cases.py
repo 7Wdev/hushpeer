@@ -1,0 +1,350 @@
+"""Cases for keys.py: M5b-layouts §4.3 (third draft, 92972563) with spec §6.3 rules 1, 5(f), 6(c).
+
+    python keys_cases.py [name ...]
+
+A device X1's true key is "k:X1"; a cheat M signs with "k:M1" whatever it claims to be.
+"""
+from __future__ import annotations
+
+import sys
+from dataclasses import replace
+
+import keys as K
+from draft2 import TEXT
+from draft2_cases import describe
+from model import mk
+
+CASES = {}
+
+
+def case(f):
+    CASES[f.__name__] = f
+    return f
+
+
+def T(d):
+    return f"k:{d}"
+
+
+def lst(*devs, fake=None):
+    """A list of keys: the true ones of `devs`, or `fake` for each."""
+    return tuple(sorted((d, fake or T(d)) for d in devs))
+
+
+def op(author, device, kind, preds=(), key=None, nonce=0, **args):
+    return mk(author, device, kind, preds, nonce=nonce, key=key or T(device), **args)
+
+
+def run(ops, arrival=None, sessions=None, kcfg=K.KTEXT, cfg=TEXT, quiet=False):
+    """The arrival order is the order in which the case lists the operations."""
+    if arrival is None:
+        arrival = [o.h for o in ops]
+    states, g = K.outcome(ops, cfg, arrival, sessions=sessions, kcfg=kcfg)
+    if not quiet:
+        if not states:
+            print("    no solution")
+        for i, (S, st) in enumerate(states):
+            why = g.why_void(st)
+            void = ", ".join(f"{g.log.ops[h].short_k()} ({w})" for h, w in why.items()) or "-"
+            print(f"    #{i + 1} {describe(S)} reigns={g.owners}\n       void: {void}")
+    return states, g
+
+
+def one(ops, **kw):
+    states, g = run(ops, **kw)
+    assert len(states) == 1, f"{len(states)} states"
+    return states[0][0], states[0][1], g
+
+
+def base(members=("A", "B", "M", "X", "D"), admins=("A",), members_add=False):
+    """O founds the group; both of O's devices are listed; each member is added with a join key
+    and writes its first Devices, signed with it, listing both devices; A is promoted with the
+    keys O has heard in sessions."""
+    c = op("O", "O1", "Create", name="g")
+    ops = [c]
+    last = op("O", "O1", "Devices", [c], keys=lst("O1", "O2"), revoke=None, join=None)
+    ops.append(last)
+    if members_add:
+        last = op("O", "O1", "SetPolicy", [last], add_members="all")
+        ops.append(last)
+    for x in members:
+        a = op("O", "O1", "Add", [last], member=x, join=f"j:{x}")
+        d = op(x, f"{x}1", "Devices", [a], keys=lst(f"{x}1", f"{x}2"), revoke=None, join=f"j:{x}")
+        ops += [a, d]
+        last = d
+    for x in admins:
+        last = op("O", "O1", "SetRole", [last], member=x, role="admin", keys=lst(f"{x}1", f"{x}2"))
+        ops.append(last)
+    return ops, last
+
+
+def short_k(self):
+    a = ",".join(f"{k}={v.hex()[:6] if isinstance(v, bytes) else v}" for k, v in self.args
+                 if k not in ("cutoff", "keys", "transfer"))
+    return f"{self.device} {self.kind}({a})"
+
+
+from model import Op  # noqa: E402
+Op.short_k = short_k
+
+
+# --------------------------------------------------------------------------------------------
+@case
+def k_honest():
+    """Honest: everybody's keys as listed. The same state as without keys, and S's keys the true
+    ones."""
+    ops, last = base()
+    r = op("A", "A2", "Remove", [last], member="B")
+    t = op("O", "O2", "TransferOwner", [r], to="D", keys=lst("D1", "D2"))
+    a = op("D", "D2", "Accept", [t], transfer=t.h)
+    m = op("D", "D1", "Mute", [a], member="X")
+    S, st, g = one(ops + [r, t, a, m])
+    assert S.owner == "D" and "B" not in S.roles and "X" in S.muted
+    assert g.keys_now("D") == lst("D1", "D2") and g.keys_now("A") == lst("A1", "A2")
+
+
+@case
+def k_copy_old_hash():
+    """Orch's copy (after 92972563): O removes M. M takes that Remove, puts its own key in and
+    signs it, and sends the copy first. With the old hash the copy has the Remove's op_hash: it
+    has no effect, and the real one is "known already". M stays in."""
+    ops, last = base()
+    r = op("O", "O1", "Remove", [last], member="M")
+    copy = op("O", "O1", "Remove", [last], key=T("M1"), member="M")
+    old = replace(K.KTEXT, op_hash="old")
+    got, arr = K.received(ops + [copy, r], old)
+    S, st, g = one(got, arrival=arr, kcfg=old)
+    assert "M" in S.roles, "the copy should have won"
+    got, arr = K.received(ops + [copy, r], K.KTEXT)
+    S2, st2, g2 = one(got, arrival=arr)
+    assert "M" not in S2.roles and st2[r.h] and not st2[copy.h]
+
+
+@case
+def k_copy_create():
+    """The same with Create (orch): with the old hash, group_id doesn't hold the founder's key. A
+    copy of Create with M's key, given first to a newcomer, makes M the founder there."""
+    ops, last = base()
+    c = ops[0]
+    fake = op("O", "O1", "Create", key=T("M1"), name="g")
+    old = replace(K.KTEXT, op_hash="old")
+    # M signs as O1 with its own key; the newcomer gets the copy of Create first, then the log
+    tail2 = op("O", "O1", "Remove", [last], key=T("M1"), member="A")
+    got, arr = K.received([fake] + ops + [tail2], old)
+    S, st, g = one(got, arrival=arr, kcfg=old)
+    assert "A" not in S.roles, "with the old hash M acts as the founder"
+    print("    and O's own operations have no effect there:", [g.log.ops[h].short_k() for h in g.log.order
+                                                             if g._no_effect(h)][:4])
+    got, arr = K.received(ops + [tail2], K.KTEXT)
+    S2, st2, _ = one(got, arrival=arr)
+    assert "A" in S2.roles and not st2[tail2.h]
+
+
+@case
+def k_old_owner_dated_back():
+    """Orch's: O gave the group to D. Later O offers it to "D" once more, dated back to the first
+    reign, lists O's own keys, and accepts as D with O's key. Under the third draft that Accept
+    isn't a start (its key isn't D's), so O can't act as today's owner."""
+    ops, last = base()
+    t = op("O", "O1", "TransferOwner", [last], to="D", keys=lst("D1", "D2"))
+    a = op("D", "D1", "Accept", [t], transfer=t.h)
+    rm = op("D", "D1", "Remove", [a], member="O")
+    t2 = op("O", "O2", "TransferOwner", [last], to="D", keys=lst("D1", fake=T("O2")))
+    a2 = op("D", "D1", "Accept", [t2], key=T("O2"), transfer=t2.h)
+    act = op("D", "D1", "Remove", [a2, rm], key=T("O2"), member="A")
+    S, st, g = one(ops + [t, a, rm, t2, a2, act])
+    assert S.owner == "D" and "A" in S.roles and "O" not in S.roles and not st[act.h]
+    print("  where the forged Accept came first (a device that was off throughout), no session:")
+    S2, st2, _ = one(ops + [t2, a2, t, a, rm, act])
+    assert "A" not in S2.roles and st2[act.h], "O acts as D there"
+    print("  the same, with a session to D's devices:")
+    sess = {("D", "D1"): T("D1"), ("D", "D2"): T("D2")}
+    S3, st3, _ = one(ops + [t2, a2, t, a, rm, act], sessions=sess)
+    assert "A" in S3.roles and not st3[act.h]
+    print("  the same, but O's list names a device D9 that D doesn't have; session to D1, D2:")
+    t4 = op("O", "O2", "TransferOwner", [last], nonce=4, to="D", keys=(("D9", T("O2")),))
+    a4 = op("D", "D9", "Accept", [t4], key=T("O2"), transfer=t4.h)
+    act4 = op("D", "D9", "Remove", [a4, rm], key=T("O2"), member="A")
+    S4, st4, _ = one(ops + [t4, a4, t, a, rm, act4], sessions=sess)
+    assert "A" not in S4.roles and st4[act4.h], "found: only the manifest could stop it"
+
+
+@case
+def k_adder_revokes_admin():
+    """M was A's adder and knows A's join seed. A is an admin now, listed by O. M writes "A"'s
+    Devices revoking A2, signed with A's join key and M's key, dated back. Judged by A's keys
+    (the promotion's), it counts for nothing: A2's Remove of B stands."""
+    ops, last = base(members=("M",), admins=())
+    a = op("M", "M1", "Add", [last], member="A", join="j:A")       # members may not add: O adds
+    a = op("O", "O1", "Add", [last], member="A", join="j:A")
+    dA = op("A", "A1", "Devices", [a], keys=lst("A1", "A2"), revoke=None, join="j:A")
+    p = op("O", "O1", "SetRole", [dA], member="A", role="admin", keys=lst("A1", "A2"))
+    fake = op("A", "A1", "Devices", [a], key=T("M1"), keys=lst("A1", fake=T("M1")), revoke="A2", join="j:A")
+    b = op("O", "O1", "Add", [p], member="B", join="j:B")
+    r = op("A", "A2", "Remove", [b], member="B")
+    S, st, g = one(ops + [a, dA, p, b, r, fake])
+    assert "B" not in S.roles and st[r.h]
+
+
+@case
+def k_lying_adder_member():
+    """What §4.3 leaves: M adds X (members may add) and writes X's first Devices with its own
+    keys before X does. M speaks for X as a plain member, until a session with X shows it. With a
+    session, nothing of M's Devices counts, and (reading "replace") nothing of X's either."""
+    ops, last = base(members=("M", "B"), admins=(), members_add=True)
+    a = op("M", "M1", "Add", [last], member="X", join="j:X")
+    fake = op("X", "X1", "Devices", [a], key=T("M1"), keys=lst("X1", fake=T("M1")), revoke=None, join="j:X")
+    real = op("X", "X1", "Devices", [a], keys=lst("X1", "X2"), revoke=None, join="j:X")
+    rx = op("X", "X1", "Add", [fake, real], key=T("M1"), member="Y", join="j:Y")
+    print("  no session:")
+    S, st, g = one(ops + [a, fake, real, rx])
+    assert "Y" in S.roles
+    sess = {("X", "X1"): T("X1"), ("X", "X2"): T("X2")}
+    print("  with a session to X:")
+    S2, st2, g2 = one(ops + [a, fake, real, rx], sessions=sess)
+    assert "Y" not in S2.roles
+    print("    X's keys now:", g2.keys_now("X"))
+    print("  reading session=add:")
+    S3, st3, g3 = one(ops + [a, fake, real, rx], sessions=sess, kcfg=replace(K.KTEXT, session="add"))
+    print("    X's keys now:", g3.keys_now("X"))
+
+
+@case
+def k_admin_false_list():
+    """An admin A promotes member X with A's own keys and acts as "X". O promotes X once more with
+    X's true keys: what "X" did beside that is void (5(f)), and after it only X's keys count."""
+    ops, last = base()
+    p = op("A", "A1", "SetRole", [last], member="X", role="admin", keys=lst("X1", fake=T("A1")))
+    fx = op("X", "X1", "Remove", [p], key=T("A1"), member="B")
+    p2 = op("O", "O1", "SetRole", [p], member="X", role="admin", keys=lst("X1", "X2"))
+    fx2 = op("X", "X1", "Mute", [p2, fx], key=T("A1"), member="M")
+    rx = op("X", "X2", "Mute", [p2], member="D")
+    S, st, g = one(ops + [p, fx, p2, fx2, rx])
+    assert "B" in S.roles and "M" not in S.muted and "D" in S.muted
+    assert not st[fx.h] and not st[fx2.h] and st[rx.h]
+
+
+@case
+def k_demoted_keeps_false_list():
+    """An admin A promotes member X with false keys; the owner demotes X. "Whether X was demoted
+    since isn't asked": X's true key still doesn't count, so X, a member, has no voice: X's own
+    Add (members may add) and Leave are in the log and do nothing, A's "X" still writes. It ends
+    only when somebody promotes X again."""
+    ops, last = base(members_add=True)
+    p = op("A", "A1", "SetRole", [last], member="X", role="admin", keys=lst("X1", fake=T("A1")))
+    dm = op("O", "O1", "SetRole", [p], member="X", role="member")
+    xa = op("X", "X1", "Add", [dm], member="Y", join="j:Y")
+    fa = op("X", "X1", "Add", [dm], key=T("A1"), member="Z", join="j:Z")
+    S, st, g = one(ops + [p, dm, xa, fa])
+    print("    X's keys now:", g.keys_now("X"))
+    assert "Y" not in S.roles and "Z" in S.roles, "found: the false list outlives the demotion"
+
+
+@case
+def k_offer_one_device():
+    """Honest: O has a session with D1 only, so the offer lists D1. D2's acts as the owner count
+    by D's first Devices (signed with D's join key, listing both), which the offer's list leads
+    to: D1 wrote it."""
+    ops, last = base()
+    t = op("O", "O1", "TransferOwner", [last], to="D", keys=lst("D1"))
+    a = op("D", "D1", "Accept", [t], transfer=t.h)
+    r = op("D", "D2", "Remove", [a], member="B")
+    S, st, g = one(ops + [t, a, r])
+    assert S.owner == "D" and "B" not in S.roles and st[r.h]
+
+
+@case
+def k_false_list_survives_readd():
+    """An admin A promotes member X with A's keys; "X" (A) leaves. O adds X again with a new join
+    key and X writes its first Devices with it. Row 3 ("was promoted") comes before row 4 and
+    asks nothing about the Leave since, so A's list still counts for X: X's own Add (members may
+    add) does nothing, A's "X" still writes."""
+    ops, last = base(members_add=True)
+    p = op("A", "A1", "SetRole", [last], member="X", role="admin", keys=lst("X1", fake=T("A1")))
+    lv = op("X", "X1", "Leave", [p], key=T("A1"))
+    ra = op("O", "O1", "Add", [lv], member="X", join="j:X:2")
+    dv = op("X", "X1", "Devices", [ra], keys=lst("X1", "X2"), revoke=None, join="j:X:2")
+    xa = op("X", "X1", "Add", [dv], member="Y", join="j:Y")
+    fa = op("X", "X1", "Add", [dv], key=T("A1"), member="Z", join="j:Z")
+    S, st, g = one(ops + [p, lv, ra, dv, xa, fa])
+    print("    X's keys now:", g.keys_now("X"))
+    assert "X" in S.roles and "Y" not in S.roles and "Z" in S.roles, "found"
+
+
+@case
+def k_former_admin_new_phone():
+    """Honest: X was an admin (X1, X2 listed), was removed, and later O adds X again. X has a new
+    phone X3 only (restored from the 24 words), whose first Devices is signed with the new join
+    key. Row 3 still gives the old promotion's list, so X3 has no voice; a session tells X3's key,
+    but under "replace" a session only replaces listed devices."""
+    ops, last = base()
+    p = op("O", "O1", "SetRole", [last], member="X", role="admin", keys=lst("X1", "X2"))
+    rm = op("O", "O1", "Remove", [p], member="X")
+    ra = op("O", "O1", "Add", [rm], member="X", join="j:X:2")
+    dv = op("X", "X3", "Devices", [ra], keys=lst("X3"), revoke=None, join="j:X:2")
+    lv = op("X", "X3", "Leave", [dv])
+    sess = {("X", "X3"): T("X3")}
+    S, st, g = one(ops + [p, rm, ra, dv, lv], sessions=sess)
+    print("    X's keys now:", g.keys_now("X"))
+    assert "X" in S.roles, "found: X3's Leave does nothing"
+    S2, _, g2 = one(ops + [p, rm, ra, dv, lv], sessions=sess, kcfg=replace(K.KTEXT, session="add"))
+    print("    with session=add, X's keys now:", g2.keys_now("X"))
+    assert "X" not in S2.roles
+
+
+@case
+def k_leave_beside_promotion():
+    """6(c): M added X and got X's first Devices in first, with M's key. "X" (M) leaves. Beside it
+    O promotes X with X's true keys: the Leave's key isn't among the promotion's, so it's dropped
+    and X stays. X's own Leave with X's key beside such a promotion is kept."""
+    ops, last = base(members=("M", "B"), admins=(), members_add=True)
+    a = op("M", "M1", "Add", [last], member="X", join="j:X")
+    fake = op("X", "X1", "Devices", [a], key=T("M1"), keys=lst("X1", fake=T("M1")), revoke=None, join="j:X")
+    real = op("X", "X1", "Devices", [fake], keys=lst("X1", "X2"), revoke=None, join="j:X")
+    lv = op("X", "X1", "Leave", [real], key=T("M1"))
+    p = op("O", "O1", "SetRole", [real], member="X", role="admin", keys=lst("X1", "X2"))
+    S, st, g = one(ops + [a, fake, real, lv, p])
+    assert S.roles.get("X") == "admin"
+    lv2 = op("X", "X2", "Leave", [real], nonce=2)
+    S2, _, _ = one(ops + [a, fake, real, lv, p, lv2], quiet=True)
+    print("    X's own Leave beside as well, no session (M's Devices came first, X2 has no voice):",
+          describe(S2))
+    assert S2.roles.get("X") == "admin"
+    sess = {("X", "X1"): T("X1"), ("X", "X2"): T("X2")}
+    S3, _, _ = one(ops + [a, fake, real, lv, p, lv2], sessions=sess,
+                   kcfg=replace(K.KTEXT, session="add"), quiet=True)
+    print("    the same with sessions (session=add):", describe(S3))
+    assert "X" not in S3.roles
+
+
+@case
+def k_start_beside():
+    """5(f), second half: an admin A promoted X with A's keys and as "X" removes B. Beside that, O
+    offers the group to X with X's true keys and X accepts: the start of X's reign is beside
+    "X"'s Remove, whose key isn't in the reign's list, so it's void."""
+    ops, last = base()
+    p = op("A", "A1", "SetRole", [last], member="X", role="admin", keys=lst("X1", fake=T("A1")))
+    fx = op("X", "X1", "Remove", [p], key=T("A1"), member="B")
+    t = op("O", "O1", "TransferOwner", [p], to="X", keys=lst("X1", "X2"))
+    a = op("X", "X2", "Accept", [t], transfer=t.h)
+    S, st, g = one(ops + [p, fx, t, a])
+    assert S.owner == "X" and "B" in S.roles and not st[fx.h]
+
+
+def main():
+    names = sys.argv[1:] or list(CASES)
+    fails = 0
+    for n in names:
+        print(f"\n== {n}: {' '.join(CASES[n].__doc__.split())}")
+        try:
+            CASES[n]()
+        except AssertionError as e:
+            fails += 1
+            print(f"  FAILED {e!r}")
+        sys.stdout.flush()
+    print(f"\n{len(names)} cases, {fails} failures")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
