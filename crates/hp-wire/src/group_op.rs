@@ -127,7 +127,7 @@ fn timer(s: u32, at: usize) -> Result<u32> {
     Ok(s)
 }
 
-/// The highest `seq` heard from some devices, each named by `cut_id` = `DERIVE(GROUP_CUT, salt ‖
+/// The highest `seq` seen of some devices, each named by `cut_id` = `DERIVE(GROUP_CUT, salt ‖
 /// account_id ‖ device_id, 8)`.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Cutoffs {
@@ -237,13 +237,15 @@ pub enum OpBody {
     /// `keeps_coming`: "this one keeps coming back" (spec §9.2). `had_left`: they had left by
     /// themselves, and the owner's app wrote this (spec §6.4).
     Remove { account: [u8; ACCOUNT_ID_LEN], keeps_coming: bool, had_left: bool, cutoffs: Cutoffs },
-    Leave,
-    /// `until_ms` 0 is without end.
+    /// The cut-offs are those of the author's own devices.
+    Leave { cutoffs: Cutoffs },
+    /// `until_ms` 0 is without end. It's for the apps alone.
     Mute { account: [u8; ACCOUNT_ID_LEN], until_ms: u64, cutoffs: Cutoffs },
-    /// The cut-offs say from which counter on each device is heard again.
+    /// Each device is heard again above its counter.
     Unmute { account: [u8; ACCOUNT_ID_LEN], cutoffs: Cutoffs },
-    /// At least one of the two. The cut-offs are those of a group that becomes read-only: without
-    /// `who_may_write` = [`Who::OwnerAndAdmins`] there are none, and the salt is 0.
+    /// At least one of the two. With `who_may_write` come cut-offs: up to where each device is heard if
+    /// the group becomes read-only, and above which counter again if it opens. Without it there are none, and the
+    /// salt is 0.
     SetPolicy { who_may_write: Option<Who>, who_may_add: Option<Who>, cutoffs: Cutoffs },
     /// At least one of the three. A picture of `Some(None)` takes it away.
     SetProfile { name: Option<GroupText>, description: Option<GroupText>, picture: Option<Option<Located>> },
@@ -370,9 +372,9 @@ impl Devices {
     }
 }
 
-/// Only an operation that takes the right to write from the members has a list (§4.2, kind 8).
+/// Only an operation that says who may write has a list (§4.2, kind 8).
 fn policy_list(who_may_write: Option<Who>, c: &Cutoffs, at: usize) -> Result<()> {
-    if who_may_write != Some(Who::OwnerAndAdmins) && *c != Cutoffs::default() {
+    if who_may_write.is_none() && *c != Cutoffs::default() {
         return Err(oor(Field::GroupCut, at));
     }
     Ok(())
@@ -395,7 +397,7 @@ impl OpBody {
             Self::Create { .. } => CREATE,
             Self::Add { .. } => ADD,
             Self::Remove { .. } => REMOVE,
-            Self::Leave => LEAVE,
+            Self::Leave { .. } => LEAVE,
             Self::Mute { .. } => MUTE,
             Self::Unmute { .. } => UNMUTE,
             Self::SetPolicy { .. } => SET_POLICY,
@@ -407,11 +409,12 @@ impl OpBody {
         }
     }
 
-    /// The account that this is about, where the author may not name themself.
-    fn about_another(&self) -> Option<&[u8; ACCOUNT_ID_LEN]> {
+    /// Whether this names its author where it has to be about others.
+    fn about_oneself(&self, author: &[u8; ACCOUNT_ID_LEN]) -> bool {
         match self {
-            Self::Remove { account, .. } | Self::Mute { account, .. } | Self::Unmute { account, .. } => Some(account),
-            _ => None,
+            Self::Add { people, .. } => people.iter().any(|p| p.account == *author),
+            Self::Remove { account, .. } | Self::Mute { account, .. } | Self::Unmute { account, .. } => account == author,
+            _ => false,
         }
     }
 
@@ -448,7 +451,7 @@ impl OpBody {
                 v.push(if *keeps_coming { REMOVE_KEEPS_COMING } else { 0 } | if *had_left { REMOVE_HAD_LEFT } else { 0 });
                 cutoffs.put(v, GROUP_CUT_MAX, false)?;
             }
-            Self::Leave => {}
+            Self::Leave { cutoffs } => cutoffs.put(v, GROUP_CUT_MAX, false)?,
             Self::Mute { account, until_ms, cutoffs } => {
                 v.extend_from_slice(account);
                 v.extend_from_slice(&until_ms.to_be_bytes());
@@ -524,7 +527,7 @@ impl OpBody {
                 let flags = known(r, REMOVE_KEEPS_COMING | REMOVE_HAD_LEFT)?;
                 Self::Remove { account, keeps_coming: flags & REMOVE_KEEPS_COMING != 0, had_left: flags & REMOVE_HAD_LEFT != 0, cutoffs: Cutoffs::read(r, GROUP_CUT_MAX, false)? }
             }
-            LEAVE => Self::Leave,
+            LEAVE => Self::Leave { cutoffs: Cutoffs::read(r, GROUP_CUT_MAX, false)? },
             MUTE => Self::Mute { account: *r.array()?, until_ms: r.u64()?, cutoffs: Cutoffs::read(r, GROUP_CUT_MAX, false)? },
             UNMUTE => Self::Unmute { account: *r.array()?, cutoffs: Cutoffs::read(r, GROUP_CUT_MAX, false)? },
             SET_POLICY => {
@@ -618,7 +621,7 @@ impl OpCore {
             return Err(oor(Field::GroupParent, PARENTS_AT));
         }
         ascending(self.parents.iter(), Field::GroupParent, PARENTS_AT + 1, 32)?;
-        if self.body.about_another() == Some(&self.account) {
+        if self.body.about_oneself(&self.account) {
             return Err(oor(Field::GroupSelf, CORE_HEAD_LEN + 32 * self.parents.len()));
         }
         // the manifest that a `Devices` tells of is the header's

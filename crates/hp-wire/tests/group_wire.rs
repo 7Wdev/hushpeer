@@ -539,6 +539,10 @@ fn cuts(n: usize) -> Cutoffs {
     Cutoffs { salt: pat(0x80), list: (0..n as u64).map(|i| ((i * 3).to_be_bytes(), 1_000 + i)).collect() }
 }
 
+fn leave() -> OpBody {
+    OpBody::Leave { cutoffs: Cutoffs::default() }
+}
+
 fn text(s: &str) -> GroupText {
     GroupText(s.into())
 }
@@ -564,10 +568,11 @@ fn bodies() -> Vec<(&'static str, OpBody, u8, usize)> {
         ("add_link", OpBody::Add { people: vec![added(1)], by_link: Some(ByLink { link_id: pat(0x88), came_by: pat(0x89) }) }, 2, 118),
         ("remove", OpBody::Remove { account: pat(0x8A), keeps_coming: false, had_left: false, cutoffs: cuts(2) }, 3, 74),
         ("remove_flags", OpBody::Remove { account: pat(0x8A), keeps_coming: true, had_left: true, cutoffs: cuts(40) }, 3, 42 + 640),
-        ("leave", OpBody::Leave, 4, 0),
+        ("leave", OpBody::Leave { cutoffs: cuts(2) }, 4, 41),
         ("mute", OpBody::Mute { account: pat(0x8A), until_ms: 1_764_000_000_000, cutoffs: cuts(2) }, 6, 81),
         ("unmute", OpBody::Unmute { account: pat(0x8A), cutoffs: cuts(0) }, 7, 41),
         ("policy_write", OpBody::SetPolicy { who_may_write: Some(Who::OwnerAndAdmins), who_may_add: None, cutoffs: cuts(3) }, 8, 13 + 48),
+        ("policy_open", OpBody::SetPolicy { who_may_write: Some(Who::All), who_may_add: None, cutoffs: cuts(2) }, 8, 13 + 32),
         ("policy_add", OpBody::SetPolicy { who_may_write: None, who_may_add: Some(Who::All), cutoffs: Cutoffs::default() }, 8, 13),
         ("profile_all", OpBody::SetProfile { name: Some(text("New name")), description: Some(text("")), picture: Some(Some(located(0x8B, 0))) }, 9, 1 + 9 + 2 + 1 + 66),
         ("profile_no_picture", OpBody::SetProfile { name: None, description: None, picture: Some(None) }, 9, 2),
@@ -619,8 +624,8 @@ fn operations_are_golden_and_come_back_as_they_went() {
         exact(&whole, Operation::decode);
     }
     // 5 459 B without parents and body
-    let c = core(OpBody::Leave);
-    assert_eq!(Operation { core: c, signed: signed(0xB0), join: None }.encode().unwrap().len(), 5_459 + 64);
+    let c = core(leave());
+    assert_eq!(Operation { core: c, signed: signed(0xB0), join: None }.encode().unwrap().len(), 5_459 + 64 + 9);
 }
 
 #[test]
@@ -632,7 +637,7 @@ fn a_whole_operation_is_golden() {
     // the join key's pair is there exactly with its flag
     let Operation { core, signed: s, .. } = op;
     assert_eq!(kind(Operation { core, signed: s, join: None }.encode()), oor(Field::Flags));
-    let plain = Operation { core: self::core(OpBody::Leave), signed: signed(0xB0), join: Some(signed(0xB2)) };
+    let plain = Operation { core: self::core(leave()), signed: signed(0xB0), join: Some(signed(0xB2)) };
     assert_eq!(kind(plain.encode()), oor(Field::Flags));
 }
 
@@ -643,10 +648,10 @@ fn refused(c: OpCore) -> ErrorKind {
 /// What the header may say, by the encoder and by the decoder.
 #[test]
 fn an_operations_header_is_checked() {
-    let v = core(OpBody::Leave).encode().unwrap();
+    let v = core(leave()).encode().unwrap();
     assert_eq!(kind(OpCore::decode(&with(&v, 0, 1))), ErrorKind::UnknownSuite);
     assert_eq!(kind(OpCore::decode(&with(&v, 1, 2))), ErrorKind::UnknownFormat);
-    let parents = |p: Vec<[u8; 32]>| OpCore { parents: p, ..core(OpBody::Leave) };
+    let parents = |p: Vec<[u8; 32]>| OpCore { parents: p, ..core(leave()) };
     assert_eq!(refused(parents(vec![])), oor(Field::GroupParent), "only Create has none");
     assert_eq!(refused(parents((0..9).map(|i| [i; 32]).collect())), oor(Field::GroupParent));
     assert_eq!(refused(parents(vec![[2; 32], [1; 32]])), ErrorKind::NotSorted(Field::GroupParent));
@@ -655,12 +660,12 @@ fn an_operations_header_is_checked() {
     assert_eq!(kind(OpCore::decode(&with(&v, 99, 3))), ErrorKind::NotSorted(Field::GroupParent));
     assert_eq!(kind(OpCore::decode(&with(&v, 98, 9))), oor(Field::GroupParent));
     // a group_id everywhere but in Create
-    assert_eq!(refused(OpCore { group_id: [0; 32], ..core(OpBody::Leave) }), oor(Field::GroupId));
+    assert_eq!(refused(OpCore { group_id: [0; 32], ..core(leave()) }), oor(Field::GroupId));
     let create = || core(bodies().remove(0).1);
     assert_eq!(refused(OpCore { group_id: [1; 32], ..create() }), oor(Field::GroupId));
     assert_eq!(refused(OpCore { parents: vec![[1; 32]], ..create() }), oor(Field::GroupParent));
     // what isn't settled or isn't known yet
-    let at = v.len() - 3;
+    let at = v.len() - 3 - 9;
     for k in [0u8, 5, 11, 15, 16, 17, 18, 255] {
         let e = OpCore::decode(&with(&v, at, k)).unwrap_err();
         assert_eq!((e.kind, e.offset), (oor(Field::GroupOp), at), "kind {k}");
@@ -669,11 +674,15 @@ fn an_operations_header_is_checked() {
     assert_eq!(kind(OpCore::decode(&with(&v, at + 2, 1))), ErrorKind::Truncated);
 }
 
-/// Nobody removes, mutes or unmutes themself.
+/// Nobody adds, removes, mutes or unmutes themself.
 #[test]
 fn an_operation_about_its_author_is_refused() {
     let me = pat(0xA1);
+    let mut people = vec![added(0), added(2), added(255)];
+    people[1].account = me;
+    people.sort_unstable_by_key(|p| p.account);
     for body in [
+        OpBody::Add { people, by_link: None },
         OpBody::Remove { account: me, keeps_coming: false, had_left: false, cutoffs: cuts(0) },
         OpBody::Mute { account: me, until_ms: 0, cutoffs: cuts(0) },
         OpBody::Unmute { account: me, cutoffs: cuts(0) },
@@ -720,14 +729,13 @@ fn bodies_refuse_what_the_text_does_not_allow() {
     assert_eq!(kind(OpCore::decode(&with(&v, 102 + 64 + 32, 4))), ErrorKind::ReservedNonZero);
 
     assert_eq!(refused(core(OpBody::SetPolicy { who_may_write: None, who_may_add: None, cutoffs: Cutoffs::default() })), oor(Field::GroupValue));
-    // cut-offs come only with taking the right to write from the members
-    for write in [None, Some(Who::All)] {
-        for c in [cuts(0), Cutoffs { salt: [0; 8], list: cuts(1).list }] {
-            assert_eq!(refused(core(OpBody::SetPolicy { who_may_write: write, who_may_add: Some(Who::All), cutoffs: c })), oor(Field::GroupCut));
-        }
+    // cut-offs come only with who may write
+    for c in [cuts(0), Cutoffs { salt: [0; 8], list: cuts(1).list }] {
+        assert_eq!(refused(core(OpBody::SetPolicy { who_may_write: None, who_may_add: Some(Who::All), cutoffs: c })), oor(Field::GroupCut));
     }
-    let v = core(OpBody::SetPolicy { who_may_write: Some(Who::OwnerAndAdmins), who_may_add: None, cutoffs: cuts(2) }).encode().unwrap();
-    assert_eq!(kind(OpCore::decode(&with(&v, 102 + 64 + 1, 1))), oor(Field::GroupCut));
+    let mut v = core(OpBody::SetPolicy { who_may_write: Some(Who::OwnerAndAdmins), who_may_add: Some(Who::All), cutoffs: cuts(2) }).encode().unwrap();
+    v[102 + 64..102 + 66].copy_from_slice(&[2, 0]);
+    assert_eq!(kind(OpCore::decode(&v)), oor(Field::GroupCut));
     let v = core(OpBody::SetPolicy { who_may_write: Some(Who::All), who_may_add: None, cutoffs: Cutoffs::default() }).encode().unwrap();
     let b = 102 + 64;
     assert_eq!(kind(OpCore::decode(&with(&v, b, 0))), oor(Field::GroupValue));
@@ -765,7 +773,7 @@ fn a_devices_list_is_checked_as_a_manifests() {
     let e = OpCore::decode(&with(&v, 89, 0)).unwrap_err();
     assert_eq!((e.kind, e.offset), (oor(Field::Version), 82));
     assert_eq!(refused(OpCore { manifest_version: 0, ..core(OpBody::Devices(devices(false, 1, 0))) }), oor(Field::Version));
-    assert!(OpCore { manifest_version: 0, ..core(OpBody::Leave) }.encode().is_ok());
+    assert!(OpCore { manifest_version: 0, ..core(leave()) }.encode().is_ok());
 }
 
 /// The largest there is: 250 members with 8 devices each, read-only from now on.
@@ -823,7 +831,7 @@ fn a_log_without_keys_and_its_proofs_are_golden() {
     one.parents.pop();
     assert_eq!(encode_log(&[LogEntry { op_key_hash: [0; 32], join_key_hash: None, core: one }]).unwrap().len(), 274);
     // the join key's hash is there exactly with the flag
-    assert!(encode_log(&[LogEntry { op_key_hash: [0; 32], join_key_hash: Some([1; 32]), core: core(OpBody::Leave) }]).is_err());
+    assert!(encode_log(&[LogEntry { op_key_hash: [0; 32], join_key_hash: Some([1; 32]), core: core(leave()) }]).is_err());
     assert!(encode_log(&[LogEntry { op_key_hash: [0; 32], join_key_hash: None, core: core(OpBody::Devices(devices(true, 1, 0))) }]).is_err());
     assert!(encode_log(&[]).is_err() && decode_log(&[]).is_err());
 
@@ -883,11 +891,11 @@ fn state_records_are_golden_and_strict() {
         })
     };
     let chain = SenderKey { generation: 1, n: 0, chain_key: sk(0xE5), hint_key: sk(0xE6), sign_pub: pat(0xE7), next_seq: 1 };
-    let op = Operation { core: core(OpBody::Leave), signed: signed(0xB0), join: None };
+    let op = Operation { core: core(leave()), signed: signed(0xB0), join: None };
     for (name, s, k, len) in [
         ("group_rec_group", row(true), 32, 177),
         ("group_rec_group_new", row(false), 32, 177),
-        ("group_rec_op", GroupState::Op(Box::new(op)), 33, 5_523),
+        ("group_rec_op", GroupState::Op(Box::new(op)), 33, 5_532),
         ("group_rec_reign", GroupState::Reign { group_id: pat(0xE0), number: 2, accept: pat(0xE8) }, 34, 66),
         ("group_rec_chain", GroupState::Chain { group_id: pat(0xE0), account: pat(0xE9), device: pat(0xEA), chain }, 35, 192),
         ("group_rec_cutoff", GroupState::Cutoff { group_id: pat(0xE0), account: pat(0xE9), device: pat(0xEA), seq: 9 }, 36, 88),
