@@ -10,3 +10,4 @@ publish = false
 
 [dependencies]
 hushpeer-core = { path = "../../crates/hushpeer-core" }
+unicode-bidi = "0.3.18"

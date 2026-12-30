@@ -1,0 +1,407 @@
+{
+  "frames": {
+    "ar": {
+      "side": 1,
+      "share": 0.3,
+      "before": [
+        "ترجم", "ترجم الى العربية", "ترجم للعربي", "ترجملي", "ترجم لي", "ترجملي هاي", "ترجم هذا النص",
+        "ترجم هذه الجملة", "ترجم الجملة التالية", "ممكن ترجمة", "ترجمة", "صحح", "صححلي", "صحح الجملة",
+        "صحح لي هذا", "اشرح", "اشرح لي", "اشرحلي", "فسر", "فسرلي", "لخص", "لخصلي", "لخص هذا المقال", "ما معنى",
+        "ما معنى كلمة", "شو معنى", "شو يعني", "ايش معنى", "ايش يعني", "وش معنى", "وش يعني", "شنو معنى", "شنو يعني",
+        "يعني ايه", "معنى كلمة", "اعد صياغة", "اعد كتابة", "اكتب", "اكتبلي", "اكتب عن", "اكتب مقال عن", "قوللي",
+        "شوف", "شوفي", "شوفو", "اقرأ", "اسمع", "بعتلي", "بعتتلي", "قالتلي", "قالي", "كتبلي", "كتبتلي", "مكتوب",
+        "مكتوب عندي", "طلعلي", "طلع لي خطأ", "بيطلعلي", "عنوانه", "اسمه", "اسمها", "عنوان الفيلم", "عنوان الايميل",
+        "رد عليه", "رد عليها", "جاوب على", "اجب عن السؤال", "ما هو", "ما هي", "من هو", "كيف اترجم", "كيف الفظ",
+        "شو جواب", "عندي سؤال عن", "ابحث عن", "دورلي على", "انطق", "كيف نقول بالعربي", "ما الفرق بين", "تعرف",
+        "سمعت", "شفت", "جرب", "جربي", "حمل", "نزل"
+      ],
+      "after": [
+        "ما هو", "ما هي", "ما معنى هذا", "ما معناها", "شو يعني", "شو معناها", "يعني ايه", "يعني شو", "ايش يعني",
+        "وش معناها", "وش يعني", "شنو يعني", "ترجم", "ترجملي", "ترجم للعربي", "ترجم الى العربية", "ترجم النص",
+        "ترجم لي هذا", "ترجموها", "اشرح", "اشرح لي", "اشرحلي هاي", "بالعربي", "بالعربية", "بالعربي شو", "صحح",
+        "صحح الجملة", "صحح القواعد", "هل هذا صحيح", "هل الجملة صحيحة", "صح ولا غلط", "كيف تنطق", "شو رايك",
+        "شو رايكم", "ايش رايك", "وش رايك", "حلو", "حلوة هاي", "لخص", "لخصلي", "لخص النص", "اكتب مثلها",
+        "اكتب لي مثله", "رد عليها", "شو ارد عليه", "شو ارد", "كتبلي هيك", "هيك كتبلي", "هاي الرسالة",
+        "هذا المكتوب", "هذا هو", "هاد هو", "مش فاهم", "ما فهمت", "ما فهمت هاي", "مين كتب هاد", "من وين هاد",
+        "عجبني", "عجبتني", "تكفى ترجم", "لو سمحت ترجم", "كيف اعملها", "كيف احلها", "حل السؤال", "جاوب", "ايش الحل",
+        "شو الحل", "استخدامات", "الفرق بينهم", "اعطيني مثال", "بصيغة رسمية"
+      ]
+    },
+    "fa": {
+      "side": 1,
+      "share": 0.09,
+      "before": [
+        "ترجمه کن", "ترجمه کن به فارسی", "این متن رو ترجمه کن", "این متن را ترجمه کن", "لطفا ترجمه کنید", "ترجمه",
+        "اصلاح کن", "این رو اصلاح کن", "بازنویسی کن", "لطفا بازنویسی شود", "توضیح بده", "توضیح بده درباره",
+        "خلاصه کن", "معنی", "معنی کلمه", "معنی این جمله", "یعنی چی", "نوشته", "برام نوشته", "گفت", "اسمش",
+        "اسم فیلم", "بنویس", "درباره", "ببین", "بخون", "جواب بده", "تفاوت"
+      ],
+      "after": [
+        "یعنی چی", "یعنی چه", "معنیش چیه", "چی میشه", "به فارسی", "به فارسی ترجمه کن", "ترجمه کن", "ترجمه", "چیه",
+        "چیست", "اینو ترجمه کن", "درسته", "این جمله درسته", "توضیح بده", "خلاصه کن", "رو نصب کردم", "رو ببین",
+        "نوشته", "چطوری تلفظ میشه", "نفهمیدم", "خیلی قشنگه", "جوابش چیه", "رو دیدی", "اصلاح کن"
+      ]
+    },
+    "ur": {
+      "side": 1,
+      "share": 0.05,
+      "before": [
+        "ترجمہ کریں", "اس کا ترجمہ کریں", "اردو میں ترجمہ کریں", "وضاحت کریں", "مطلب", "اس کا مطلب بتائیں",
+        "لکھیں", "دیکھو", "سنو", "اس نے لکھا", "اس نے کہا", "درست کریں", "خلاصہ کریں", "پڑھو"
+      ],
+      "after": [
+        "کا مطلب کیا ہے", "کیا مطلب ہے", "اس کا مطلب", "اردو میں", "کا ترجمہ کریں", "ترجمہ کر دو", "کیا ہے",
+        "سمجھ نہیں آیا", "کی وضاحت کریں", "درست ہے", "یہ لکھا ہے", "دیکھا تم نے"
+      ]
+    },
+    "he": {
+      "side": 1,
+      "share": 0.09,
+      "before": [
+        "תרגם", "תרגם לעברית", "תתרגם לי", "תרגמי לי", "תרגום", "תקן", "תתקן לי", "תסביר", "תסביר לי", "מה זה",
+        "מה הפירוש של", "מה המשמעות של", "מה אומר", "סכם", "תסכם לי", "כתוב לי", "כתוב פה", "היא כתבה לי",
+        "הוא שלח לי", "הוא אמר לי", "תראה", "תראי", "תשמע", "קוראים לזה", "השם של הסרט", "איך אומרים", "תגיב על",
+        "מכיר את", "ראית את"
+      ],
+      "after": [
+        "מה זה", "מה זה אומר", "מה זה אומר בעברית", "בעברית", "תרגם", "תרגם לעברית", "תתרגם לי", "מה הפירוש",
+        "זה נכון", "זה תקין", "תקן", "תסביר", "איך אומרים את זה", "לא הבנתי", "מה עונים על זה", "ככה היא כתבה",
+        "ככה כתוב", "יפה", "מה דעתך", "תסכם"
+      ]
+    },
+    "en": {
+      "side": 0,
+      "share": 0.34,
+      "before": [
+        "translate", "translate:", "translate this", "translate this:", "translate to english",
+        "translate to English:", "translate into english:", "translate the following text", "please translate",
+        "can you translate", "can you translate this", "can you translate this from arabic?", "what does",
+        "what does this mean:", "what is", "whats", "meaning of", "the meaning of", "fix this", "correct this:",
+        "correct the grammar:", "summarize", "summarize this:", "rewrite", "rewrite this:", "explain",
+        "explain this:", "how do you say", "how to pronounce", "write about", "write an essay about", "he said",
+        "she said", "he texted me", "she wrote", "it says", "the sign says", "the song is called", "listen to",
+        "I liked a video", "I added a video to a playlist", "have you seen", "look at this", "reply to this:",
+        "answer this:", "read this", "I just published", "tell me about", "who wrote", "who is", "definition of",
+        "english for", "the word", "is this correct:", "proofread:", "translate from arabic to english",
+        "translate from persian to english", "translate from hebrew to english", "title:"
+      ],
+      "after": [
+        "in english", "in english?", "in english please", "translate", "translate please", "translate this",
+        "translate to english", "translate this to english", "from urdu to english", "from arabic to english",
+        "means what", "means", "meaning", "meaning?", "meaning in english", "what does this mean",
+        "what does it mean?", "what does that mean", "what is this", "is that correct?", "is this right?",
+        "correct this", "fix the grammar", "summarize", "summarize this", "explain", "explain this",
+        "explain please", "how do you pronounce this", "how do I reply", "what should I say", "he said that",
+        "she wrote this", "is what it says", "is my favorite", "is so good", "is a lie", "I dont get it",
+        "rewrite this", "in french", "into english"
+      ]
+    },
+    "xx": {
+      "side": 0,
+      "share": 0.13,
+      "before": [
+        "traduire", "traduire en français:", "traduis", "traduis moi", "que veut dire", "c'est quoi",
+        "ça veut dire quoi", "je veux traduire ce message en français", "corrige", "il a dit", "elle m'a écrit",
+        "übersetze", "übersetze:", "übersetze ins deutsche", "was bedeutet", "was heißt", "er hat geschrieben",
+        "traduce", "traduce al español:", "qué significa", "que significa", "quiero traducir", "traduza",
+        "traduza para português", "traduza para portugues", "o que significa", "traduci", "cosa significa",
+        "türkçeye çevir:", "bunu çevir", "şunu yazdı", "terjemahkan", "artikan", "apa arti", "vertaal",
+        "wat betekent", "переведи", "что значит"
+      ],
+      "after": [
+        "en français", "traduction", "ça veut dire quoi", "c'est quoi", "auf deutsch", "was heißt das",
+        "was bedeutet das", "en español", "qué significa", "em português", "o que significa", "in italiano",
+        "cosa vuol dire", "ne demek", "ne demek?", "türkçesi", "türkçe çeviri", "artinya", "artinya apa",
+        "apa artinya", "wat betekent dit", "in het nederlands", "на русском", "что это значит"
+      ]
+    }
+  },
+  "wishes": {
+    "rtl": {
+      "ar": [
+        "ما شاء الله", "ماشاء الله", "الحمد لله", "الحمدلله", "ان شاء الله", "إن شاء الله", "سبحان الله",
+        "بارك الله فيك", "جزاك الله خير", "جزاكم الله خيرا", "يا رب", "يارب", "الله يرحمه", "الله يرحمها",
+        "الله يحفظك", "الله يحفظكم", "الله يوفقك", "الله يسعدك", "الله معك", "حسبي الله", "حسبي الله ونعم الوكيل",
+        "حفظه الله", "رحمه الله", "عليه السلام", "كل عام وانتم بخير", "كل عام وأنتم بخير", "كل سنة وانت طيب",
+        "رمضان كريم", "عيد مبارك", "مبروك", "الف مبروك", "شكرا", "شكرا كتير", "شكراً لكم", "شكرا حبيبي", "حبيبي",
+        "حبيبتي", "يا حبيبي", "والله", "يلا", "يا سلام", "صباح الخير", "مساء الخير", "تصبح على خير", "مع السلامة",
+        "السلام عليكم", "السلام عليكم ورحمة الله وبركاته", "هههههه", "ههههههههه", "انا احبك", "بحبك", "بحبكم",
+        "اسف", "اسف جدا", "عفوا", "اهلا وسهلا", "لا حول ولا قوة الا بالله", "إنا لله وإنا إليه راجعون",
+        "الله اكبر", "تحياتي", "سنة سعيدة", "عيد سعيد"
+      ],
+      "he": [
+        "שבת שלום", "שבוע טוב", "חג שמח", "חג פסח שמח", "שנה טובה", "שנה טובה ומתוקה", "גמר חתימה טובה", "מזל טוב",
+        "בהצלחה", "תודה", "תודה רבה", "תודה לך", "עם ישראל חי", "בעזרת השם", "ברוך השם", "יאללה", "אחי", "אחותי",
+        "מותק", "חחחח", "חחחחחח", "לילה טוב", "בוקר טוב", "להתראות", "נשיקות", "אוהב אותך", "אוהבת אותך", "סליחה",
+        "בבקשה", "זכרונו לברכה", "כל הכבוד", "לחיים", "שלום", "היי", "וואו"
+      ],
+      "fa": [
+        "ممنون", "مرسی", "خیلی ممنون", "سپاس", "دمت گرم", "خسته نباشید", "خدا رو شکر", "انشاالله", "ان شاءالله",
+        "ماشالله", "تولدت مبارک", "عیدت مبارک", "سال نو مبارک", "نوروز مبارک", "سلام", "درود", "خداحافظ",
+        "شب بخیر", "صبح بخیر", "عزیزم", "دوستت دارم", "قربونت", "موفق باشید"
+      ],
+      "ur": [
+        "شکریہ", "بہت شکریہ", "جزاک اللہ", "ماشاء اللہ", "الحمدللہ", "ان شاء اللہ", "سبحان اللہ", "اللہ حافظ",
+        "خدا حافظ", "السلام علیکم", "عید مبارک", "بارک اللہ", "اللہ خیر", "آمین", "انا للہ وانا الیہ راجعون",
+        "یار", "بھائی", "پاکستان زندہ باد"
+      ]
+    },
+    "ltr": [
+      "thank you", "thanks", "thank you so much", "thx", "many thanks", "have a nice day", "have a great day",
+      "good luck", "good morning", "good night", "happy birthday", "happy new year", "happy eid", "eid mubarak",
+      "ramadan kareem", "ramadan mubarak", "happy ramadan", "love you", "I love you", "love you all", "well done",
+      "great job", "good job", "congratulations", "congrats", "so cute", "so beautiful", "beautiful", "amazing",
+      "awesome", "perfect", "nice", "cool", "wow", "lol", "omg", "bro", "please", "sorry", "welcome", "yes", "no",
+      "ok", "okay", "best wishes", "RIP", "God bless", "God bless you", "stay safe", "see you", "see you soon",
+      "bye", "bye bye", "enjoy", "enjoy it", "merci", "merci beaucoup", "bonne nuit", "bonjour", "danke",
+      "gracias", "teşekkürler", "merhaba", "alhamdulillah", "inshallah", "mashallah", "never give up", "be happy",
+      "best friend", "best friends", "my love", "my heart", "no comment", "good vibes", "just wow", "love it"
+    ]
+  },
+  "greetings": {
+    "rtl": [
+      "مرحبا", "مرحبا يا صديقي", "اهلا", "اهلا وسهلا", "هلا", "هلا والله", "السلام عليكم", "صباح الخير",
+      "صباح النور", "مساء الخير", "تصبح على خير", "شكرا", "شكرا كتير", "شكرا جزيلا", "يعطيك العافية", "كيفك",
+      "كيف حالك", "كيفكم", "ازيك", "شلونك", "شو اخبارك", "مبروك", "الف مبروك", "عيد مبارك", "كل عام وانت بخير",
+      "يا هلا", "حبيبي", "يا غالي", "سلامتك", "الله يسعدك", "بالتوفيق", "سلام", "درود", "ممنون", "خیلی ممنون",
+      "صبح بخیر", "شب بخیر", "خسته نباشید", "چطوری", "تولدت مبارک", "دمت گرم", "السلام علیکم", "شکریہ",
+      "بہت شکریہ", "کیسے ہو", "عید مبارک", "اللہ حافظ", "שלום", "שלום לכולם", "היי", "בוקר טוב", "לילה טוב",
+      "ערב טוב", "מה נשמע", "מה קורה", "תודה", "תודה רבה", "מזל טוב", "שבת שלום", "חג שמח", "בהצלחה", "אהלן",
+      "יום הולדת שמח", "נשיקות"
+    ],
+    "ltr": [
+      "hello", "hello my friend", "hi", "hey", "hey there", "good morning", "good evening", "good night", "thanks",
+      "thanks a lot", "thank you", "thank you so much", "welcome", "welcome back", "how are you",
+      "how are you doing", "what's up", "happy birthday", "congrats", "congratulations", "good luck", "take care",
+      "see you", "bye", "love you", "miss you", "bonjour", "bonsoir", "salut", "merci", "merci beaucoup", "ça va",
+      "hola", "gracias", "danke", "guten morgen", "hallo", "merhaba", "teşekkürler", "günaydın", "ciao", "grazie"
+    ]
+  },
+  "greeted": {
+    "rtl": [
+      "حبيبي", "حبيبتي", "يا غالي", "يا جماعة", "يا شباب", "اخي", "دكتور", "استاذ", "يا بطل", "يا قمر", "ابو محمد",
+      "ام علي", "احمد", "سارة", "عمو", "خالتي", "يا كبير", "عزیزم", "دوست من", "دوستان", "استاد", "رضا", "بھائی",
+      "دوست", "جناب", "אחי", "אחותי", "מותק", "חברים", "אמא", "אבא", "דני", "נועה", "כפרה", "יקירי"
+    ],
+    "ltr": [
+      "there", "bro", "guys", "my friend", "everyone", "team", "doctor", "dear", "boss", "sir", "sweetie", "honey",
+      "babe", "dude", "all", "friend", "buddy", "professor", "captain", "coach", "habibi", "again", "too", "Sara",
+      "Omar", "Mr Smith", "my love", "king", "queen", "girls", "family", "partner", "champ", "gang", "folks",
+      "chef", "legend", "mate", "neighbour", "Alex", "John", "Mike"
+    ]
+  },
+  "chat": {
+    "ar": {
+      "before": [
+        "شفت", "شفتوا", "شفتي", "سمعت", "سمعتي", "لعبت", "لعبنا", "حبيت", "حملت", "نزلت", "جربت", "جربتو", "اخدت",
+        "خذت", "اخذت", "عملت", "سويت", "سوينا", "فتحت", "اشتريت", "اشترينا", "استخدمت", "تابعت", "شغلت", "كملت",
+        "خلصت", "حضرت", "حضرنا", "قريت", "غيرت", "دخلت", "بعت", "طلبت", "ركبت", "جبت", "لقيت", "ضيعت", "نسيت",
+        "فزت ب", "انحذف", "طلع", "طلعلي", "صار اسمه", "انصدمت من", "زهقت من", "مليت من", "شايف", "شايفة", "شايفين",
+        "سامع", "عارف", "عارفة", "فاهم", "ناوي", "مسوي", "مسوية", "عامل", "عاملة", "فاتح", "لابس", "لابسة", "جايب",
+        "متابع", "ماسك", "حاطط", "معك", "معاك", "معي", "معايا", "معكم", "عندي", "عندك", "عنده", "عندها", "عندكم",
+        "عندنا", "اسمه", "اسمها", "اسمي", "اسمك", "بتاع", "بتاعت", "تبع", "حق", "حقت", "زي", "مثل", "هاي", "هاد",
+        "هذا", "هذي", "هذه", "ده", "دي", "دا", "في", "فيه", "فيها", "مافي", "او", "ولا", "يا اما", "احسن من",
+        "افضل من", "اقوى من", "مش", "مو", "وين", "فين", "شو", "شو هو", "ايش", "ايش هو", "وش", "وش رايك ب",
+        "ايه رايك ف", "كم سعر", "بكم", "من وين", "مين عنده", "اقصد", "قصدي", "يعني", "عشان", "بسبب", "بعد", "قبل",
+        "مع", "بدون", "غير", "لعبة", "فيلم", "مسلسل", "اغنية", "انمي", "سيرفر", "قناة", "برنامج", "تطبيق", "موقع",
+        "كلمة", "جهاز", "طريقة", "رول", "حساب", "كود", "الكود حق", "انت", "انتي", "انا", "هو", "هي", "اخوي",
+        "صاحبي", "حبيبي انت", "اسرع", "اقوى", "اجمل", "احلى", "اسوأ", "افضل", "اكبر", "اول", "ثاني", "اخر"
+      ],
+      "helpers": [
+        "بدي", "بدنا", "ابي", "ابغى", "ابغا", "ودي", "عايز", "عاوز", "عايزين", "نفسي", "لازم", "ممكن", "رح", "راح",
+        "عم", "كنت", "كان", "قاعد", "قاعدة", "خلينا", "خلونا", "تعال", "ما", "مش", "مو", "ليش ما", "ليه", "كيف",
+        "ازاي", "شلون", "مين", "بس", "لسه", "دايما", "امس", "اليوم", "بكرا", "انا", "احنا", "هو", "هي", "ما بق",
+        "لا", "هل"
+      ],
+      "beginnings": [
+        "ا", "ت", "ي", "ن", "ب", "بي", "بت", "بن", "با", "ح", "ه", "هت", "هن", "حن"
+      ],
+      "stems": [
+        "شوف", "سمع", "لعب", "حب", "حمل", "نزل", "جرب", "عمل", "سوي", "فتح", "شتري", "ستخدم", "تابع", "شغل", "كمل",
+        "خلص", "حضر", "قرا", "غير", "حط", "دخل", "بيع", "ركب", "جيب", "كره", "عرف", "فضل", "دور على", "سجل", "بلك",
+        "اضيف", "كتب", "نطق", "رسم", "طلب", "اكل", "لبس"
+      ],
+      "says": [
+        "قال", "قالي", "قالت", "قالتلي", "قالولي", "قالو", "قلت", "قلتله", "قلتلها", "قلتلهم", "قلتلك", "بيقول",
+        "بيقولي", "بيقولك", "بيقولو", "بيقولوا", "بيقولولي", "بتقول", "بتقولي", "بتقولك", "بقول", "بقولك",
+        "بقولهم", "يقول", "يقولي", "يقولك", "يقولون", "تقول", "تقولي", "نقول", "نقولكم", "نقولكو", "بنقول", "هقول",
+        "حقوله", "كتب", "كتبلي", "كتبتلي", "كاتب", "كاتبة", "مكتوب", "كتبت", "رد علي", "ردت علي", "ردت", "بعتلي",
+        "بعتتلي", "ارسلي", "ارسل", "ارسلت", "حكالي", "حكتلي", "بيحكي", "بتحكي", "عم يقول", "عم يحكيلي",
+        "اللي بيقولك", "اللي يقول", "قوله", "قولها", "قوليله", "سألني", "سألتني", "المهم قالي", "في الاخر قالي",
+        "تخيل قالي", "بعدين قالتلي", "يطلعلي", "بيطلعلي", "طالع لي", "ترجم دي", "اسمع هاي"
+      ],
+      "after": [
+        "حلو", "حلوة", "خرافي", "خرافية", "مره حلو", "كثير حلو", "احسن", "افضل", "بكرا", "اليوم", "امس", "ولا لا",
+        "صح", "والله", "يا جماعة", "يا شباب", "يا اخي", "لو سمحت", "لو سمحتو", "تكفى", "زمان", "من فترة", "الحين",
+        "هلا", "دلوقتي", "بس", "مجانا", "عادي", "ولا شي", "غيره", "وكذا", "و كذا و كذا", "معاه", "عندي", "عندكم",
+        "للبيع", "تجنن", "يجنن", "مقرف", "ممل", "خربان", "ما يشتغل", "مش شغال", "مو راضي يفتح", "اظن", "المقصود",
+        "متوفر", "خلص", "وصل", "ورجعت", "و نمت"
+      ],
+      "aside": [
+        "بس", "يعني", "والله", "المهم", "لا", "لا لا", "اه", "ايه", "ايوا", "طيب", "طب", "اوك", "اوكي", "يلا",
+        "يلة", "ياخي", "يا رجل", "للاسف", "بصراحة", "تراك", "عادي", "اصلا", "صحيح", "صح", "بالضبط", "اهلا", "هلا",
+        "حبيبي", "يا اخي", "يا بطل", "يا حلو", "اشطا", "خلاص", "معليش", "اسف", "امين", "اللهم بارك", "ما شاء الله",
+        "الحمد لله", "الحمدلله", "سبحان الله", "ان شاء الله", "جد", "جديا", "لحظة", "ثانية", "استنى", "اوف", "اخ",
+        "يع", "احم", "هههه", "ههههههه", "كحه", "حرفيا", "مثلا", "بالمناسبة", "على فكرة", "اخص", "يا ساتر",
+        "يا الله", "يا رب", "حرفياااا", "احمم", "احم احم", "هههههههه", "يا حبيبي", "يا خرا", "يا كلب", "يا غبي",
+        "يا شباب", "يا جماعة", "يا ولية", "يا قلبي", "يا روحي", "اهئ اهئ", "ولا", "طبعا", "اكيد", "فعلا",
+        "يا معلم", "يا عم", "يا زلمة", "يا باشا"
+      ]
+    },
+    "fa": {
+      "before": [
+        "دیدم", "دیدی", "شنیدم", "بازی کردم", "دانلود کن", "دانلود کردم", "نصب کردم", "نصب کن", "می‌خوام",
+        "میخوام", "دارم", "داری", "داره", "بلدی", "دنبال", "اسمش", "اسم من", "مثل", "از", "با", "تو", "توی", "این",
+        "اون", "یه", "فیلم", "سریال", "آهنگ", "بازی", "برنامه", "سایت", "گوشی", "کانال", "عاشق", "طرفدار",
+        "بهترین", "بدترین", "قیمت", "کد", "منظورم", "یا", "نه", "من", "تو هم", "رفتم", "خریدم", "بخر", "باز کن",
+        "ببین", "گوش کن"
+      ],
+      "says": [
+        "گفت", "گفتم", "بهم گفت", "بهش گفتم", "میگه", "میگن", "می‌گه", "نوشت", "نوشته بود", "نوشتم", "پیام داد",
+        "جواب داد", "برام نوشت", "میگفت", "بگو", "بهش بگو", "پرسید"
+      ],
+      "after": [
+        "عالیه", "خیلی خوبه", "رو دیدی", "رو دیدم", "رو نصب کن", "رو دوست دارم", "چطوره", "چنده", "داری", "بهتره",
+        "خوبه", "نیست", "هست", "شد", "افتضاحه", "رو بده", "می‌خوام", "کار نمیکنه", "باز نمیشه"
+      ],
+      "aside": [
+        "خب", "باشه", "آره", "نه", "وای", "واقعا", "راستش", "ببین", "عزیزم", "مرسی", "به خدا", "بابا", "داداش",
+        "یعنی", "ولی", "اوکی", "آخ", "حیف", "راستی"
+      ]
+    },
+    "ur": {
+      "before": [
+        "دیکھا", "دیکھی", "سنا", "کھیلا", "ڈاؤنلوڈ کرو", "میرے پاس", "تمہارے پاس", "مجھے", "یہ", "وہ", "اس کا نام",
+        "فلم", "گانا", "گیم", "ایپ", "جیسے", "کے ساتھ", "میں", "یا", "نہیں", "سب سے اچھا", "قیمت", "مطلب", "میرا",
+        "تیرا", "کل"
+      ],
+      "says": [
+        "اس نے کہا", "اس نے لکھا", "میں نے کہا", "کہتا ہے", "کہتی ہے", "بولا", "بولی", "بولتا ہے", "لکھا تھا",
+        "لکھا ہے", "پوچھا", "بتایا", "اسے کہو", "امی نے کہا"
+      ],
+      "after": [
+        "بہت اچھا ہے", "اچھی ہے", "دیکھی ہے", "چاہیے", "ہے", "ہے کیا", "نہیں ہے", "کام نہیں کر رہا", "خرید لیا",
+        "پسند ہے", "کر دو", "بھیج دو", "کہاں ہے", "کیسا ہے"
+      ],
+      "aside": [
+        "یار", "بھائی", "اچھا", "ہاں", "نہیں", "ارے", "واہ", "قسم سے", "اف", "چلو", "سنو", "ویسے", "مطلب", "لیکن",
+        "بس", "شکریہ", "جی"
+      ]
+    },
+    "he": {
+      "before": [
+        "ראית", "ראיתי", "שמעתי", "שיחקתי", "משחק", "משחקת", "תוריד", "הורדתי", "יש לי", "יש לך", "אין לי",
+        "קוראים לו", "קוראים לה", "השם שלי", "אני רוצה", "בא לי", "אני אוהב", "אני אוהבת", "כמו", "עם", "בלי",
+        "זה", "זאת", "הסרט", "הסדרה", "השיר", "האפליקציה", "השרת", "או", "ולא", "לא", "הכי טוב זה", "כמה עולה",
+        "איפה", "מי מכיר", "מי בא ל", "התכוונתי ל", "קניתי", "תקנה", "פתח", "תפתח", "של", "בתוך", "אחרי", "לפני",
+        "אני"
+      ],
+      "says": [
+        "אמר", "אמר לי", "אמרה", "אמרה לי", "אמרתי", "אמרתי לו", "אמרתי לה", "כתב", "כתב לי", "כתבה לי", "כתבתי",
+        "שלח לי", "שלחה לי", "ענה לי", "היא אומרת", "הוא אומר", "תגיד לו", "תגידי לה", "כתוב", "היה כתוב", "שאל",
+        "שאלה אותי", "והוא כזה", "ואז היא כזה"
+      ],
+      "after": [
+        "מטורף", "מעולה", "גרוע", "יותר טוב", "לא עובד", "עובד", "אתמול", "מחר", "היום", "אחי", "בבקשה", "נראה לי",
+        "וזהו", "שווה", "יקר", "נתקע", "או לא", "וכל זה"
+      ],
+      "aside": [
+        "אבל", "יאללה", "וואלה", "די", "אחי", "נו", "אוקיי", "כן", "לא", "טוב", "בקיצור", "תאמת", "האמת", "סתם",
+        "וואי", "אוף", "כאילו", "מה זה", "רגע", "סבבה", "חח", "חחח", "תכלס", "נשבע", "בחיאת"
+      ]
+    },
+    "en": {
+      "before": [
+        "have you seen", "did you see", "i saw", "i watched", "im watching", "i'm watching", "i heard", "i played",
+        "download", "i downloaded", "i want", "i need", "i got", "do you have", "you got", "he has", "its called",
+        "it's called", "my name is", "her name is", "his name is", "this is", "that's", "thats", "here's", "heres",
+        "wheres", "where's", "what's", "like", "with", "without", "from", "in", "the", "a", "my", "your", "our",
+        "or", "and", "not", "no", "best", "worst", "better than", "the movie", "the song", "the word", "the game",
+        "the channel", "the server", "a kilo of", "some", "more", "buy", "bring", "get", "open", "try", "i love",
+        "i hate", "i like", "he likes", "we ate", "cook", "you mean", "i mean", "speaking of", "instead of",
+        "because of", "just some", "just", "who is", "who likes", "how much is", "imagine", "it was", "is it",
+        "are you", "i am", "he is", "she is a", "they are"
+      ],
+      "says": [
+        "he said", "she said", "they said", "i said", "i told him", "he told me", "she told me", "he texted me",
+        "she texted me", "he wrote", "she wrote", "he replied", "she keeps saying", "he's like", "she was like",
+        "and i was like", "mom said", "it says", "the sign says", "he asked me", "just say", "tell her",
+        "tell him", "you should say", "we say", "in arabic we say", "in hebrew they say", "my grandma always says"
+      ],
+      "after": [
+        "is good", "is so good", "is great", "is bad", "is better", "is so cute", "is trash", "too", "please",
+        "pls", "tomorrow", "today", "tonight", "yesterday", "bro", "lol", "lmao", "for real", "i think", "or not",
+        "right", "again", "is broken", "isn't working", "with me", "for you", "at home", "for dinner", "and stuff",
+        "is mine", "means what", "is a noun", "is not a verb"
+      ],
+      "aside": [
+        "bro", "bruh", "nah", "no", "yes", "yeah", "yea", "ok", "okay", "lol", "lmao", "omg", "wait", "well", "so",
+        "but", "actually", "honestly", "like", "damn", "man", "dude", "sorry", "please", "pls", "thanks", "ty",
+        "welp", "oh", "ah", "hmm", "idk", "btw", "fr", "true", "exactly", "anyway", "literally", "ngl", "hey",
+        "wow", "guys", "sis", "yo"
+      ]
+    },
+    "xx": {
+      "before": [
+        "j'ai vu", "j'aime", "je veux", "j'ai", "t'as", "c'est", "c'est quoi", "il y a", "avec", "sans", "mon",
+        "ma", "le", "la", "un", "une", "pas de", "comme", "regarde", "écoute", "ich habe", "ich will", "ich mag",
+        "hast du", "das ist", "mit", "ohne", "mein", "der", "die", "quiero", "tengo", "me gusta", "es", "con",
+        "mi", "el", "bir", "bu", "benim", "çok güzel", "izledim", "istiyorum"
+      ],
+      "says": [
+        "il m'a dit", "elle m'a dit", "il dit", "j'ai dit", "elle a écrit", "er hat gesagt", "sie sagt",
+        "er schreibt", "me dijo", "ella dice", "yo le dije", "dedi ki", "bana yazdı", "dia bilang", "kata dia"
+      ],
+      "after": [
+        "c'est bon", "est trop bien", "svp", "demain", "ist gut", "bitte", "morgen", "por favor", "mañana",
+        "es bueno", "çok güzel", "var mı", "yok"
+      ],
+      "aside": [
+        "mdr", "ouais", "non", "oui", "bah", "mais", "ja", "nein", "aber", "doch", "sí", "pero", "evet", "hayır",
+        "ama", "wallah", "ptn"
+      ]
+    }
+  },
+  "things": [
+    "free fire", "pubg", "call of duty", "minecraft", "roblox", "fortnite", "valorant", "gta 5",
+    "league of legends", "genshin impact", "clash royale", "brawl stars", "among us", "fifa 23", "e football",
+    "god of war", "elden ring", "resident evil", "red dead redemption", "the last of us", "one piece", "naruto",
+    "attack on titan", "death note", "black clover", "demon slayer", "game of thrones", "breaking bad",
+    "stranger things", "the vampire diaries", "prison break", "peaky blinders", "squid game", "the office",
+    "friends", "harry potter", "lord of the rings", "star wars", "fast and furious", "john wick", "joker",
+    "inception", "titanic", "spider man", "backup code", "boost server", "nitro", "discord nitro", "share screen",
+    "voice chat", "admin role", "staff", "mod", "owner", "vip", "google play", "app store", "play store",
+    "apple pay", "visa card", "gift card", "iphone 13", "samsung s22", "airpods pro", "power bank", "laptop",
+    "gaming pc", "graphics card", "ps5", "xbox", "macbook air", "windows 11", "photoshop", "canva", "chat gpt",
+    "spotify premium", "netflix", "youtube premium", "tik tok", "snapchat", "instagram", "whatsapp web",
+    "zoom meeting", "google meet", "teams", "driving license", "full stack developer", "front end",
+    "machine learning", "data science", "final exam", "midterm", "quiz", "deadline", "presentation", "cv",
+    "internship", "part time job", "gym membership", "protein powder", "leg day", "keto diet", "ice coffee",
+    "iced latte", "spanish latte", "cold brew", "cheesecake", "brownies", "sushi", "burger king", "pizza hut",
+    "mcdonalds", "starbucks", "dress code", "skin care", "sunscreen", "makeup artist", "outfit", "sneakers",
+    "birthday party", "baby shower", "black friday", "summer camp", "road trip", "boarding pass", "check in",
+    "late check out"
+  ],
+  "said": {
+    "ltr": [
+      "i don't care", "i have no idea", "she's mine", "he is so rude", "it's what it is", "we can go now",
+      "you are fine", "i'm just tired", "this is so good", "i love it", "that's not fair", "i can't sleep",
+      "let me sleep", "nobody cares", "what are you doing", "how are you doing", "who did this", "i did nothing",
+      "don't say that", "it doesn't matter", "it was a joke", "we will see", "see you soon", "see you tomorrow",
+      "i am good", "come here", "leave me alone", "stop it", "give me a minute", "i'll be there", "he don't care",
+      "why are you like this", "where are you", "you know what i mean", "i was asleep", "can we talk",
+      "i need help", "i miss you", "you look great", "this is fact", "they are the same", "people aren't the same",
+      "i swear i didn't know", "it hurts so much", "are you ok", "i'm blushing", "i told you so",
+      "you are the best", "good for you", "i wanna go home"
+    ],
+    "rtl": [
+      "ما بعرف", "مش عارف", "انا تعبان", "وينك", "بدي انام", "ما فهمت شي", "راح نروح الحين", "هو قالي هيك",
+      "ما دخلني", "خلص الموضوع", "تعال عندي", "شو صار", "انا بالبيت", "مو مشكلتي", "ايش تسوي", "اشتقتلك",
+      "انت وين", "ما عندي وقت", "لا تزعل", "بكرا نحكي", "انا جاي", "من قال لك", "لا تصدقه", "رح نتأخر", "مش مهم",
+      "אני לא יודע", "אני עייף", "איפה אתה", "לא אכפת לי", "מה קרה", "אני בדרך", "בוא הביתה", "זה לא פייר",
+      "נדבר מחר", "אל תדאג", "לא הבנתי", "نمیدونم", "کجایی", "خسته ام", "من خونه ام", "چی شده", "نمیتونم بیام",
+      "بیا اینجا", "فردا حرف میزنیم", "مجھے نہیں پتا", "تم کہاں ہو", "میں تھک گیا ہوں", "کیا ہوا",
+      "کل بات کرتے ہیں"
+    ]
+  }
+}
