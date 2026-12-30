@@ -3715,3 +3715,6 @@ mod register_again_tests {
         assert_eq!(holder(&a), Some([2; 32]));
     }
 }
+
+#[cfg(test)]
+mod open_faults_tests;
