@@ -16,6 +16,8 @@ struct Seen {
     /// The most under way at once, and whether one infohash was so twice.
     most: usize,
     twice: bool,
+    /// So many of the next never end.
+    stuck: usize,
     done: Vec<([u8; 20], Instant)>,
 }
 
@@ -30,11 +32,17 @@ impl DhtApi for Slow {
         None
     }
     async fn announce(&self, ih: [u8; 20], _: Option<u16>) -> Result<(), crate::NetError> {
-        {
+        let stuck = {
             let mut s = self.seen.lock().unwrap();
             s.twice |= s.under_way.contains(&ih);
             s.under_way.push(ih);
             s.most = s.most.max(s.under_way.len());
+            let stuck = s.stuck > 0;
+            s.stuck = s.stuck.saturating_sub(1);
+            stuck
+        };
+        if stuck {
+            std::future::pending::<()>().await;
         }
         tokio::time::sleep(self.takes).await;
         let mut s = self.seen.lock().unwrap();
@@ -221,4 +229,18 @@ async fn what_is_gone_before_its_turn_is_not_announced() {
     drop(a);
     tokio::time::sleep(Duration::from_secs(600)).await;
     assert_eq!(dht.seen.lock().unwrap().done.len(), n + 16);
+}
+
+/// An announcement that never ends gives its place up, and doesn't keep the next round from beginning.
+#[tokio::test(start_paused = true)]
+async fn one_that_never_ends_holds_nothing_up() {
+    let (mut a, dht, _keep) = anchor(3);
+    dht.seen.lock().unwrap().stuck = 16;
+    let v = tags(1, 64);
+    register(&mut a, 1, &v);
+    run(&mut a, RELAY_ANNOUNCE.as_secs() - 1).await;
+    assert_eq!(dht.seen.lock().unwrap().done.len(), 48);
+    let round = Instant::now();
+    run(&mut a, 16 * 60).await;
+    assert!(dht.all_found(&v, round).is_some());
 }

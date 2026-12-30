@@ -27,6 +27,9 @@ const REPEAT_EVERY: u8 = 4;
 /// once at its beginning, so that a small round needs no spreading.
 const SPREAD: Duration = Duration::from_secs(15 * 60);
 const SPREAD_FIRST: usize = 4;
+/// Longer than any announcement took (15.7 s): one that never ends would keep its place, and the next
+/// round from beginning.
+const GIVEN_UP: Duration = Duration::from_secs(60);
 
 type Ih = [u8; 20];
 
@@ -152,7 +155,7 @@ impl Announcer {
                         };
                         (ih, q.port)
                     };
-                    let _ = dht.announce(ih, port).await;
+                    let _ = tokio::time::timeout(GIVEN_UP, dht.announce(ih, port)).await;
                     let mut q = lock(&q);
                     q.under_way.retain(|x| *x != ih);
                     q.round.remove(&ih);
