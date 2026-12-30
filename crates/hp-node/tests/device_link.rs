@@ -338,7 +338,7 @@ fn join_by(a: &mut Node, n: &mut Node, code: Secret) -> Duration {
     n.tx.send(Command::JoinWithCode { code, label: "phone".into() });
     let digits = n.wait(60, "digits on N", |e| if let Event::LinkDigits { digits } = e { Some(*digits) } else { None });
     let took = t.elapsed();
-    a.tx.send(Command::ConfirmLink { digits, copy_history: true, auth: hp_node::api::Secret::new("any".into()) });
+    a.tx.send(Command::ConfirmLink { digits, copy_history: true, auth: hp_node::api::Secret::new(PASSPHRASE.into()) });
     n.wait(60, "the account on N", |e| matches!(e, Event::LinkAccount { .. }).then_some(()));
     n.tx.send(Command::ConfirmJoin { accept: true });
     n.wait(60, "history on N", |e| matches!(e, Event::HistoryCopied { complete: true, .. }).then_some(()));
@@ -400,6 +400,10 @@ fn another_device_at_the_first_address_does_not_end_the_link() {
     assert!(took < Duration::from_secs(13), "{took:?}");
 }
 
+/// The passphrase of the devices of [`as_the_app`], whose vault asks for it: also for a link
+/// (`ConfirmLink`, M5a §3.5).
+const PASSPHRASE: &str = "a passphrase";
+
 /// A node as the app starts it (`hp_api::start`): `Config::new`'s own settings, so it listens on
 /// every address, uses the interfaces the PC has, finds others by mDNS and changes its LAN identity on
 /// time; and the passphrase vault. Only the port, the peers and the internet stay unset, as there.
@@ -408,7 +412,7 @@ fn as_the_app(name: &str) -> Node {
     let _ = std::fs::remove_dir_all(&dir);
     let plat = Platform {
         vault: Box::new(hp_platform::PassphraseVault),
-        auth: Box::new(hp_platform::FixedAuth::new("a passphrase")),
+        auth: Box::new(hp_platform::FixedAuth::new(PASSPHRASE)),
         power: Arc::new(SimulatedPower::full()),
         lan_interfaces: Box::new(DefaultLanInterfaces),
         clock: Arc::new(SystemClock),
