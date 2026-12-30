@@ -339,9 +339,9 @@ impl Reader {
         self.settle(now)
     }
 
-    /// The internet node went: nothing asked is answered.
-    pub fn clear(&mut self) {
-        self.jobs.clear();
+    /// The internet node went: nothing asked is answered. Whose lookups were under way.
+    pub fn clear(&mut self) -> Vec<[u8; 32]> {
+        std::mem::take(&mut self.jobs).into_iter().filter(|j| !j.keys.is_empty()).map(|j| j.account).collect()
     }
 
     /// Every read goes on as far as it can; those that are over end.

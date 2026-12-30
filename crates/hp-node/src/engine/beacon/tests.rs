@@ -27,6 +27,10 @@ pub(in crate::engine) struct Net {
     pub(in crate::engine) reads: BTreeMap<u8, usize>,
     puts: BTreeMap<u8, usize>,
     pub(in crate::engine) asked: BTreeMap<u8, usize>,
+    /// The first key of each read, in order.
+    looked: Vec<[u8; 32]>,
+    /// Lookups under these keys find nothing, though the item is there.
+    lost: BTreeSet<[u8; 32]>,
 }
 
 pub(in crate::engine) fn anchor(who: u8) -> Anchor {
@@ -38,7 +42,8 @@ impl Net {
         match c {
             NetCmd::ReadBeacon { ask, keys } => {
                 *self.reads.entry(who).or_default() += keys.len();
-                let found = keys.iter().enumerate().filter_map(|(at, k)| self.items.get(k).map(|(seq, v)| NetEvent::BeaconItem { ask, at, seq: *seq, value: Sealed(v.clone()) }));
+                self.looked.extend(keys.first());
+                let found = keys.iter().enumerate().filter(|(_, k)| !self.lost.contains(*k)).filter_map(|(at, k)| self.items.get(k).map(|(seq, v)| NetEvent::BeaconItem { ask, at, seq: *seq, value: Sealed(v.clone()) }));
                 found.chain([NetEvent::BeaconEnd { ask }]).collect()
             }
             NetCmd::PutBeacon(i) => {
@@ -373,34 +378,42 @@ fn a_message_without_a_link_has_the_contact_read() {
     assert_eq!(live.beacon_wanted(t + RACE_MS), none);
 }
 
+/// `n` contacts of E without a manifest, in the backup's order.
+fn strangers(live: &mut Live, n: u8) -> Vec<[u8; 32]> {
+    let mut rng = TestRng::seeded(9);
+    let order: Vec<[u8; 32]> = (0..n).map(|i| [200 - i; 32]).collect();
+    for a in &order {
+        let set = hp_identity::aks::generate(3, 1, 1, false, 0, &mut rng).set;
+        account::add_contact(&mut live.store, a, "C", &set, 1, &mut rng).unwrap();
+    }
+    order
+}
+
 /// The pull after a restore: in the backup's order, `REINTRO_PARALLEL` at a time. On a metered
 /// network the others wait until their chat is opened or the network is free. A start goes on with
 /// what was never read.
 #[test]
 fn the_pull_goes_in_order_and_waits_on_a_metered_network() {
     let (mut p, _, _) = posting("bc-pull", 651);
+    let now = p.clock.now_ms();
     let live = p.e.live();
-    let mut rng = TestRng::seeded(9);
-    let order: Vec<[u8; 32]> = (0..50u8).map(|i| [200 - i; 32]).collect();
-    for a in &order {
-        let set = hp_identity::aks::generate(3, 1, 1, false, 0, &mut rng).set;
-        account::add_contact(&mut live.store, a, "C", &set, 1, &mut rng).unwrap();
-    }
-    live.pull_contacts(order.iter().copied(), true);
+    let order = strangers(live, 50);
+    live.pull_contacts(order.iter().copied(), true, now);
     let b = &mut live.beacon;
     assert_eq!((b.queue.iter().copied().collect::<Vec<_>>(), b.later.iter().copied().collect::<Vec<_>>()), (order[..32].to_vec(), order[32..].to_vec()));
     b.opened(&order[35]);
     b.opened(&order[3]);
     assert_eq!((b.queue.front(), b.queue.len(), b.later.len()), (Some(&order[35]), 33, 17));
-    // a start: what was read before it, found or not, is not read again
+    // a start: what was never read goes on, and what was read before it and not found has its time
     *b = State::default();
-    let now = p.clock.now_ms();
     let live = p.e.live();
     for a in &order[..10] {
         beacon_store::note_read(&mut live.store, a, None, now).unwrap();
     }
-    live.resume_pull(false);
+    live.resume_pull(false, now);
     assert_eq!(live.beacon.queue.iter().copied().collect::<Vec<_>>(), order[10..]);
+    let again: BTreeSet<_> = live.beacon.again.iter().map(|(a, x)| (x.place, *a, x.due)).collect();
+    assert_eq!(again.into_iter().collect::<Vec<_>>(), (0..10).map(|i| (i, order[i], now + AGAIN_MS)).collect::<Vec<_>>());
     // 32 at a time
     let asks = p.e.e.beacon_work(true, now);
     let mk = p.m.key().0;
@@ -430,4 +443,147 @@ fn an_object_that_a_notice_names_is_taken() {
     net.step(M, &mut p.m, t);
     assert_eq!(manifest(&mut p.m, &ek.0).unwrap().version, o.manifest_version);
     assert_eq!(net.asked[&M], usize::from(o.sealed.object.piece_count), "nobody else is asked of");
+}
+
+/// Whom E read in `net` since the last call, in order: of `all`, by this epoch's key.
+fn whom(net: &mut Net, live: &Live, all: &[[u8; 32]], now: u64) -> Vec<[u8; 32]> {
+    let by: BTreeMap<[u8; 32], [u8; 32]> = all.iter().map(|a| (live.contact_request(a, now).unwrap().keys[0].lookup, *a)).collect();
+    std::mem::take(&mut net.looked).iter().filter_map(|k| by.get(k).copied()).collect()
+}
+
+/// A contact that was not found is read again until it is: after 10 s, then every 30 s while the pull goes
+/// on, then after 5 min, 15 min and every hour, over a restart too. One whose beacon the DHT gives only later
+/// is found so, and not looked for after that. Nobody writes anything here.
+#[test]
+fn a_contact_that_was_not_found_is_read_again_until_it_is() {
+    let (mut p, _, t) = posting("bc-again", 671);
+    let mk = p.m.key().0;
+    let mut net = Net::default();
+    let t = net.at(&p.clock, t.next_multiple_of(ms(PRESENCE_EPOCH)));
+    net.join(M, &mut p.m, t);
+    net.join(E, &mut p.e, t);
+    p.unlink(7);
+    let live = p.e.live();
+    let mut order = strangers(live, 40);
+    order.insert(35, mk);
+    live.store.conn().execute("DELETE FROM manifest WHERE account_id = ?1", [&mk[..]]).unwrap();
+    net.lost = live.contact_request(&mk, t).unwrap().keys.iter().map(|k| k.lookup).collect();
+    live.beacon.restored(order.iter().copied());
+    net.looked.clear();
+    let step = |net: &mut Net, p: &mut Pair, t: u64| {
+        net.at(&p.clock, t);
+        net.step(E, &mut p.e, t);
+        whom(net, p.e.live(), &order, t)
+    };
+    let t = t + LOOK_MS;
+    assert_eq!(step(&mut net, &mut p, t), order, "each once, in the backup's order");
+    assert!(!p.e.live().beacon.pulling(&order), "so the notices go, to those that are off");
+    let mut at = t + AGAIN_FIRST_MS;
+    assert_eq!(step(&mut net, &mut p, at - 1), [[0; 32]; 0]);
+    assert_eq!(step(&mut net, &mut p, at), order, "and again, in that order");
+    assert!(manifest(&mut p.e, &mk).is_none(), "control: M was lost twice");
+    // now the DHT has it
+    net.lost.clear();
+    assert_eq!(step(&mut net, &mut p, at + AGAIN_MS - 1), [[0; 32]; 0]);
+    at += AGAIN_MS;
+    assert_eq!(step(&mut net, &mut p, at), order);
+    assert!(manifest(&mut p.e, &mk).is_some());
+    let rest: Vec<_> = order.iter().copied().filter(|a| *a != mk).collect();
+    // to the end of the pull, and from then on more and more rarely
+    while at + AGAIN_MS < t + RESTORE_SEARCH_MS {
+        at += AGAIN_MS;
+        assert_eq!(step(&mut net, &mut p, at), rest);
+    }
+    at += AGAIN_MS;
+    assert_eq!(step(&mut net, &mut p, at), rest, "the last one that was due in the pull");
+    for wait in [5 * MIN, 15 * MIN, HOUR, HOUR] {
+        assert_eq!(step(&mut net, &mut p, at + wait - 1), [[0; 32]; 0], "before {wait} ms");
+        at += wait;
+        assert_eq!(step(&mut net, &mut p, at), rest, "after {wait} ms");
+    }
+    // a restart soon after
+    p.e.e.live = None;
+    p.e.e.open_existing().unwrap();
+    at += MIN;
+    net.join(E, &mut p.e, at);
+    assert_eq!(step(&mut net, &mut p, at + 4 * MIN - 1), [[0; 32]; 0]);
+    assert_eq!(step(&mut net, &mut p, at + 4 * MIN), rest);
+}
+
+/// Who goes first: of those that were not found and are due, the most active before those that were not
+/// read yet, the others after them. On a metered network only the most active, and whose chat is opened.
+#[test]
+fn the_most_active_contacts_are_read_again_before_the_others() {
+    let mut b = State::default();
+    let id = |i: usize| [i as u8; 32];
+    b.pull_ms = Some(1_000);
+    for i in 0..60 {
+        b.places.insert(id(i), i);
+    }
+    b.queue = (50..53).map(id).collect();
+    for i in [40, 3, 33, 31, 7] {
+        b.missed(id(i), 1_000);
+    }
+    b.missed(id(1), 2_000);
+    let mut take = |now: u64, metered: bool| {
+        let mut c = Vec::new();
+        while let Some((a, _)) = b.next_read(now, metered) {
+            c.push(usize::from(a[0]));
+            b.again.remove(&a);
+        }
+        c
+    };
+    assert_eq!(take(1_000 + AGAIN_FIRST_MS - 1, true), [50, 51, 52], "nobody is due");
+    assert_eq!(take(1_000 + AGAIN_FIRST_MS, true), [3, 7, 31], "the others only without a meter");
+    let mut b = State { pull_ms: Some(1_000), places: (0..60).map(|i| (id(i), i)).collect(), queue: (50..53).map(id).collect(), ..State::default() };
+    for i in [40, 3, 33, 31, 7] {
+        b.missed(id(i), 1_000);
+    }
+    b.opened(&id(40));
+    let mut go = Vec::new();
+    while let Some((a, missed)) = b.next_read(1_000 + AGAIN_FIRST_MS, true) {
+        go.push((usize::from(a[0]), missed));
+        b.again.remove(&a);
+    }
+    assert_eq!(go, [(3, true), (7, true), (31, true), (50, false), (51, false), (52, false), (40, true)]);
+    assert_eq!(b.next_read(1_000 + AGAIN_FIRST_MS, false), Some((id(33), true)));
+}
+
+/// A read that something asked for, as a claim to be the contact, does not put off the one that is due.
+#[test]
+fn a_read_that_was_asked_for_leaves_the_next_one_its_time() {
+    let mut b = State::default();
+    let a = [7; 32];
+    b.missed(a, 1_000);
+    let due = 1_000 + AGAIN_LATER_MS[0];
+    assert_eq!((b.again[&a].due, b.next_read(due - 1, false)), (due, None));
+    for t in [60_000, 180_000, due - 1] {
+        b.want(a, true);
+        assert_eq!(b.next_read(t, false), Some((a, false)));
+        b.missed(a, t);
+        assert_eq!((b.again[&a].read_ms, b.again[&a].due), (t, due));
+    }
+    assert_eq!(b.next_read(due, false), Some((a, true)));
+    b.missed(a, due);
+    assert_eq!(b.again[&a].due, due + AGAIN_LATER_MS[1], "and the one after it, as if nobody had asked");
+}
+
+/// The internet node starts anew while contacts are read: their reads are over without an answer, and they
+/// are read again at once.
+#[test]
+fn a_new_internet_node_loses_no_read() {
+    let (mut p, _, _) = posting("bc-new-node", 681);
+    let now = p.clock.now_ms();
+    let live = p.e.live();
+    let order = strangers(live, 40);
+    live.pull_contacts(order.iter().copied(), false, now);
+    live.beacon.resumed = true;
+    let asks = p.e.e.beacon_work(true, now);
+    assert!(asks.iter().any(|c| matches!(c, NetCmd::ReadBeacon { .. })));
+    let b = &mut p.e.live().beacon;
+    assert!(b.reader.busy(&order[0]) && b.queue.len() < 40);
+    b.new_node();
+    let own = p.e.key().0;
+    let queue: Vec<_> = p.e.live().beacon.queue.iter().copied().filter(|a| *a != own).collect();
+    assert_eq!(queue, order);
 }
