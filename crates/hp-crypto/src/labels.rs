@@ -193,6 +193,8 @@ pub const GROUP_HINT: Label = Label("hushpeer/v1/group/hint");
 pub const GROUP_ACK: Label = Label("hushpeer/v1/group/ack");
 /// `cut_id = derive_key(label, salt ‖ account_id ‖ device_id)[..8]` in a cut-off.
 pub const GROUP_CUT: Label = Label("hushpeer/v1/group/cut");
+/// The key that covers by which copy of a link somebody came (spec §9.1).
+pub const GROUP_CAME: Label = Label("hushpeer/v1/group/came-by");
 /// An operation's hash.
 pub const GROUP_OP: Label = Label("hushpeer/v1/group/op");
 /// The hash of a device's key for operations, and of a join key.
@@ -306,6 +308,7 @@ pub const ALL: &[Label] = &[
     GROUP_HINT,
     GROUP_ACK,
     GROUP_CUT,
+    GROUP_CAME,
     GROUP_OP,
     GROUP_OP_KEY,
     GROUP_JOIN_KEY,

@@ -211,6 +211,14 @@ pub fn cut_id(salt: &[u8; 8], account_id: &[u8; 32], device_id: &[u8; 16]) -> [u
     open(&labels::GROUP_CUT, &[salt, account_id, device_id])
 }
 
+/// `came_by` in an `Add` by a link: the copy's 4 plain bytes, covered so that only whoever has the
+/// link's key secret, so an admin, can say which copy it was. The same function takes the cover off.
+pub fn came_by(key_secret: &SecretBytes<32>, account_id: &[u8; 32], copy: &[u8; 4]) -> [u8; 4] {
+    let k = secret::<32>(&labels::GROUP_CAME, &[key_secret.expose_secret()]);
+    let cover: [u8; 4] = first(&keyed_hash(&k, account_id));
+    core::array::from_fn(|i| copy[i] ^ cover[i])
+}
+
 /// `log`, over the heads in ascending order.
 pub fn log_tag(group_id: &[u8; 32], heads: &[[u8; 32]]) -> [u8; 8] {
     let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + heads.len());
@@ -317,6 +325,16 @@ mod tests {
         assert_ne!(place(&e, &[1; 32], &[3; 16]), place(&e, &[2; 32], &[3; 16]));
         assert_ne!(ack_key(&s(1), &[7; 32], &[1; 32], &[3; 16]).expose_secret(), ack_key(&s(1), &[7; 32], &[2; 32], &[3; 16]).expose_secret());
         assert_ne!(cut_id(&[0; 8], &[1; 32], &[3; 16]), cut_id(&[0; 8], &[2; 32], &[3; 16]));
+    }
+
+    /// Two who came by one copy look unlike each other, and an admin gets the copy back.
+    #[test]
+    fn which_copy_somebody_came_by_is_for_admins() {
+        let (k, copy) = (s(1), [9, 8, 7, 6]);
+        let (a, b) = (came_by(&k, &[1; 32], &copy), came_by(&k, &[2; 32], &copy));
+        assert_ne!(a, b);
+        assert_eq!((came_by(&k, &[1; 32], &a), came_by(&k, &[2; 32], &b)), (copy, copy));
+        assert_ne!(came_by(&s(2), &[1; 32], &a), copy);
     }
 
     #[test]

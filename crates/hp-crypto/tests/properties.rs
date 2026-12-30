@@ -540,6 +540,8 @@ fn golden_group() {
     l.push(("log_tag".into(), log.to_vec()));
     l.push(("state_tag".into(), state_tag(&log, &[0x61; 8]).to_vec()));
     l.push(("state_hash".into(), state_hash(b"the bytes of S").to_vec()));
+    // a link's key secret 0x37, 32 times, and the copy's 4 bytes
+    l.push(("came_by".into(), came_by(&s(0x37), &account, &[0x71, 0x72, 0x73, 0x74]).to_vec()));
     golden("group", &l);
 }
 

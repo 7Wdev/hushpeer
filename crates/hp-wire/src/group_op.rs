@@ -272,7 +272,9 @@ pub enum OpBody {
     Devices(Devices),
     /// The hashes of the new secret, and of the new door key if that changes, too.
     RotateSecret { secret_hash: [u8; 32], door_key_hash: Option<[u8; 32]> },
-    /// A link by which others can join (spec §9.1). `approval`: an admin lets each one in.
+    /// A link by which others can join (spec §9.1). `approval`: an admin lets each one in. `max_uses` 0
+    /// is without limit, `expiry_min` 0 without end, and else minutes from the operation's `at_ms`.
+    /// `joins_per_hour` is 1 at least.
     CreateLink { link_id: [u8; 8], approval: bool, max_uses: u16, expiry_min: u32, joins_per_hour: u8 },
     RevokeLink { link_id: [u8; 8] },
     /// "Open now": the door of the link's public copies (spec §9.2).
@@ -312,6 +314,8 @@ const PROFILE_NAME: u8 = 1;
 const PROFILE_DESCRIPTION: u8 = 2;
 const PROFILE_PICTURE: u8 = 4;
 const DEVICES_JOIN: u8 = 1;
+const APPROVAL_REQUIRED: u8 = 1;
+const APPROVAL_NONE: u8 = 2;
 
 pub(crate) fn ascending<'a, const N: usize>(ids: impl Iterator<Item = &'a [u8; N]>, field: Field, at: usize, stride: usize) -> Result<()> {
     let mut prev: Option<&[u8; N]> = None;
@@ -556,8 +560,11 @@ impl OpBody {
                 v.extend_from_slice(&door_key_hash.unwrap_or_default());
             }
             Self::CreateLink { link_id, approval, max_uses, expiry_min, joins_per_hour } => {
+                if *joins_per_hour == 0 {
+                    return Err(oor(Field::GroupValue, v.len() + 15));
+                }
                 v.extend_from_slice(link_id);
-                v.push(u8::from(*approval));
+                v.push(if *approval { APPROVAL_REQUIRED } else { APPROVAL_NONE });
                 v.extend_from_slice(&max_uses.to_be_bytes());
                 v.extend_from_slice(&expiry_min.to_be_bytes());
                 v.push(*joins_per_hour);
@@ -655,7 +662,20 @@ impl OpBody {
                 let (secret_hash, door) = (*r.array()?, *r.array()?);
                 Self::RotateSecret { secret_hash, door_key_hash: (door != [0; 32]).then_some(door) }
             }
-            CREATE_LINK => Self::CreateLink { link_id: *r.array()?, approval: flag(r)?, max_uses: r.u16()?, expiry_min: r.u32()?, joins_per_hour: r.u8()? },
+            CREATE_LINK => {
+                let link_id = *r.array()?;
+                let at = r.offset();
+                let approval = match r.u8()? {
+                    APPROVAL_REQUIRED => true,
+                    APPROVAL_NONE => false,
+                    _ => return Err(oor(Field::GroupValue, at)),
+                };
+                let (max_uses, expiry_min, joins_per_hour) = (r.u16()?, r.u32()?, r.u8()?);
+                if joins_per_hour == 0 {
+                    return Err(oor(Field::GroupValue, at + 7));
+                }
+                Self::CreateLink { link_id, approval, max_uses, expiry_min, joins_per_hour }
+            }
             REVOKE_LINK => Self::RevokeLink { link_id: *r.array()? },
             OPEN_DOOR => Self::OpenDoor { link_id: *r.array()? },
             _ => return Err(oor(Field::GroupOp, at)),

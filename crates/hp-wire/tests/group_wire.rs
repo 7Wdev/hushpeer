@@ -835,9 +835,16 @@ fn a_devices_list_is_checked_as_a_manifests() {
 }
 
 #[test]
-fn a_links_approval_is_yes_or_no() {
-    let v = core(OpBody::CreateLink { link_id: pat(0x88), approval: true, max_uses: 1, expiry_min: 1, joins_per_hour: 1 }).encode().unwrap();
-    assert_eq!(kind(OpCore::decode(&with(&v, 102 + 64 + 8, 2))), oor(Field::GroupValue));
+fn a_link_says_who_lets_in_and_how_many_an_hour() {
+    let link = |joins_per_hour| core(OpBody::CreateLink { link_id: pat(0x88), approval: true, max_uses: 1, expiry_min: 1, joins_per_hour });
+    let v = link(1).encode().unwrap();
+    let b = 102 + 64;
+    for approval in [0, 3] {
+        assert_eq!(kind(OpCore::decode(&with(&v, b + 8, approval))), oor(Field::GroupValue));
+    }
+    assert_eq!(refused(link(0)), oor(Field::GroupValue));
+    let e = OpCore::decode(&with(&v, b + 15, 0)).unwrap_err();
+    assert_eq!((e.kind, e.offset), (oor(Field::GroupValue), b + 15));
 }
 
 /// Power goes to keys that are named: one at least, in order, none twice.
