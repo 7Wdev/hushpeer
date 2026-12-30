@@ -1,5 +1,6 @@
-"""Attacks on the transfers of 6.3, with the rules of reigns.py.   python transfers.py two|pair|self FIRST RUNS
-   two: one account accepts two offers on two devices.  pair: two owners of before slip in a second offer.  self: withdrawals."""
+"""Attacks on the transfers of 6.3, with the rules of reigns.py.   python transfers.py two|pair|self|again FIRST RUNS
+   two: one account accepts two offers on two devices.  pair: two owners of before slip in a second offer.  self: withdrawals.  again: honest groups that
+   change hands 1 to 9 times; who owns them and who is muted is known without the rules."""
 import sys
 import random, reigns as R
 mode,first,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3])
@@ -70,3 +71,18 @@ if mode=='two':       # many offers, few names, so that one account accepts two 
                 diff+=1
                 if M.state()!=st: bad.append(('order',s))
     print(first,N,'one account started a reign twice:',both,'solutions tried',one,'orders with the same owners',diff,'bad',len(bad),bad[:3])
+if mode=='again':
+    done=bad=0; ex=[]
+    for s in range(first,first+N):
+        g=random.Random(s); n=1+s%9; ops,h=R.base("D","E","X","Y"); ops=set(ops); own,tip=("O",h); mute={}; late=None
+        for _ in range(n):
+            to=g.choice([p for p in "ODE" if p!=own]); t=R.Op(own,1,"offer",to,None,[tip]); ops.add(t)
+            if g.random()<.6: late=R.Op(own,2,g.choice(["remove","mute","unmute"]),g.choice("XY"),None,[g.choice([tip,t])]); ops.add(late)      # the owner's other device, too late
+            tip=R.Op(to,1,"accept",t,None,[t]); ops.add(tip); own=to
+            if g.random()<.7:
+                k,x=g.choice(["mute","unmute"]),g.choice("XY"); tip=R.Op(own,1,k,x,None,[tip]+([late] if late else [])); ops.add(tip); mute[x]=k=="mute"
+        want={x:(R.ADMIN,False) for x in "ODE"}; seen_={own}|{o.by for o in ops if o.kind=="offer"}
+        want={x:(R.OWNER if x==own else R.ADMIN if x in seen_ or x=="O" else R.MEMBER,False) for x in "ODE"}|{x:(R.MEMBER,mute.get(x,False)) for x in "XY"}
+        st=R.Log(ops).state(); done+=1
+        if st[0]!=own or dict(st[1])!=want: bad+=1; ex.append((s,n))
+    print(first,N,'honest groups that changed hands 1 to 9 times:',done,'wrong',bad,ex[:4])

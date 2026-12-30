@@ -26,14 +26,14 @@ class Log(R.Log):
             t, eff = s.closure(o.by, base); return o.k in t.get(o.dev, ()) and not any(e.v == o.dev and e in o.anc for e in eff)
         while True:
             i = len(s.reigns) - 1; now = s.reigns[-1][0]
-            of = [a for a in acc if a.t.by == now and s.sees(a.t, i) and not any(a in (st or ()) for st in s.starts) and good(a.t, s.rkeys[i]) and good(a, s.lists([a.t]))]
+            of = [a for a in acc if a.t.by == now and s.sees(a.t, i) and good(a.t, s.rkeys[i]) and good(a, s.lists([a.t]))]
             if not of: break
             keys = s.lists([of[0].t])                                    # the first that came says who, and whose keys
             nxt = {a for a in of if a.by == of[0].by and (ORCH or good(a, keys))}
             if ORCH: keys = s.lists([a.t for a in nxt])
             if nxt and now == of[0].by: nxt = {a for a in nxt if a.t is of[0].t}
-            if i: s.starts[i] = {x for x in s.starts[i] if any(x in a.t.anc for a in nxt)}
             s.reigns.append((of[0].by, now)); s.starts.append(nxt); s.rkeys.append(keys)
+        for i in range(len(s.reigns) - 2, 0, -1): s.starts[i] = {x for x in s.starts[i] if any(x in a.t.anc for a in s.starts[i + 1])}      # from the last reign to the first: what the end hasn't seen is no start any more
         s.ends = [{a.t for a in st} if st else set() for st in s.starts[1:]] + [set()]
         s.reign = {o: max(i for i in range(len(s.reigns)) if s.sees(o, i)) for o in s.ops}
         s.by_t = {}
@@ -137,6 +137,12 @@ def cases():
     T("O gave the group to D. Later O offers it to 'D' again, dated back, with keys of O's own, and accepts as D", ops | {t, a, t2, a2, x}, lambda r, L: "M" in r and r["D"] == "owner", [*sorted(ops, key=lambda o: o.id), t, a, t2, a2, x])
     T("... where that came first, the two apps have different keys for D, and S shows it", ops | {t, a, t2, a2}, lambda r, L: L.keys() != Log(ops | {t, a, t2, a2}).keys(), [*sorted(ops, key=lambda o: o.id), t2, a2, t, a])
     T("... until a session says whose they are", ops | {t, a, t2, a2, x}, lambda r, L: "M" in r and L.keys()["D"] == Log(ops | {t, a, t2, a2}).keys()["D"], [*sorted(ops, key=lambda o: o.id), t2, a2, x, t, a], said=[("D", 1), ("D", 2)])
+    # the group changes hands again and again
+    ops, h, j = start("D", "E", "M"); g = set(ops); tip, own, first = h, "O", None
+    for to in "DEODEO":
+        t = op(own, 1, "offer", to, parents=[tip]); tip = op(to, 1, "accept", t, parents=[t]); own = to; g |= {t, tip}; first = first or tip
+    t2 = op("O", 2, "offer", "D", parents=[h], names={1: "D1~", 2: "D2~"}); a2 = fake("D", 1, "accept", t2, parents=[t2]); x = fake("D", 1, "remove", "M", parents=[a2]); arr = [*sorted(g, key=lambda o: o.id), t2, a2, x]
+    T("changed hands six times: the last one is the owner", g, lambda r, L: r["O"] == "owner" and len(L.reigns) == 7); T("... and the second offer with false keys, dated back, does nothing", g | {t2, a2, x}, lambda r, L: r["O"] == "owner" and "M" in r, arr)
     # an admin names keys of their own for somebody else
     ops, h, j = start("B", "X", "M", admins="B"); f = op("B", 1, "role", "X", ADMIN, [h], names={1: "X1~"}); p = op("O", 1, "role", "X", ADMIN, [h]); x = fake("X", 1, "remove", "M", parents=[f]); arr = [*sorted(ops, key=lambda o: o.id)]
     T("an admin promotes X with a key of their own and acts as X (they could have added somebody)", ops | {f, x}, lambda r, L: "M" not in r, arr + [f, x])

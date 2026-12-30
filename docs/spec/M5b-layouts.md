@@ -164,11 +164,11 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 | 1 | `Create` | `nonce (16) ‖ who_may_write (1) ‖ who_may_add (1) ‖ timer_s (4) ‖ name (1 + 1..=64 B of UTF-8) ‖ description (2 + 0..=512) ‖ has_picture (1) [‖ ObjectRef ‖ anchors]` |
 | 2 | `Add` | `count (1, 1..=16) ‖ (account (32) ‖ manifest_version (8) ‖ manifest_hash (32) ‖ join_key_hash (32)) × count, accounts ascending ‖ by_link (1) [‖ link_id (8) ‖ came_by (4)]` (spec §9.1). With `by_link` = 1 `count` is 1 |
 | 3 | `Remove` | `account (32) ‖ flags (1) ‖ cutoffs`. Flags: bit 0 "this one keeps coming back" (spec §9.2), bit 1 "had left already" (spec §6.4) |
-| 4 | `Leave` | nothing |
-| 5 | `SetRole` | `account (32) ‖ role (1: 1 member, 2 admin) ‖ keys`. For 2 `keys` names at least one device, for 1 none |
-| 6 | `Mute` | `account (32) ‖ until_ms (8, 0 = without end) ‖ cutoffs` |
-| 7 | `Unmute` | `account (32) ‖ cutoffs`: from which counter each device is heard again |
-| 8 | `SetPolicy` | `fields (1: bit 0 write, bit 1 add; at least one) ‖ who_may_write (1) ‖ who_may_add (1) ‖ salt (8) ‖ count (2) ‖ (cut_id (8) ‖ seq (8)) × count`, ascending, at most 2 000. A field that isn't named is 0. The list is there only if `who_may_write` is named and is 2; else `salt` and `count` are 0 |
+| 4 | `Leave` | `cutoffs` of the author's own devices |
+| 5 | `SetRole` | `account (32) ‖ role (1: 1 member, 2 admin) ‖ keys` or `cutoffs`. For 2 `keys` names at least one device. **For 1 there are `cutoffs` in its place** |
+| 6 | `Mute` | `account (32) ‖ until_ms (8, 0 = without end) ‖ cutoffs`. `until_ms` is for the apps (spec §6.5); no rule uses it |
+| 7 | `Unmute` | `account (32) ‖ cutoffs`: each device is heard again above its counter |
+| 8 | `SetPolicy` | `fields (1: bit 0 write, bit 1 add; at least one) ‖ who_may_write (1) ‖ who_may_add (1) ‖ salt (8) ‖ count (2) ‖ (cut_id (8) ‖ seq (8)) × count`, ascending, at most 2 000. A field that isn't named is 0. The list is there only if `who_may_write` is named: with 2 it closes, with 1 it says above which counter each device is heard again. Else `salt` and `count` are 0 |
 | 9 | `SetProfile` | `fields (1: bit 0 name, 1 description, 2 picture; at least one) ‖` the named ones, as in `Create`; the picture with its `has_picture`, so that it can be taken away |
 | 10 | `SetTimer` | `timer_s (4)`: 0 for off, or 3 600 to 2 419 200, as in M1b's `0x08`. The same in `Create` |
 | 11 | `TransferOwner` | `to (32) ‖ good_until_ms (8) ‖ keys`, at least one device |
@@ -179,7 +179,8 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 
 - **`keys` = `n (1, 0..=8) ‖ (device_id (16) ‖ op_key_hash (32)) × n`,** ascending by device, none twice. What they are for: §4.3.
 - `cutoffs` = `salt (8) ‖ count (1, 0..=40) ‖ (cut_id (8) ‖ seq (8)) × count`, ascending, none twice. **`cut_id = DERIVE(GROUP_CUT, salt ‖ account_id ‖ device_id, 8)`,** and `salt` is drawn anew for each operation (again if two were alike). *A device chooses its own id. With its first 8 bytes in this place, somebody could link a device that is like another member's there, and the group could never be made read-only again (orch).* Who may write or add: 1 all, 2 owner and admins.
-- **`Remove`, `Mute`, `Unmute` and `SetRole` about the author themself are refused by the decoder.**
+- **`cutoffs` always hold the highest `seq` seen.** What each does: spec §6.5.
+- **`Add`, `Remove`, `Mute`, `Unmute` and `SetRole` about the author themself are refused by the decoder,** an `Add` also if it names them among others.
 - `TransferOwner` names the author themself only in a withdrawal (spec §6.6). `good_until_ms` is for the app of the one who is asked, and no rule of §6.3 uses it: by a rule on times an owner of before could choose which offers count.
 
 ### 4.3 Whose key is it?
@@ -219,11 +220,11 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 **Changed: a reign's keys come from the first `Accept` that came, not from every start that is left** (8205264498, sentence 3). *Why:* O has given the group to D. Years later O offers it to "D" once more, dated back, lists keys of O's own, and accepts as D. That `Accept` is by D's account, so it would be a start as well, and O would act as today's owner. Now such an `Accept` is a start only if its key is one that counts for D already. Where it came first, the apps differ in `S` until there's a session with D.
 
 **Tried in a small model** (`key_lists.py`, on top of `reigns.py`)
-- 26 cases, among them each attack of orch's, the reference's and this one: all as they should be.
+- 28 cases, among them each attack of orch's, the reference's and this one, and a group that changes hands six times: all as they should be.
 - 7 051 random honest histories, some with lists that name one device only, some with sessions: the same state as if every key were known.
-- 3 000 of them with up to six operations by a cheat who has no rights today, and signs for the owner, admins and members with made-up keys, lists and join keys, dated back or not: nothing changed.
-- 1 641 in which every set of standing operations was tried: exactly one agrees with itself.
-- With sessions to everybody, no made-up key was left for a device that the account has (3 000). *One for a device that it never had is stopped by the manifest, which the model lacks.*
+- 3 018 of them with up to six operations by a cheat who has no rights today, and signs for the owner, admins and members with made-up keys, lists and join keys, dated back or not: nothing changed.
+- 1 639 in which every set of standing operations was tried: exactly one agrees with itself.
+- With sessions to everybody, no made-up key was left for a device that the account has (3 018). *One for a device that it never had is stopped by the manifest, which the model lacks.*
 - Eight deliberate mistakes are each found, 8205264498's third sentence among them.
 - *Not in it:* a cheat who is an admin or owner today, but for the cases; more than two devices, but for the cases; the limit of 250.
 
@@ -337,7 +338,7 @@ No net message of its own so far (`0x20` to `0x27` stay free). Three things from
 | `grp` | `group_id` | secrets and door keys (sealed), next `seq`, ack root (sealed), own operation key (sealed), flags |
 | `grp_op` | `op_hash` | group, depth, arrival number, bytes before the key, key and signature or null, whether they were checked, whether the key is known |
 | `grp_reign` | group, number | the first `Accept` |
-| `grp_waiting` | `op_hash` | operations whose parents aren't here, at most 256 for each group and 1 MB |
+| `grp_waiting` | `op_hash` | operations whose parents aren't here, at most 256 for each group and 1 MB. Over that, the oldest goes that is in the name of the account with most waiting |
 | `grp_said` | group, account, device | the key that the device has named for itself in a session |
 | `grp_person`, `grp_device` | group, account / device | the state as worked out. *Can be made anew from `grp_op`, `grp_reign` and `grp_said` at any time,* and a test does so |
 | `grp_chain` | group, account, device, gen | own and others' chains (sealed), skipped keys (sealed), who has which own one |

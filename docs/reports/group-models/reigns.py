@@ -24,12 +24,12 @@ class Log:
         s.reigns = [(next(o for o in s.ops if o.kind == "create").by, None)]; s.starts = [None]
         while True:
             i = len(s.reigns) - 1; now = s.reigns[-1][0]
-            of = [a for a in acc if a.t.by == now and s.sees(a.t, i) and not any(a in (st or ()) for st in s.starts)]
+            of = [a for a in acc if a.t.by == now and s.sees(a.t, i)]
             if not of: break
             nxt = {a for a in of if a.by == of[0].by}
             if nxt and now == of[0].by: nxt = {a for a in nxt if a.t is of[0].t}                # withdrawn: each by itself
-            if i: s.starts[i] = {x for x in s.starts[i] if any(x in a.t.anc for a in nxt)}      # what the end hasn't seen is no start any more
             s.reigns.append((of[0].by, now)); s.starts.append(nxt)
+        for i in range(len(s.reigns) - 2, 0, -1): s.starts[i] = {x for x in s.starts[i] if any(x in a.t.anc for a in s.starts[i + 1])}      # from the last reign to the first: what the end hasn't seen is no start any more
         s.ends = [{a.t for a in st} if st else set() for st in s.starts[1:]] + [set()]          # the offers that ended reign i
         s.reign = {o: max(i for i in range(len(s.reigns)) if s.sees(o, i)) for o in s.ops}
         s.dev = [o for o in s.ops if o.kind == "devices"]
@@ -208,6 +208,13 @@ def cases():
     T("orch's circle of two promotions", ops | {z1, z2, p1, p2, Op("P", 1, "remove", "Ra0", parents=[p1]), Op("Q", 1, "open", v=False, parents=[p2])}, lambda r: r["P"] == r["Q"] == "admin")
     ops, h = base("A", admins="A"); adds = [Op("A", 1, "add", f"N{i}", parents=[h]) for i in range(4)]; adds2 = [Op("O", 1, "add", f"P{i}", parents=[h]) for i in range(4)]
     T("more join at once than there's room for (6)", ops | set(adds + adds2), lambda r: len(r) == 6 and r["A"] == "admin", cap=6)
+    # --- the helper on the log: a group that changes hands again and again
+    ops, h = base("D", "E", "X"); g = set(ops); tip = h; own = "O"; late = None
+    for i, to in enumerate("DEODEO"):
+        t, a = give(tip, own, to); g |= {t, a}
+        if i == 0: late = Op("O", 1, "remove", "X", parents=[t]); g.add(late)
+        tip, own = (Op(to, 1, "mute", "X", parents=[a, late]) if i == 2 else a), to; g.add(tip)
+        T(f"changed hands {i + 1} times: {to} is the owner, and what O did after the first offer stays void", set(g), lambda r, to=to: r[to] == "owner" and "X" in r)
     # --- the reference's findings on the second draft (617560ce, its section 5)
     ops, h = base("D", "T"); d = Op("O", 2, "devices", v=1, parents=[h]); t, a = give(d, "O", "T"); T("an offer from a phone that knew it was revoked", ops | {d, t, a}, lambda r: r["O"] == "owner")
     d2 = Op("D", 2, "devices", v=1, parents=[h]); t, a = give(d2, "O", "D"); T("an accept from a phone that knew it was revoked", ops | {d2, t, a}, lambda r: r["O"] == "owner")

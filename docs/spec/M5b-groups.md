@@ -4,6 +4,8 @@
 
 **What is new since the seventh draft (6be4e738)**
 - **Whoever makes somebody an admin or the owner lists that person's keys** (layouts §4.3; §6.2, §6.3 rules 1, 5 and 6). Before, whoever had once added them could act in their name at everybody who had no session with them (orch and the reference, 8205223848 to 8205264498). One sentence of the cure is changed, since a model found a way for an owner of before to act as today's.
+- **Rule 1 says in which order a reign's starts are pruned:** from the last to the first. The models had it the other way round and went wrong after four changes of hands (found while building piece 2). The rule itself was right.
+- **Counters (§6.5):** a list also in `Leave`, in `SetRole` to member and in a `SetPolicy` that opens the group again, and who ends a `Mute` with an end. From pieces 1 and 2, like the smaller ones in 6(g) and 7 and 16 spots in the layouts.
 - Orch's three small ones: §4 (any member after 24 h), §5.3 (30 setups a day), §12 (G4 with piece 7). And §7.2 on an admin or owner who comes back from the 24 words.
 
 **Since the sixth draft (6817a4c4)**
@@ -356,7 +358,7 @@ Its fields are in the layouts, §4.1: who, when, up to 8 parents, what, a key an
 | `SetTimer` | owner, admins | §5.4 |
 
 `SetRole` to admin and `TransferOwner` list the target's keys (layouts §4.3).
-`Remove`, `Mute` and `SetPolicy` carry cut-offs (§6.5). An `Add` may name up to 16 accounts.
+`Remove`, `Leave`, `Mute`, `Unmute`, `SetPolicy` and `SetRole` to member carry counters (§6.5). An `Add` may name up to 16 accounts.
 
 ### 6.3 Which operations count (point 8)
 
@@ -373,7 +375,7 @@ An operation waits until all its parents are here. One whose signature doesn't h
 **1. Reigns.** The first reign starts with `Create`, and its owner is the author of that.
 - An `Accept` is *good* for a reign if its offer (`TransferOwner`) is by the reign's owner, has seen a start of the reign, and names the author of the `Accept`, which has seen the offer. Its key is one that the offer lists, or follows from that. **An offer or `Accept` that has seen a `Devices` revoking its own device has no effect.**
 - **Of the good ones, the first that the app got says who is the next owner, and with its offer's list, whose keys that owner has.** *The starts* of the next reign are then all good ones by that account whose key is among these, whichever came first. *The ending offers* of this reign are theirs.
-- **When that next reign ends in its turn, only those starts are left that one of its own ending offers has seen.** The ending offers of this reign are from then on those of the starts *that are left,* and no others *(orch)*.
+- **When that next reign ends in its turn, only those starts are left that one of its own ending offers has seen.** The ending offers of this reign are from then on those of the starts *that are left,* and no others *(orch)*. **So the pruning goes from the last reign back to the first,** since what is left of a later one decides about the one before. *In a group that has changed hands four times or more, the other way round gives another owner (found by the helper on the log).*
 - An owner who takes an offer to themself (that withdraws an open one, §6.6) starts a reign as well. There only the first `Accept` that came, and others of the same offer, are its starts.
 - All other offers and `Accept`s have no effect.
 - To *have seen the start* of a reign is to have seen one of its starts. The *reign of an operation* is the last one whose start it has seen. For an `Accept` that is a start, it's the one that it starts.
@@ -383,7 +385,7 @@ An operation waits until all its parents are here. One whose signature doesn't h
 **3. The level of any other operation** is 1 if its author is the owner of its reign. Otherwise it's what the author is by rule 6, taken for the operation's reign and from all standing operations that it has seen, of whatever reign: an admin 2, a member 3. Anybody else has no right to it.
 
 **4. An operation stands** if its author had the right to it and nothing in rule 5 makes it void.
-- Nobody has a right to an operation about themself, other than `Leave`.
+- Nobody has a right to an operation about themself, other than `Leave`. The decoder refuses one, also an `Add` that names its author among others.
 - *Level 1:* everything.
 - *Level 2:* `Add`, `SetPolicy`, `SetProfile`, `SetTimer`. And a promotion, `Remove`, `Mute` and `Unmute`, if the target was neither owner nor admin by what the operation has seen. Whether the target was in the group isn't asked.
 - *Level 3:* `Add`, if by what it has seen members may add.
@@ -412,10 +414,10 @@ In (a) and (b) only a `Devices` or `Leave` counts whose key is among those that 
 - **(d)** *In or out:* the last ones of `Add`, promotion, `Remove` and `Leave`. Out if a `Remove` or `Leave` is among them, else in. If there are none: as the start.
 - **(e)** *Admin:* of the `SetRole`s that have seen every remaining `Remove` and `Leave`, the last ones. An admin if all of them are promotions. If there are none: as the start if no `Remove` or `Leave` remains, else a member.
 - **(f)** *Muted:* of the `Mute`s and `Unmute`s that no remaining `Remove` or `Leave` has seen, the last ones. Muted if a `Mute` is among them.
-- **(g)** *Full:* if more than `GROUP_MAX_MEMBERS` are in, owner and admins included, the owner and all admins stay. Then come members of whom no `Add` or promotion remains (an owner of before). Then the others by the smallest (level, depth, hash) of their remaining `Add`s and promotions: first those whom an owner added, then admins', then members'. Who finds no room is out for every rule, and waits as a join request.
+- **(g)** *Full:* if more than `GROUP_MAX_MEMBERS` are in, owner and admins included, the owner and all admins stay. Then come members of whom no `Add` or promotion remains (an owner of before), by account id. Then the others by the smallest (level, depth, hash) of their remaining `Add`s and promotions: first those whom an owner added, then admins', then members'. Who finds no room is out for every rule, and waits as a join request.
 - *(e) and (f) differ on purpose:* a promotion beside a `Remove` is lost after a new `Add`, and a `Mute` beside one stays. Both take the side that lets less happen.
 
-**7. Settings.** Each field for itself, from the last operations that name it: for who may write and who may add, the stricter value if any of them has it; the shortest timer; name, picture and description from the one with the largest (depth, hash).
+**7. Settings.** Each field for itself, from the last operations that name it: for who may write and who may add, the stricter value if any of them has it; the shortest timer, and *off* only if all of them say so; name, picture and description from the one with the largest (depth, hash).
 
 **8. The state** is rules 6 and 7 for all standing operations and the last reign.
 
@@ -455,15 +457,16 @@ In (a) and (b) only a `Devices` or `Leave` counts whose key is among those that 
 **`Cut` isn't needed any more.** An owner's `Remove` of somebody who is out already does the same: it stands beside everything of theirs that it hasn't seen, and by 5(d) that is void.
 
 **The rules in the model**
-- 41 cases, among them H1 to H10, the attacks on the first draft and the reference's findings: all as they should be.
-- 12 000 random histories (5 accounts with 2 devices, 9 operations after the start, parents from anywhere in the log). In the 10 973 that were small enough, *every* set of standing operations was tried: **exactly one agrees with itself, and it's the one that the order of work finds.** Always one owner, who is in. Nothing void changes anything.
-- *25 400 times* an owner of before made an offer, had it accepted and revoked a device, all dated back: never the owner again.
-- *30 249 times* somebody whom the owner had removed wrote up to three operations, dated back, alone or by way of a helper, a `Leave` and `Devices` among them: nothing changed.
+- 47 cases, among them H1 to H10, the attacks on the first draft and the reference's findings: all as they should be.
+- 12 000 random histories (5 accounts with 2 devices, 9 operations after the start, parents from anywhere in the log). In the 10 952 that were small enough, *every* set of standing operations was tried: **exactly one agrees with itself, and it's the one that the order of work finds.** Always one owner, who is in. Nothing void changes anything.
+- *25 184 times* an owner of before made an offer, had it accepted and revoked a device, all dated back: never the owner again.
+- *30 255 times* somebody whom the owner had removed wrote up to three operations, dated back, alone or by way of a helper, a `Leave` and `Devices` among them: nothing changed.
 - **36 000 other orders of arrival:** if the owners are the same, so is everything else.
-- **1 500 histories full of transfers** among few people, 443 of them with a reign that the same account started twice: one solution in each of the 1 478 that were small enough, and the same state in 11 830 other orders with the same owners.
-- **830 times** two owners of before slipped in a second offer, dated back, with an operation before it: nothing changed. With offers to oneself: one solution in each of 1 170 histories, and an offer accepted after its withdrawal changed nothing (18 times).
+- **1 500 histories full of transfers** among few people, 453 of them with a reign that the same account started twice: one solution in each of the 1 474 that were small enough, and the same state in 11 859 other orders with the same owners.
+- **9 000 honest groups that changed hands 1 to 9 times,** with things done too late by the owner's other device: owner, roles and mutes as they must be. *With the pruning the other way round, 236 of 900 were wrong. The models of all drafts before had it so, and the reference's as well.*
+- **1 140 times** two owners of before slipped in a second offer, dated back, with an operation before it: nothing changed. With offers to oneself: one solution in each of 1 177 histories, and an offer accepted after its withdrawal changed nothing (20 times).
 - Four deliberate mistakes in the new rules are each found by a case.
-- **With keys** (`key_lists.py`, layouts §4.3): 26 cases, 7 051 honest histories, 3 000 with a cheat who signs for others. In 1 641 every set was tried: one solution each.
+- **With keys** (`key_lists.py`, layouts §4.3): 28 cases, 7 051 honest histories, 3 018 with a cheat who signs for others. In 1 639 every set was tried: one solution each.
 - **The reference** built the second draft's §6.3 from the text alone: one state in each of 82 527 histories, and the same as this model but for one point where the text was silent (now 6(g)). It then built the fifth draft's as well: one state in each of 118 046, 5 850 of them with three or more reigns and 5 503 with two accepted offers, and no difference from this model (8205002938). *Not with the time limits of §6.6, which are no rules of the log.*
 - **Beside the reference's older model,** with the second draft: 4 500 histories without transfers and revocations. The two differ in about 1 of 60. With three changes taken back (rule 6(e) "have seen every", 5's *settled*, and a promotion that has itself lost), 4 498 are the same. In the other two an admin's role hangs on a member's `Add`, which is what 6(e) cures as well.
 
@@ -480,7 +483,7 @@ In (a) and (b) only a `Devices` or `Leave` counts whose key is among those that 
 **What still works for somebody with a changed app**
 - **An admin who has *left*, and wasn't removed,** can go on removing and muting members with old parents, and can take back what they did. It ends when the owner removes them. *So the owner's app writes that `Remove` by itself* when it sees an admin's `Leave`, and shows what came late. The log shows it as "*A* has left" and not as "*O* has removed *A*", since the owner tapped nothing (orch, 8202375192).
 - An admin can add and remove as many as they like until the owner acts.
-- **An open offer can be accepted until it is withdrawn,** by its target alone. The owner's app withdraws it before it does anything else, and after 7 days (§6.6). No rule on the operations can use the time that an offer names, or an owner of before could choose which offers count. *The random search left late accepts of an open offer out; two of the 41 cases have them.*
+- **An open offer can be accepted until it is withdrawn,** by its target alone. The owner's app withdraws it before it does anything else, and after 7 days (§6.6). No rule on the operations can use the time that an offer names, or an owner of before could choose which offers count. *The random search left late accepts of an open offer out; two of the 47 cases have them.*
 - **Two offers of one reign that are both accepted:** apps that got different ones first stay apart for good (§6.6).
 
 *Not in the models:* signatures, manifests as such, `RotateSecret`, group links, cut-offs. The limit of 250 has three cases and no random search.
@@ -489,15 +492,24 @@ In (a) and (b) only a `Devices` or `Leave` counts whose key is among those that 
 
 `seq` is a counter for each device and group. It goes on over new chains, and is stored before a message leaves.
 
-- `Mute`, `Remove` and `SetPolicy{send: admins only}` list the highest `seq` seen from each device concerned: 16 B each, 8 KB for 498.
-- **A device that isn't on the list has 0,** so one that is linked after a mute is muted, too.
+**A list names the highest `seq` seen from each device concerned:** 16 B each, 8 KB for 498. A device that isn't on it has 0.
+
+| Operation | What its list does |
+|---|---|
+| `Mute`, `Remove`, `SetPolicy` to *admins only* | **closes:** nothing above it is heard. So a device that is linked after a mute is muted, too |
+| `Unmute`, `SetPolicy` to *all* | **opens:** only what is above it is heard again. What was written in between stays unheard for good, as HLD §10.4 has it |
+| `SetRole` to member | closes, while the group is read-only. A `SetPolicy` that closes says nothing about somebody who was owner or admin by what it has seen |
+| `Leave` | closes, and the one who leaves writes it. *So a goodbye that comes after the `Leave` is still shown.* Where two lists close, the lower one counts, so a later `Remove` ends it for somebody who names a counter that is too high |
+
+- **An `Add` of somebody who was out, and a promotion, have none.** What they wrote meanwhile is heard once they may write again. They could write it once more anyway.
+- **A `Mute` with an end** stands until an `Unmute`, since no rule goes by the clock. The app of the one who muted writes that `Unmute` when the time comes; if it isn't on, the other admins' by rank, 10 min apart.
 - A late message at or below its cut-off is shown. One above it is taken away again where it was shown before, and its writer's app says so.
 
 ### 6.6 The owner
 
 - `TransferOwner` is signed with an owner's key of this group. It is kept in the account slot, so it takes the passphrase, as revoking a device does. So a thief with an unlocked phone can't make an offer. It has no effect before the new owner's `Accept`.
 - **Before it the app says: "You can't take this back."** *(orch)* The passphrase protects from a thief, not from a mistake.
-- **An open offer lasts 5 days, and the owner does nothing else meanwhile.** The offer says until when it's good, and D's app accepts it only until then. After 7 days the owner's app withdraws it by itself. *The two days between are for a yes that is still on its way (orch, 8204710261): else D's yes and the withdrawal could pass each other, some apps would get the one first and some the other, and an honest group would be split for good.* With the offer the device signs a second one, to the owner themself, and keeps it sealed with all own devices. To withdraw, any of them sends that one with an `Accept`: no passphrase. **If the owner wants to do something before that, the app asks: "You've offered the group to *D*. Take that back first?"** It then waits until the withdrawal has reached some members, D among them if D is on, and does the other thing after that. What another own device did meanwhile without knowing of the offer is written again. *All own devices send the same one:* with two different ones, accepted on two devices, apps can end in different states (6 of 7 099 orders in the model).
+- **An open offer lasts 5 days, and the owner does nothing else meanwhile.** The offer says until when it's good, and D's app accepts it only until then. After 7 days the owner's app withdraws it by itself. *The two days between are for a yes that is still on its way (orch, 8204710261): else D's yes and the withdrawal could pass each other, some apps would get the one first and some the other, and an honest group would be split for good.* With the offer the device signs a second one, to the owner themself, and keeps it sealed with all own devices. To withdraw, any of them sends that one with an `Accept`: no passphrase. **If the owner wants to do something before that, the app asks: "You've offered the group to *D*. Take that back first?"** It then waits until the withdrawal has reached some members, D among them if D is on, and does the other thing after that. What another own device did meanwhile without knowing of the offer is written again. *All own devices send the same one,* so there is one withdrawal and not several.
   - *A thief who has the phone* can withdraw an offer with it, and nothing more: it ends a reign in which nothing was done since.
   - The app of the one who is offered the group takes no second offer once they own it.
   - *What stays:* D says yes while offline, and that yes travels for more than two days. Then apps can differ, and say so.
