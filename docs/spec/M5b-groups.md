@@ -644,7 +644,7 @@ M5b-2 has HLD §16's tests of group links beside these, and:
 
 ## 12. Building it, by several helpers at once
 
-**Before anything is built: the owner approves this document and the layouts.** Only pieces S and R below touch no product code, so they can begin now.
+**Before anything is built, this document and the layouts are approved.** The owner leaves that to orch and the Stand-in (2026-12-30): both have to say yes. Only pieces S and R below touch no product code, so they can begin now.
 
 | | Piece | Where | Needs first | Reviewed by |
 |---|---|---|---|---|
