@@ -579,7 +579,7 @@ impl OpBody {
 
 const ADDED_LEN: usize = ACCOUNT_ID_LEN + 8 + 32 + 32;
 
-/// Everything of an operation before the key: what its hash covers. A log without keys and
+/// Everything of an operation before the key. Its hash covers this and the keys. A log without keys and
 /// signatures is a list of these.
 pub struct OpCore {
     /// Zero in `Create`, whose hash it is, and nowhere else.
@@ -780,7 +780,8 @@ impl Operation {
     }
 }
 
-/// The bytes that `hp_crypto::group::op_hash` takes, from a whole operation's.
+/// The bytes that `hp_crypto::group::op_hash` takes beside the hashes of the keys, from a whole
+/// operation's.
 pub fn before_key(op: &[u8]) -> Option<&[u8]> {
     let n = usize::from(*op.get(PARENTS_AT)?);
     let len_at = PARENTS_AT + 1 + 32 * n + 1;
@@ -789,7 +790,8 @@ pub fn before_key(op: &[u8]) -> Option<&[u8]> {
 }
 
 /// An operation in a log without keys and signatures. The hashes of the keys say which operations
-/// have an effect (§4.3); the keys themselves come later ([`OpProof`]).
+/// have an effect (§4.3), and the operation's own hash needs them; the keys themselves come later
+/// ([`OpProof`]).
 pub struct LogEntry {
     pub op_key_hash: [u8; 32],
     /// Exactly with [`Devices::with_join_key`].

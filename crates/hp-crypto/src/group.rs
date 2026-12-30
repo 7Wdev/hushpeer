@@ -185,9 +185,13 @@ fn signable(sign_pub: &Ed25519PublicKey, ad: &[u8], rest: &[u8]) -> Vec<u8> {
 
 // ------------------------------------------------------------------------------------- the log
 
-/// An operation's hash, over all its fields before the key. `Create`'s is the `group_id`.
-pub fn op_hash(before_key: &[u8]) -> [u8; 32] {
-    open(&labels::GROUP_OP, &[before_key])
+/// An operation's hash: all its fields before the key, then the hash of the key, and in a `Devices`
+/// that is signed with the join key as well also the hash of that one. `Create`'s is the `group_id`.
+///
+/// The keys are in it so that nobody can sign another member's operation with a key of their own and
+/// put that worthless copy in front of the real one (orch, 8217531303).
+pub fn op_hash(before_key: &[u8], op_key_hash: &[u8; 32], join_key_hash: Option<&[u8; 32]>) -> [u8; 32] {
+    open(&labels::GROUP_OP, &[before_key, op_key_hash, join_key_hash.map_or(&[], |j| &j[..])])
 }
 
 /// The hash by which a `Devices`, a `Hello` or an `Add` names a public key for operations (Ed25519 ‖

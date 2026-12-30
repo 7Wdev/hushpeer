@@ -525,11 +525,15 @@ fn golden_group() {
     let sign = Ed25519SigningKey::from_seed(&s(0x35));
     l.push(("sign_pub".into(), sign.public_key().as_bytes().to_vec()));
     l.push(("message_sig".into(), sign_message(&sign, b"associated data", b"the rest").as_bytes().to_vec()));
-    l.push(("op_hash".into(), op_hash(b"the fields before the key").to_vec()));
     let join = join_key(&s(0x34));
+    let join_hash = op_key_hash(join.verifying_key().as_bytes());
     l.push(("join_key".into(), join.verifying_key().as_bytes().to_vec()));
-    l.push(("join_key_hash".into(), op_key_hash(join.verifying_key().as_bytes()).to_vec()));
-    let sig = join.sign(&labels::SIG_GROUP_JOIN, &op_hash(b"the fields before the key"), &mut TestRng::seeded(13)).unwrap();
+    l.push(("join_key_hash".into(), join_hash.to_vec()));
+    // the hash of the operation's own key: 0x36, 32 times
+    l.push(("op_hash".into(), op_hash(b"the fields before the key", &[0x36; 32], None).to_vec()));
+    let joined = op_hash(b"the fields before the key", &[0x36; 32], Some(&join_hash));
+    l.push(("op_hash_joined".into(), joined.to_vec()));
+    let sig = join.sign(&labels::SIG_GROUP_JOIN, &joined, &mut TestRng::seeded(13)).unwrap();
     l.push(("join_sig".into(), sig.as_bytes().to_vec()));
     l.push(("cut_id".into(), cut_id(&[0x51; 8], &account, &device).to_vec()));
     let log = log_tag(&group, &[[1; 32], [2; 32]]);
