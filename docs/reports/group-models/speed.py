@@ -5,13 +5,15 @@ hold out. An ack is no bundle and isn't held: 0.3-0.8 s (M4 15.27 measured 0.10-
    python speed.py [runs]"""
 import heapq, random, sys
 from multiprocessing import Pool
-def one(m, st, wrong, seed, parts=8, wait=5.0, both=False, deg=0, trees=1, linked=.7, share=False, bad=0.0, idle=0.0, served=0.0, liar=False):
+def one(m, st, wrong, seed, parts=8, wait=5.0, both=False, deg=0, trees=1, linked=.7, share=False, bad=0.0, idle=0.0, served=0.0, liar=False, miss=0.0, again=0.0):
     """m members with 2 devices, a third on. parts: 8, or 0 = by one's own speed. both: the anchor gives the bundle to all relays of the receiver (2 or 3)
     and not to one. deg: contacts that a member has in the group on average, from 2 on: 2 is a tree, where everybody who joined was the contact of one who was in. 0: none. trees: 1, or 2 ways through the group beside each other.
     linked: how many pairs of contacts who are both on have a direct link (some are behind NATs that don't let one through).
     share: a device shares its part with those it has a direct link to, first. bad: so many of the devices that are on take a part and do nothing.
     idle: so many say that they took a part, and do nothing. served: seconds after which a part comes back that nobody said "served" to (0: never; over direct links only).
-    liar: those who are idle say "served" as well."""
+    liar: those who are idle say "served" as well.
+    miss: so many lookups of a tag find nothing (3 of 40 on the real DHT, docs/spikes/dht-punch.md; one PC, one day), by chance and each for itself.
+    again: seconds after which the anchor looks once more, up to 3 times in all (0: never)."""
     g = random.Random(seed); n = 2 * m; on = [True] + [g.random() < 1 / 3 for _ in range(n - 1)]
     bel = [o if g.random() >= wrong else not o for o in on]; U = g.uniform
     nb = [[] for _ in range(n)]
@@ -29,9 +31,16 @@ def one(m, st, wrong, seed, parts=8, wait=5.0, both=False, deg=0, trees=1, linke
         nonlocal seq; seq += 1; heapq.heappush(ev, (t, seq, x))
     def leg():
         relay = lambda: U(.1, .5) + U(.2, 2) + U(.05, .15)
-        return U(.2, 2) + U(.2, .4) + (min(relay() for _ in range(g.choice((2, 3)))) if both else relay())
+        late = 0.0                                                          # with miss = 0 nothing is drawn, so older runs come out the same
+        for _ in range(3 if again else 1):
+            if not miss or g.random() >= miss: break
+            late += U(1, 3) + again
+        else: return None
+        return late + U(.2, 2) + U(.2, .4) + (min(relay() for _ in range(g.choice((2, 3)))) if both else relay())
     def send(t, who, to, part, key):
-        busy[who] = max(busy[who], t) + st; cost[who] += 1; push(busy[who] + leg(), "in", to, part, key, None); return busy[who]
+        busy[who] = max(busy[who], t) + st; cost[who] += 1; l = leg()
+        if l is not None: push(busy[who] + l, "in", to, part, key, None)
+        return busy[who]
     def hand(t, who, part, frm=None):
         """part: (believed on, believed off), without who. Those believed on come first, everywhere."""
         a, b = part
