@@ -517,6 +517,15 @@ mod tests {
         assert_eq!(directions_with(&fresh, "a\nب", Some(false), 0.0, &[], None), vec![false, false]);
     }
 
+    /// A message that can be read either way: left to right by itself, right to left in a chat that
+    /// is. Which one that is changes with every training, so it is looked for.
+    fn undecided() -> &'static str {
+        ["صور old pictures", "old photos الجامعة", "ملف new project", "new project ملف", "اليوم local events", "عربي English", "Yasmin خليل"]
+            .into_iter()
+            .find(|text| !paragraph_intent(text, 0.0).rtl && paragraph_intent(text, 0.9).rtl)
+            .expect("one of these leaves the choice to the chat")
+    }
+
     #[test]
     fn a_message_is_sent_as_it_was_shown() {
         // A line held in the direction it was written in goes out with a mark when the finished
@@ -528,8 +537,7 @@ mod tests {
         assert!(paragraph_intent("the best המבורגר בעיר", 0.0).rtl);
         assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[true]), format!("\u{200F}{text}"));
         assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[false]), text);
-        let text = "صور old pictures";
-        assert!(!paragraph_intent(text, 0.0).rtl && paragraph_intent(text, 0.9).rtl);
+        let text = undecided();
         assert_eq!(prepare_with(&mut personal, text, None, 0.9, &[true]), format!("\u{200F}{text}"));
         // An island that only this conversation's words give is written into the message.
         let mut memory = PhraseMemory::new();
@@ -590,7 +598,7 @@ mod tests {
     #[test]
     fn a_preview_follows_its_own_chat() {
         // Can be read either way: the chat it is in decides, not the one on screen.
-        let text = "صور old pictures";
+        let text = undecided();
         let first = |prior: Option<f32>| preview_in(hushpeer_core::MsgKind::Regular, text, Some("You"), prior).chars().next();
         assert_eq!(first(Some(0.9)), Some('\u{200F}'));
         assert_eq!(first(Some(-0.9)), Some('\u{200E}'));
