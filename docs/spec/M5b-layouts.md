@@ -1,6 +1,6 @@
 # M5b layouts: groups on the wire and in the stores
 
-**Status: third draft, 2026-12-30. Orch has approved the second (8205259894) with one change, whose key an admin or owner has. That is in now (§4.3), with the reference's 24 open spots (8205331934), and 15 that the helper on the wire found. The Stand-in's yes is still to come.** It belongs to `docs/spec/M5b-groups.md` (below: "the spec"). Every size here is worked out by `docs/reports/group-models/layouts.py`.
+**Status: third draft, 2026-12-30. Orch has approved the second (8205259894) with one change, whose key an admin or owner has. That is in now (§4.3), with the reference's 24 open spots (8205331934), and 16 that the helper on the wire found. The Stand-in's yes is still to come.** It belongs to `docs/spec/M5b-groups.md` (below: "the spec"). Every size here is worked out by `docs/reports/group-models/layouts.py`.
 
 **Conventions,** as everywhere in `hp-wire`:
 - Numbers are big-endian. `(n)` is a length in bytes, `×` repeats. Bits are counted from 0. An `ObjectRef` has 65 B, and `object_hash` and `object_tag(i)` are those of M5a §7.4. `anchors` is `count (1, 0..=3) ‖ (endpoint (18) ‖ node_key (32)) × count`, in the order in which they are to be tried.
@@ -279,6 +279,7 @@ The object of a `Welcome`, kind 2:
 
 `person = account (32) ‖ role (1) ‖ muted (1) ‖ manifest_version (8) ‖ manifest_hash (32) ‖ has_ref (1) [‖ ObjectRef ‖ anchors (at most 2)] ‖ keys`
 
+- `join_seed` is zero if the writer doesn't know it, as in a new welcome by somebody other than the adder. The newcomer then keeps the one that it has. One that never got any asks the adder first; without a seed only sessions tell its keys (§4.3), or somebody adds the account again: the first join key that shows a `Devices` counts.
 - `has_ref` is 0 for somebody who was added and hasn't written a `Devices` yet: the `Add` says no place of their manifest. `keys` as in §4.2, at most 8 and no device twice; where two count for one device (§4.3), the smaller. `reigns` is at least 1.
 - 338 B for a person with 2 devices, so 250 are 84 KB in one object. What doesn't fit goes on in objects of kind 7 (`what` 7), and `people` in each counts its own.
 - A usual operation in the log object has about 270 B, so 250 `Add`s are 69 KB. *Its key's hash is new in this draft:* without it the newcomer couldn't say which operations have an effect. The order says which `Devices` came first.
