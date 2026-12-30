@@ -195,6 +195,30 @@ fn single_use_first_valid_request_wins() {
     assert_eq!(account::contact_state(&inv.store, &r1.account.account_id).unwrap(), Some(false));
 }
 
+/// §6.5 step 5: whoever has the link can write any account into the request, the inviter's own too.
+/// Nothing is stored of that, and the link stays open for an honest one.
+#[test]
+fn a_request_in_the_inviters_own_name_is_dropped() {
+    for kind in [InviteKind::SingleUse, InviteKind::Reusable] {
+        let mut a = Node::new(&format!("own-name-{kind:?}"), 40);
+        let b = Node::new(&format!("own-name-r-{kind:?}"), 41);
+        let mut rng = TestRng::seeded(50);
+        let mut opener = StubOpener { opened: 0 };
+        let (_, link, bundle) = invite(&mut a, kind, None);
+        let rows = |a: &Node| ["request", "contact", "invite_used"].map(|t| a.store.conn().query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap());
+        let before = rows(&a);
+        let own = Req { requester_id: a.account.account_id, ..Req::from_node(&b, "Alice") };
+        let req = make_request(&link, &bundle, &own, &mut rng);
+        let r = account::process_request(&mut a.store, &a.account, &req, &mut opener, T0, &mut a.rng).unwrap();
+        assert!(matches!(r, (RequestOutcome::Dropped("own account"), None)), "{kind:?}: {r:?}");
+        assert_eq!(opener.opened, 1, "{kind:?}: control: everything before that step held");
+        assert_eq!(rows(&a), before, "{kind:?}: nothing is stored");
+        let req = make_request(&link, &bundle, &Req::from_node(&b, "Bob"), &mut rng);
+        let r = account::process_request(&mut a.store, &a.account, &req, &mut opener, T0, &mut a.rng).unwrap();
+        assert!(matches!(r.0, RequestOutcome::AcceptedProvisional { .. } | RequestOutcome::Stored { .. }), "{kind:?}: control: an honest one: {r:?}");
+    }
+}
+
 #[test]
 fn single_use_requires_postage_and_respects_expiry() {
     let mut inv = Node::new("su-postage", 14);
@@ -527,6 +551,34 @@ fn blocking_rotates_keys_once_per_hour_and_drops_requests() {
     let q = make_request(&link, &bundle, &Req::from_node(&blocked, "B"), &mut rng);
     let mut op = StubOpener { opened: 0 };
     assert_eq!(account::process_request(&mut me.store, &me.account, &q, &mut op, T0, &mut me.rng).unwrap().0, RequestOutcome::Blocked);
+}
+
+/// M4 §6.1: from a block until the next own set stands, whoever was blocked knows the set, so the
+/// device follows nobody's word that something is held under its tags. The same after a block that
+/// another own device made, whose set hasn't come yet.
+#[test]
+fn the_own_set_is_known_outside_from_a_block_until_the_next_one() {
+    let mut me = Node::new("known", 123);
+    let mut rng = TestRng::seeded(124);
+    for i in 1..=2u8 {
+        let set = aks::generate(1, 1, 1, true, 0, &mut rng).set;
+        account::add_contact(&mut me.store, &[i; 32], &format!("C{i}"), &set, T0, &mut rng).unwrap();
+    }
+    let known = |n: &Node| account::own_set_is_known_outside(&n.store, &n.account.account_id).unwrap();
+    assert!(!known(&me), "a new account's set");
+    account::block(&mut me.store, &[1; 32], 1, T0 + 1_000).unwrap();
+    assert!(known(&me), "blocked, and the set still stands");
+    account::rotation_tick(&mut me.store, &me.account, T0 + 1_000, &mut me.rng).unwrap().expect("rotates");
+    assert!(!known(&me), "the new set stands");
+    // a second block within the hour waits for its rotation
+    account::block(&mut me.store, &[2; 32], 1, T0 + 600_000).unwrap();
+    assert!(account::rotation_tick(&mut me.store, &me.account, T0 + 600_000, &mut me.rng).unwrap().is_none());
+    assert!(known(&me), "the rotation waits for its hour, the blocked account doesn't");
+    account::rotation_tick(&mut me.store, &me.account, T0 + 3_601_000, &mut me.rng).unwrap().expect("rotates");
+    assert!(!known(&me));
+    // another own device's block came by sync: no rotation is due here
+    me.store.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, 1)", hp_store::sql::params![&[3u8; 32][..], (T0 + 4_000_000) as i64]).unwrap();
+    assert!(known(&me), "its set hasn't come yet");
 }
 
 // ---------------------------------------------------------------------------------- item 9

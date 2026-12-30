@@ -6,7 +6,8 @@
 //! constructor on the putting side, so they are not checked again here).
 //!
 //! Timing: every operation is instant by default. With `HP_NETSIM_DHT=real`, each takes as long
-//! as on the real DHT (`DhtTiming::REAL`, M4 spec §15.26), in real time.
+//! as on the real DHT (`DhtTiming::REAL`, M4 spec §15.26), in real time. A test can have its setup
+//! at once all the same (`SimDhtStore::at_once`).
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -42,6 +43,10 @@ struct Store {
     mutable: HashMap<([u8; 32], Vec<u8>), (MutableItem, u64)>,
     /// Puts so far.
     puts: u64,
+    /// See `SimDhtStore::at_once`.
+    at_once: bool,
+    /// See `SimDhtStore::timed`.
+    timing: Option<DhtTiming>,
 }
 
 impl SimDhtStore {
@@ -67,10 +72,35 @@ impl SimDhtStore {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).mutable.clear();
     }
 
+    /// Whether an item (BEP-44) without a salt is stored under `key`.
+    pub fn has_item(&self, key: &[u8; 32]) -> bool {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).mutable.contains_key(&(*key, Vec::new()))
+    }
+
     /// How many peers are announced (BEP-5) on `ih` now: what any `get_peers` on it would answer
     /// (M5a §9.2 M2, V10: none on a mailbox tag's `IH_held` or `IH_tag`).
     pub fn announced(&self, ih: &[u8; 20]) -> usize {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).peers.get(ih).map_or(0, Vec::len)
+    }
+
+    /// Stores `item` as a node's put does: contacts that are data only have no node (M5a §9.2 M10).
+    pub fn put(&self, item: MutableItem) {
+        let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let at = s.puts;
+        s.puts += 1;
+        s.mutable.insert((*item.key(), item.salt().unwrap_or_default().to_vec()), (item, at));
+    }
+
+    /// While `on`, every node's operations are instant, also those of nodes that have a timing. For a
+    /// setup whose own time is not what a test measures.
+    pub fn at_once(&self, on: bool) {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).at_once = on;
+    }
+
+    /// The nodes made from now on have `timing`, whatever `HP_NETSIM_DHT` says: for a test that always runs
+    /// with the real DHT's times.
+    pub fn timed(&self, timing: DhtTiming) {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).timing = Some(timing);
     }
 
     /// A point in the order of puts, for `lapse_items_put_before`.
@@ -211,13 +241,14 @@ pub struct SimDht {
 }
 
 impl SimDht {
-    /// Timing from `HP_NETSIM_DHT`; the draws are seeded from `HP_NETSIM_SEED` (default 1) and the
+    /// Timing from `SimDhtStore::timed` or `HP_NETSIM_DHT`; the draws are seeded from `HP_NETSIM_SEED` (default 1) and the
     /// order in which the process creates nodes, so the same runs draw the same durations.
     pub fn new(world: &World, host: HostId, port: u16, store: &SimDhtStore) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NODES: AtomicU64 = AtomicU64::new(0);
         let d = Self { world: world.clone(), host, port, store: store.clone(), clock: None };
-        match DhtTiming::from_env() {
+        let timing = d.lock().timing;
+        match timing.or_else(DhtTiming::from_env) {
             Some(t) => {
                 let base: u64 = std::env::var("HP_NETSIM_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
                 d.with_timing(t, base.wrapping_mul(7_000_003).wrapping_add(NODES.fetch_add(1, Ordering::Relaxed)))
@@ -254,10 +285,15 @@ impl SimDht {
         self
     }
 
+    /// This node's timing, unless the DHT answers at once now (`SimDhtStore::at_once`).
+    fn clock(&self) -> Option<&Clocked> {
+        self.clock.as_deref().filter(|_| !self.lock().at_once)
+    }
+
     /// What this host's access link adds (§15.29): (promotion, round trip per round); zero
     /// without timing or without an access link.
     fn phone(&self, busy_for: Duration) -> (Duration, Duration) {
-        if self.clock.is_none() {
+        if self.clock().is_none() {
             return (Duration::ZERO, Duration::ZERO);
         }
         self.world.dht_access(self.host, busy_for)
@@ -265,7 +301,7 @@ impl SimDht {
 
     /// A duration of kind `op`, or zero without timing.
     fn draw(&self, op: impl Fn(&DhtTiming) -> OpTime) -> Duration {
-        match &self.clock {
+        match self.clock() {
             Some(c) => op(&c.timing).draw(&mut c.rng.lock().unwrap_or_else(|p| p.into_inner())),
             None => Duration::ZERO,
         }
@@ -273,7 +309,7 @@ impl SimDht {
 
     /// Whether this lookup misses (finds nothing although the value is there).
     fn misses(&self) -> bool {
-        match &self.clock {
+        match self.clock() {
             Some(c) => unit(&mut c.rng.lock().unwrap_or_else(|p| p.into_inner())) * 100.0 < c.timing.miss_pct,
             None => false,
         }
@@ -308,7 +344,7 @@ impl SimDht {
         if self.observed().is_none() {
             return;
         }
-        if self.clock.is_none() {
+        if self.clock().is_none() {
             let v = self.peers_now(ih);
             self.record(ih, &v);
             if !v.is_empty() {
@@ -345,7 +381,7 @@ impl SimDht {
     async fn lookup_item(&self, key: [u8; 32], salt: Vec<u8>, mut accept: impl FnMut(&MutableItem) -> bool) -> Option<MutableItem> {
         self.observed()?;
         let get = |d: &Self| d.lock().mutable.get(&(key, salt.clone())).map(|(i, _)| i.clone());
-        if self.clock.is_none() {
+        if self.clock().is_none() {
             return get(self).filter(|i| accept(i));
         }
         let start = Instant::now();
@@ -387,13 +423,13 @@ fn sim_table() -> hp_net::dht::NodeCache {
 
 impl DhtApi for SimDht {
     async fn nodes(&self) -> hp_net::dht::NodeCache {
-        let booted = self.clock.as_ref().is_none_or(|c| Instant::now() >= c.started + c.boot);
+        let booted = self.clock().is_none_or(|c| Instant::now() >= c.started + c.boot);
         if booted && self.observed().is_some() { sim_table() } else { hp_net::dht::NodeCache::default() }
     }
 
     async fn table_size(&self) -> usize {
         // `HP_SIM_FILL_MS`: non-empty once the first nodes answered, before the full bootstrap
-        if let Some(c) = &self.clock
+        if let Some(c) = self.clock()
             && let Some(f) = c.fill
         {
             let at = (c.started + c.dns + f).min(c.started + c.boot);
@@ -403,7 +439,7 @@ impl DhtApi for SimDht {
     }
 
     async fn bootstrapped(&self) -> bool {
-        if let Some(c) = &self.clock {
+        if let Some(c) = self.clock() {
             tokio::time::sleep_until(c.started + c.boot).await;
         }
         self.observed().is_some()

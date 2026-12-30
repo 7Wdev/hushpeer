@@ -17,7 +17,7 @@ fn pieces(n: u8, from: u8) -> Vec<([u8; 8], Vec<u8>)> {
 }
 
 fn anchor(a: &mut Actor<Quiet>, link: u64) {
-    a.anchors.push(AnchorLink { link, relay_node_key: [link as u8; 32], addr: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, link as u8), 7), full: false });
+    a.anchors.push(AnchorLink { link, relay_node_key: [link as u8; 32], addr: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, link as u8), 7), full: false, kept: Vec::new() });
 }
 
 /// The object goes to every anchor and to each new one, is renewed while the device runs, and is

@@ -528,7 +528,7 @@ mod tests {
         assert!(paragraph_intent("the best המבורגר בעיר", 0.0).rtl);
         assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[true]), format!("\u{200F}{text}"));
         assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[false]), text);
-        let text = "old photos الجامعة";
+        let text = "صور old pictures";
         assert!(!paragraph_intent(text, 0.0).rtl && paragraph_intent(text, 0.9).rtl);
         assert_eq!(prepare_with(&mut personal, text, None, 0.9, &[true]), format!("\u{200F}{text}"));
         // An island that only this conversation's words give is written into the message.
@@ -590,7 +590,7 @@ mod tests {
     #[test]
     fn a_preview_follows_its_own_chat() {
         // Can be read either way: the chat it is in decides, not the one on screen.
-        let text = "old photos الجامعة";
+        let text = "صور old pictures";
         let first = |prior: Option<f32>| preview_in(hushpeer_core::MsgKind::Regular, text, Some("You"), prior).chars().next();
         assert_eq!(first(Some(0.9)), Some('\u{200F}'));
         assert_eq!(first(Some(-0.9)), Some('\u{200E}'));

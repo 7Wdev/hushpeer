@@ -352,6 +352,7 @@ loop:
       result returns as an EngineInput (BundlesBuilt)
 ```
 
+- **One tick an iteration** (2026-12-30): of the ticks that wait, an iteration takes one, after all else that it takes. The timer sends one every 250 ms, whether the last was done or not, so a device whose tick takes longer would fall further and further behind.
 - **Receiving.** A burst of incoming bundles is processed in one iteration. Routing acks (`AckProduced`) reach the router only after the commit (M1b §11).
 - **The relay transaction comes before the frames** (M5a §5.3, 2026-12-23), also when an iteration had nothing to commit on the main DB, and at the tick. What a neighbour has seen of a bundle, a stop must not undo. If it fails, its frames wait for the next one, and no more are pulled meanwhile (`Engine::store_and_flush`). What it writes: M5a §5.4, "Written: what has changed".
 - **A commit that fails has taken nothing** (orch, issue #1, 7975627787; *built 2026-12-26,* `Engine::take_step`, `write_step`, `engine/blocked.rs`).
@@ -362,10 +363,10 @@ loop:
   - *Told once:* `StorageBlocked { on: true }` with an `Error` that says why, and `StorageBlocked { on: false }` when the step is written. What was written in that step goes by itself.
   - *A stop meanwhile* tries once more. If that fails too, nothing was stored, sent or acknowledged: whoever sent something still has it. What the user wrote in that one step is lost.
   - *A checkpoint that fails after a commit* is no failed commit (M1a §2.7).
-- **A full disk** (*built 2026-12-27*) is the normal case of a commit that fails. The store gives up its reserve (M1a §2.9), and the same step is written with that room at once, so normally nothing waits. The rules above hold all the same from then on (`StorageBlocked { on: true }`), until the reserve could be made again. A node that finds no room for it at its start begins like that.
+- **A full disk** (*built 2026-12-27*) is the normal case of a commit that fails. First, what strangers left in `relay.db` makes room, if it is much (M1a §2.9; *2026-12-28*): the same step is then written, and nobody notices. Otherwise the store gives up its reserve, and the same step is written with that room at once, so normally nothing waits. The rules above hold all the same from then on (`StorageBlocked { on: true }`), until the reserve could be made again. A node that finds no room for it at its start begins like that.
   - *Only what removes something is carried out and written meanwhile:* `Delete`, `Block`, `RevokeDevice`, `RevokeInvite`, a declined request, messages whose time is over, checkpoints. `EraseNow` (M5a §3.4) is carried out in any case, also while a step waits.
   - *A block or a revocation* is stored and works here at once: its sessions are gone, and nothing of theirs is opened any more. What tells the others is queued and leaves when there is space again: it goes to every contact, and the reserve may not hold so much. A revocation's manifest goes first, then its new address key set. Its command is told that the manifest waits, and `DeviceRevoked` comes with that commit (M5a §3.2).
-  - *`relay.db` isn't written:* the room isn't for what neighbours bring. So no frame leaves either.
+  - *`relay.db` isn't written:* the room isn't for what neighbours bring. So no frame leaves either. Only what gives room back is written: each try to make the reserve again first has what strangers left emptied, if it is much.
   - *The backup in the mailboxes* (M5a §6.1): a post or retag that comes to this device as a mailbox is dropped unstored and unanswered, and its owner hands it over again on the next link. What a mailbox says it holds is kept in memory, its last word, and taken when the storage takes it (also when it refuses that one write only).
   - *With the reserve used up too,* the step waits as above, and a delete is refused with its id.
 - **Crash recovery.**
@@ -599,7 +600,7 @@ pub struct Platform { vault, auth, power, multicast, lan_interfaces, net, clock,
 ### 7.2 Commands implemented in M3
 
 The commands are:
-- `CreateAccount { display_name }`, `RestoreFromPhrase { words, display_name }`, `ShowPhrase`;
+- `CreateAccount { display_name }`, `RestoreFromPhrase { words, display_name }`, `ShowPhrase { auth }` (as built since 2026-12-30: `auth` is the user authentication for this command alone, M5a §3.5; a wrong one gives `Error { NotAllowed }`);
 - `SetProfile { display_name }`;
 - `CreateInvite { kind: Single | Reusable }`, `RevokeInvite { id }`, `OpenInvite { link }`, `AnswerRequest { id, accept }`;
 - `Block { conv }`, `Unblock { conv }`;
@@ -608,7 +609,7 @@ The commands are:
 - `MarkRead { conv, up_to }`, `SetTyping { conv, on }`, `SetDisappearing { conv, seconds }`;
 - `SetSetting { key, value }`, `FetchPreview { url }`;
 - `ListConversations`, `LoadMessages { conv, before: Option<MessageId>, limit }`;
-- `Shutdown`. `Event::Stopped` answers it, once the databases are closed. **Dropping the `EventReceiver` stops the node too,** without that event, and waits for the engine's thread to end, 5 s at most: no process may end while the thread is at work, since the libraries clean up under it and a page read then crashes (2026-12-23).
+- `Shutdown`. `Event::Stopped` answers it, once the databases are closed. **Dropping the `EventReceiver` stops the node too,** without that event, and waits for the engine's thread to end: no process may end while the thread is at work, since the libraries clean up under it and a page read then crashes (2026-12-23). What was queued before is still done. The wait goes on for as long as the engine gets something done; it gives up after 30 s without one input or part of the end done (2026-12-29; before, 5 s in all, which ran out on a busy machine). **An app with a screen doesn't do that on its main thread** (orch, 2026-12-29): it can take longer than Android's 5 s. It sends `Shutdown`, goes on, and waits for `Stopped` elsewhere.
 
 The other HLD commands (`LinkDevice`, groups, calls, attachments) return `Error { kind: NotYet }`.
 

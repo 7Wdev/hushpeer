@@ -125,6 +125,13 @@ def run(seed, steps=40, loss=0.3, kinds="all", days=6, gaps=(60_000, H // 2, 2 *
         bad.append(f"blocks differ {bl}")
     if len(set(co)) > 1:
         bad.append(f"contacts differ {co}")
+    for x in ids:                                   # who has a row and isn't blocked is a contact, and only from after the last Block
+        for a in ACC:
+            row = ds[x].lww.get((1, a))
+            if (a in ds[x].contacts) != (row is not None and not ds[x].blocked(a)):
+                bad.append("a contact without its row, or a row without its contact")
+            if a in ds[x].contacts and row and row["id"] < max((key_op_id(o[2]) for o in made if o[1] == 5 and o[2][:32] == a), default=(0, b"")):
+                bad.append("a contact from before a block")
     want = tuple(expected_blocked(made, a) for a in ACC)
     if any(b != want for b in bl):
         bad.append(f"blocks wrong {bl} want {want}")

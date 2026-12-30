@@ -551,6 +551,34 @@ fn run(seed: u64, ops: usize, seen: &mut Seen) {
                 }
                 nodes[i].start_again(router(i, params(), now), i, now, seen);
             }
+            93 | 94 => {
+                // a full disk: what is carried for strangers makes room, and the cap comes up again (M1a §2.9)
+                let r = &mut nodes[i].r;
+                let cap = items(2 + rng.next_u64() % 15);
+                // what the relay quota counts, lowest first
+                let counted = |s: &Stores| {
+                    let mut v: Vec<_> = s.held.iter().filter(|(_, h)| h.store == StoreKind::Relay || h.store == StoreKind::Own && h.handed_on).map(|(id, h)| (h.key(), *id)).collect();
+                    v.sort_unstable();
+                    v
+                };
+                // a bucket's copy of a bundle that a relay carries too is one of its own
+                let copies = |s: &Stores| s.held.len() + s.beside.len() + s.aside.len();
+                let (was, all) = (counted(&r.stores), copies(&r.stores));
+                assert_eq!(was.len() as u64 * ITEM_SIZE, r.stores.relay_bytes());
+                r.set_relay_cap(cap);
+                assert_eq!((counted(&r.stores), copies(&r.stores)), (was.clone(), all), "a cap alone drops nothing");
+                if rng.next_u64().is_multiple_of(2) {
+                    let own = r.stores.dropped.len();
+                    r.trim_relay(cap);
+                    let gone = was.len() - was.len().min((cap / ITEM_SIZE) as usize);
+                    assert_eq!(counted(&r.stores), was[gone..], "the lowest go, and no more");
+                    assert_eq!(copies(&r.stores), all - gone, "nothing else goes");
+                    for what in std::iter::repeat_n("made room", gone).chain(std::iter::repeat_n("an own one made room", r.stores.dropped.len() - own)) {
+                        count(seen, what);
+                    }
+                }
+                nodes[i].check();
+            }
             _ => {}
         }
         if let Some(l) = down
@@ -604,7 +632,7 @@ fn the_list_of_changes_is_what_the_whole_comparison_finds() {
     }
     println!("{seen:?}");
     for what in [
-        "put", "put in a bucket", "put beside a relay's", "put beside, alone", "evicted for another owner", "failed on a full disk", "removed", "refused by the store", "failed", "started again", "evicted", "own Held", "own Aside", "own Dropped", "own Shown", "own ended", "case D", "case Dm", "case Dp", "case L", "case G", "case R",
+        "made room", "an own one made room", "put", "put in a bucket", "put beside a relay's", "put beside, alone", "evicted for another owner", "failed on a full disk", "removed", "refused by the store", "failed", "started again", "evicted", "own Held", "own Aside", "own Dropped", "own Shown", "own ended", "case D", "case Dm", "case Dp", "case L", "case G", "case R",
         "case F",
     ] {
         assert!(seen.get(what).copied().unwrap_or(0) >= 20, "too few: {what}");

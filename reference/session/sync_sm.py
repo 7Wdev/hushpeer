@@ -22,11 +22,15 @@ Rulings folded in (orch, 2026-12-16/17; Q-S1..Q-S7 and the six that followed):
   invite leaves no row;
 - a suppressed digest trigger, or a 256-op cut, sends one digest at the end of the hour;
 - on link up the pending ops go first, then the digest;
+- a block closes what was before it (2026-12-30, §4.3): the cut of an account is the greatest id
+  among its Blocks and those that its Unblocks name; kinds 1-3 below it are dropped and deleted, and
+  when the last standing Block is undone every row of kinds 1-3 of the account goes. `contacts` is
+  the effect: who is a contact on this device;
 - lists only over a live link (the 7-day mailbox path is not modelled).
 
 M5c's kinds (docs/spec/M5c-layouts.md §4 at a65adaa8, without HeardAhead; orch 2026-12-30):
 - Came (23) and Mark (24) live while their account is a contact (a kind 1 row), a Block of it is
-  known (a kind 5 row, standing or undone and not yet in sync_gone), or a ContactRemoved of it is
+  known (its cut: a kind 5 row, or the Unblock that names it, not yet in sync_gone), or a ContactRemoved of it is
   not yet in sync_gone (a kind 4 row). A Came also lives while its key can still open the door:
   way 1 or 2, and a personal link of V's stands (a kind 8 row whose value says so). Of the Came
   rows that nothing but the key keeps, the CAME_KEPT_MAX newest stay, by at_ms and then by key.
@@ -82,6 +86,7 @@ class Device:
         self.clock = 0
         self.manifest, self.revoked = set(manifest), set(revoked)
         self.lww = {}            # (kind, key) -> {"id": (counter, dev), "val": ..., "until": ms or None}
+        self.contacts = set()    # account_ids that are contacts here (the effect of kinds 1, 4, 5, 6)
         self.gone = set()        # (kind, key_hash, counter, dev)
         self.pending = {}        # peer -> set of (kind, key)
         self.links = {}          # peer -> time the link came up
@@ -143,6 +148,10 @@ class Device:
         r = self.lww.get((rk, ok))
         if r:
             best = r["id"]
+        if rk == 4:
+            cut = self.cut(ok)
+            if cut is not None and (best is None or cut > best):
+                best = cut
         kh = W.key_hash(self.shk, rk, ok)
         for g in self.gone:
             if g[0] == rk and g[1] == kh and (best is None or (g[2], g[3]) > best):
@@ -212,26 +221,57 @@ class Device:
         if cur is not None and cur["id"] >= oid:
             return out                                   # not newer: nothing changes
         until = now + W.SYNC_TOMBSTONE_MS if kind in COVERED_BY or kind == K_UNBLOCK else None
+        blockish = kind in (K_BLOCK, K_UNBLOCK)
+        cut_was, blocked_was = (self.cut(key[:32]), self.blocked(key[:32])) if blockish else (None, False)
         self.lww[(kind, key)] = {"id": oid, "val": val, "until": until}
         if kind == K_UNBLOCK:                              # Q-S19 (stand-in's revision): one mark per other device
             self.lww[(kind, key)]["marks"] = set(self.manifest - {self.dev})
         if kind in COVERED_BY:
-            ok = owner_key(kind, key)
-            for (k2, key2) in list(self.lww):
-                if k2 in COVERED_BY[kind] and owner_key(k2, key2) == ok and self.lww[(k2, key2)]["id"] < oid:
-                    del self.lww[(k2, key2)]
-            # orch ruling 2026-12-17 (the stand-in's fuzz): with no ContactAdded (InviteCreated) row
-            # left for the key, its rows of kinds 2 and 3 (9 and 10) go too, whatever their ids
-            head = COVERED_BY[kind][0]
-            if (head, ok) not in self.lww:
+            self._remove_below(kind, owner_key(kind, key), oid, now)
+        if blockish:
+            acct = key[:32]
+            cut = self.cut(acct)
+            if cut is not None and (cut_was is None or cut > cut_was):
+                self._remove_below(4, acct, cut, now)
+            if self.blocked(acct):
+                self.contacts.discard(acct)
+            elif blocked_was:
                 for (k2, key2) in list(self.lww):
-                    if k2 in COVERED_BY[kind][1:] and owner_key(k2, key2) == ok:
+                    if k2 in COVERED_BY[4] and key2[:32] == acct:
                         del self.lww[(k2, key2)]
-                        self.ev(now, f"kind {k2} row with no kind {head} row left deleted (orphan)")
+                        self.ev(now, f"kind {k2} row deleted: the block is over")
+        if kind == 1 and not self.blocked(key):
+            self.contacts.add(key)
         if kind == K_BLOCKED_BY and key[40] == 2 and self.lww.pop((K_BLOCKED_BY, key[:40] + b"\x01"), None):
             self.ev(now, "BlockedBy (it stands) deleted by its end")
         self._sweep_m5c(now)
         return out
+
+    def _remove_below(self, removal, ok, oid, now):
+        """What a removal with id `oid` deletes, and the contact with it if no kind 1 row is left."""
+        for (k2, key2) in list(self.lww):
+            if k2 in COVERED_BY[removal] and owner_key(k2, key2) == ok and self.lww[(k2, key2)]["id"] < oid:
+                del self.lww[(k2, key2)]
+        # orch ruling 2026-12-17 (the stand-in's fuzz): with no ContactAdded (InviteCreated) row
+        # left for the key, its rows of kinds 2 and 3 (9 and 10) go too, whatever their ids
+        head = COVERED_BY[removal][0]
+        if (head, ok) not in self.lww:
+            for (k2, key2) in list(self.lww):
+                if k2 in COVERED_BY[removal][1:] and owner_key(k2, key2) == ok:
+                    del self.lww[(k2, key2)]
+                    self.ev(now, f"kind {k2} row with no kind {head} row left deleted (orphan)")
+            if removal == 4:
+                self.contacts.discard(ok)
+
+    def cut(self, account_id):
+        """The newest Block of the account known here: its row, or an Unblock's name for it."""
+        ids = []
+        for (k, key), r in self.lww.items():
+            if k in (K_BLOCK, K_UNBLOCK) and key[:32] == account_id:
+                named = key_op_id(key)
+                if k == K_BLOCK or named < r["id"]:
+                    ids.append(named)
+        return max(ids, default=None)
 
     # --- M5c: what keeps a Came or a Mark ----------------------------------------------------------
     def _personal_link(self):
@@ -242,7 +282,7 @@ class Device:
         acct = key[:32]
         if (1, acct) in self.lww or (4, acct) in self.lww:
             return True
-        if any(k == K_BLOCK and kk[:32] == acct for (k, kk) in self.lww):
+        if self.cut(acct) is not None:          # its row, or an Unblock that names it (layouts §4)
             return True
         if kind == K_CAME and key[40] in (1, 2) and self._personal_link():
             return "key"
@@ -345,6 +385,7 @@ class Device:
                 row["marks"] = set(self.manifest - {self.dev, from_device})
             self.lww[(kind, key)] = row
             self.clock = max(self.clock, r["id"][0])
+        self.contacts = {key for (kind, key) in self.lww if kind == 1 and not self.blocked(key)}
         self.gone |= set(gone)
         self._sweep_m5c(0)
 

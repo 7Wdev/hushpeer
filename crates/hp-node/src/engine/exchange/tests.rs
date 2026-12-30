@@ -114,6 +114,16 @@ impl Net {
         self.p.m.up(id, a, kind);
         self.carry();
     }
+    /// An internet link that A dialed: its event names `whose` at A, and nobody at B.
+    fn up_named(&mut self, id: u64, whose: Vec<DevKey>) {
+        let (a, b) = (self.p.e.node, self.p.m.node);
+        self.far.insert((A, id), Far::Peer);
+        self.far.insert((B, id), Far::Peer);
+        self.up_ms.insert(id, self.now());
+        self.p.e.up_of(id, b, LinkKind::Internet, whose);
+        self.p.m.up(id, a, LinkKind::Internet);
+        self.carry();
+    }
     fn up_to(&mut self, i: usize, id: u64, peer: [u8; 32], kind: LinkKind, far: Far) {
         self.far.insert((i, id), far);
         self.up_ms.insert(id, self.now());
@@ -303,7 +313,7 @@ fn every_link_gets_the_same_frames_at_the_same_times() {
         assert_eq!(n.told(A, 7), real.then_some(b), "{who:?} {kind:?}");
         assert_eq!(n.bound(A), if who == Who::Contact { vec![(7, b)] } else { vec![] }, "{who:?} {kind:?}");
         assert_eq!(n.bound(B).len(), usize::from(who == Who::Contact));
-        let answer = if matches!(who, Who::Silent | Who::ClaimsSilent) { 3_000 } else { 2_000 };
+        let answer = if matches!(who, Who::Silent | Who::ClaimsSilent) { ms(EXCHANGE_ANSWER_LATEST) } else { 2_000 };
         assert_eq!(n.frames(A, 7), vec![(1_000, ENVELOPE_LEN, 0x11), (answer, ENVELOPE_LEN, 0x11)], "{who:?} {kind:?}");
         if who == Who::Contact {
             assert_eq!(n.frames(B, 7), n.frames(A, 7), "both ends alike");
@@ -417,8 +427,8 @@ fn an_unanswered_offer_makes_the_next_one_wait_longer_and_hearing_from_the_devic
         let r = n.claims(Some(B), *id % 200 + 20);
         let l = *id % 200 + 20;
         n.up_to(A, l, [*id as u8; 32], LinkKind::Lan, Far::Other(r, vec![]));
-        n.run(4_000);
-        assert_eq!(n.frames(A, l).iter().map(|f| f.0).collect::<Vec<_>>(), vec![1_000, 3_000], "the same frames, waiting or not");
+        n.run(ms(EXCHANGE_ANSWER_LATEST) + 1_000);
+        assert_eq!(n.frames(A, l).iter().map(|f| f.0).collect::<Vec<_>>(), vec![1_000, ms(EXCHANGE_ANSWER_LATEST)], "the same frames, waiting or not");
         let told = n.told(A, l);
         n.down(l);
         n.sent[A].clear();
@@ -692,8 +702,8 @@ fn a_real_offer_is_committed_a_tick_before_it_goes() {
     n.sleep(1_750);
     n.run(250);
     assert!(n.frames(A, 8).is_empty());
-    n.run(1_000);
-    assert_eq!(n.frames(A, 8).iter().map(|f| f.0).collect::<Vec<_>>(), vec![2_250, 3_000]);
+    n.run(ms(EXCHANGE_ANSWER_LATEST));
+    assert_eq!(n.frames(A, 8).iter().map(|f| f.0).collect::<Vec<_>>(), vec![2_250, ms(EXCHANGE_ANSWER_LATEST)]);
 }
 
 /// The first two `Flow` frames on a link that isn't bound are tried, and no other: a third that a
@@ -755,6 +765,65 @@ fn on_the_internet_an_offer_goes_to_the_node_key_that_the_device_has_published()
     assert_eq!(n.told(A, 8), None);
 }
 
+/// The internet node says whose a link is in an event of its own too (`ContactEndpoint`), and a busy
+/// device may read that only after its one offer was made. So the link's own event names the contact
+/// (`LinkEvent::Up`). Found by M6 under load (`docs/reports/M5a.md`): A had links to its three mailboxes
+/// and one was bound, so the other two got no backup for as long as the links were up.
+#[test]
+fn a_link_is_proven_also_if_its_contact_is_found_after_the_offer() {
+    let mut n = Net::new("ex-late", 741);
+    let (a, b, bn) = (n.key(A), n.key(B), n.p.m.node);
+    n.up_named(7, vec![b]);
+    n.run(1_500);
+    n.found(A, bn);
+    n.run(2_500);
+    assert_eq!((n.bound(A), n.bound(B)), (vec![(7, b)], vec![(7, a)]));
+    n.down(7);
+    // the name holds for that link alone, and only for a contact's device: not for this device, nor
+    // for one that is no contact, and not for one that is blocked
+    n.live(A).contact_node.clear();
+    for (id, whose) in [(8, vec![]), (9, vec![a, ([0x77; 32], [7; 16])])] {
+        n.up_named(id, whose);
+        n.run(5_000);
+        assert_eq!((n.told(A, id), n.bound(A)), (None, vec![]));
+        n.down(id);
+    }
+    n.p.clock.0.fetch_add(ms(OFFER_WAIT_MIN), Ordering::Relaxed);
+    n.live(A).dev.block(b.0);
+    n.up_named(10, vec![b]);
+    n.run(5_000);
+    assert_eq!((n.told(A, 10), n.bound(A)), (None, vec![]), "blocked");
+}
+
+/// Orch's condition (8199126055): the same with an engine that is held up for 5 s, before it reads that
+/// the link is up or after, at the end that dialed or at the other one.
+#[test]
+fn a_link_is_proven_also_if_an_engine_is_held_up() {
+    for (k, (who, first)) in [(A, true), (A, false), (B, true), (B, false)].into_iter().enumerate() {
+        let mut n = Net::new(&format!("ex-held-{k}"), 760 + 10 * k as u64);
+        let (a, b) = (n.key(A), n.key(B));
+        let (an, bn) = (n.p.e.node, n.p.m.node);
+        for i in [A, B] {
+            n.far.insert((i, 7), Far::Peer);
+        }
+        n.up_ms.insert(7, n.now());
+        let up = |n: &mut Net, i: usize| if i == A { n.p.e.up_of(7, bn, LinkKind::Internet, vec![b]) } else { n.p.m.up(7, an, LinkKind::Internet) };
+        up(&mut n, 1 - who);
+        if !first {
+            up(&mut n, who);
+        }
+        n.pause(who);
+        n.carry();
+        n.run(5_000);
+        if first {
+            up(&mut n, who);
+        }
+        n.resume(who);
+        n.run(5_000);
+        assert_eq!((n.bound(A), n.bound(B)), (vec![(7, b)], vec![(7, a)]), "engine {who}, before the link {first}");
+    }
+}
+
 /// A clock that is set back holds no frame back.
 #[test]
 fn a_clock_set_back_holds_nothing_back() {
@@ -764,10 +833,10 @@ fn a_clock_set_back_holds_nothing_back() {
     n.run(500);
     n.p.clock.0.fetch_sub(2 * HOUR, Ordering::Relaxed);
     n.up_ms.insert(71, n.up_ms[&71] - 2 * HOUR);
-    n.run(4_000);
+    n.run(ms(EXCHANGE_ANSWER_LATEST) + 1_000);
     let at: Vec<u64> = n.frames(A, 71).iter().map(|f| f.0).collect();
     // the tick that sees the new time counts as none
-    assert_eq!(at, vec![1_250, 3_250]);
+    assert_eq!(at, vec![1_250, ms(EXCHANGE_ANSWER_LATEST) + 250]);
     let now = n.now();
     let b = n.key(B);
     let w = &n.live(A).exchange.waits[&(b, true)];

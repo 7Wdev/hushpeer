@@ -178,6 +178,8 @@ pub(crate) struct Search {
     shares: u64,
     share_ms: u64,
     order: u64,
+    /// See [`Search::heard`]; `None`: the time itself.
+    heard_ms: Option<u64>,
 }
 
 impl Search {
@@ -197,11 +199,24 @@ impl Search {
             shares: 1,
             share_ms: now,
             order: 0,
+            heard_ms: None,
         };
         for w in s.week.saturating_sub(RECOVERY_LOOKBACK_WEEKS - 1)..=s.week {
             s.look_in(keys, w);
         }
         s
+    }
+
+    /// Whatever came before `heard` has been told here (`Engine::heard`).
+    pub fn heard(&mut self, heard: u64) {
+        self.heard_ms = Some(heard);
+    }
+
+    /// The time that the waits for a holder go by. An answer that lies in the queue of a slow device is not
+    /// the holder's fault: taken for one that drips, the only mailbox would lose its place, and its set would
+    /// begin anew.
+    fn told(&self, now: u64) -> u64 {
+        self.heard_ms.map_or(now, |h| h.min(now))
     }
 
     fn look_in(&mut self, keys: &RecoveryKeys, week: u32) {
@@ -210,13 +225,16 @@ impl Search {
     }
 
     /// The tags whose holders are sought: every week's version 1 copy and piece 0. When the week
-    /// turns during the search the new one's come in: another own device's retag moves the blob.
+    /// turns during the search the new one's come in: another own device's retag moves the blob. The
+    /// newest week comes first, and in it the blob: most accounts were in use until the restore.
     pub fn tags(&mut self, keys: &RecoveryKeys, now: u64) -> Vec<Tag> {
         if week_of(now) == self.week.saturating_add(1) {
             self.week = week_of(now);
             self.look_in(keys, self.week);
         }
-        self.v1.keys().chain(self.v2.keys()).copied().collect()
+        let mut v: Vec<(std::cmp::Reverse<u32>, bool, Tag)> = self.v2.iter().map(|(t, w)| (std::cmp::Reverse(*w), false, *t)).chain(self.v1.iter().map(|(t, w)| (std::cmp::Reverse(*w), true, *t))).collect();
+        v.sort_unstable();
+        v.into_iter().map(|(_, _, t)| t).collect()
     }
 
     /// The first pieces' among them.
@@ -228,9 +246,10 @@ impl Search {
     /// further ones would be another set's: a set is being fetched, or will be when its holder has
     /// waited, or its first piece is asked for.
     pub fn busy(&self, now: u64) -> Vec<Holder> {
-        let sets = self.sets.iter().filter(|s| !stuck(s, now)).map(|s| s.holder);
+        let told = self.told(now);
+        let sets = self.sets.iter().filter(|s| !stuck(s, told)).map(|s| s.holder);
         let next = self.queue.iter().filter(|q| q.last && self.record(q.holder).wait_until_ms > now && self.bad_until(q.holder, &q.first) <= now).map(|q| q.holder);
-        let laps = self.laps.iter().filter(|(_, l)| l.runs(now)).map(|((h, _), _)| *h);
+        let laps = self.laps.iter().filter(|(_, l)| l.runs(told)).map(|((h, _), _)| *h);
         sets.chain(next).chain(laps).collect::<BTreeSet<_>>().into_iter().collect()
     }
 
@@ -260,6 +279,7 @@ impl Search {
 
     /// Gives the places away, and returns the pieces to ask now, each holder's together.
     pub fn asks(&mut self, keys: &RecoveryKeys, now: u64) -> Vec<(Holder, Vec<Tag>)> {
+        let told = self.told(now);
         // a clock set back must not keep a place, or a holder waiting, for good
         for s in &mut self.sets {
             s.begun_ms = s.begun_ms.min(now);
@@ -274,7 +294,7 @@ impl Search {
         for l in self.laps.values_mut() {
             l.last_ms = l.last_ms.min(now);
         }
-        self.laps.retain(|_, l| l.runs(now) || now.saturating_sub(l.last_ms) < BACKOFF_MS);
+        self.laps.retain(|_, l| l.runs(told) || now.saturating_sub(l.last_ms) < BACKOFF_MS);
         // counted, not taken from the clock's distance to the start: no share is lost or given twice
         self.share_ms = self.share_ms.min(now);
         while self.shares < SHARES && now.saturating_sub(self.share_ms) >= SHARE_MS {
@@ -300,6 +320,11 @@ impl Search {
         out
     }
 
+    /// The first tag of the set that `holder` is asked for `tags` of. `None`: they are first ones.
+    pub fn first_of(&self, keys: &RecoveryKeys, holder: Holder, tags: &[Tag]) -> Option<Tag> {
+        self.sets.iter().find(|s| s.holder == holder && tags.iter().all(|t| s.asked.contains(t))).map(|s| keys.piece_tag(s.week, 0))
+    }
+
     fn v1_copy(&mut self, keys: &RecoveryKeys, tag: &Tag, week: u32, bytes: &[u8]) -> Option<Found> {
         let h = hash(bytes);
         if self.opened.contains(&h) {
@@ -313,6 +338,7 @@ impl Search {
     }
 
     fn first_piece(&mut self, holder: Holder, week: u32, bytes: Option<&[u8]>, now: u64) {
+        let told = self.told(now);
         let same = |h: Holder, w: u32| (h, w) == (holder, week);
         let Some(bytes) = bytes else {
             self.queue.retain(|q| !same(q.holder, q.week));
@@ -322,7 +348,7 @@ impl Search {
         for q in self.queue.iter_mut().filter(|q| q.holder == holder) {
             q.last = false;
         }
-        if self.sets.iter().any(|s| same(s.holder, s.week) && !stuck(s, now)) {
+        if self.sets.iter().any(|s| same(s.holder, s.week) && !stuck(s, told)) {
             return;
         }
         let first = hash(bytes);
@@ -357,8 +383,9 @@ impl Search {
     /// `until`: it is asked for the next one, until all have had their turn. Then for as long
     /// again, if it isn't at the one that may be tried first.
     fn next_first(&mut self, holder: Holder, week: u32, first: [u8; 32], until: u64, now: u64) {
+        let told = self.told(now);
         // no question between the pieces of a set
-        if self.sets.iter().any(|s| s.holder == holder && !stuck(s, now)) {
+        if self.sets.iter().any(|s| s.holder == holder && !stuck(s, told)) {
             return;
         }
         let new = Lap { seen: Vec::new(), asks: 0, open: true, last_ms: now };
@@ -366,7 +393,7 @@ impl Search {
             Entry::Vacant(e) => e.insert(new),
             Entry::Occupied(e) => {
                 let l = e.into_mut();
-                if !l.runs(now) {
+                if !l.runs(told) {
                     // an answer that nobody asked for begins none so soon
                     if now.saturating_sub(l.last_ms) < BACKOFF_MS {
                         return;
@@ -398,7 +425,8 @@ impl Search {
     }
 
     fn asked_first(&self, holder: Holder, now: u64) -> bool {
-        self.laps.range((holder, 0)..=(holder, u32::MAX)).any(|(_, l)| l.runs(now))
+        let told = self.told(now);
+        self.laps.range((holder, 0)..=(holder, u32::MAX)).any(|(_, l)| l.runs(told))
     }
 
     fn piece(&mut self, keys: &RecoveryKeys, account_id: &[u8; 32], holder: Holder, tag: &Tag, bytes: Option<&[u8]>, now: u64) -> Option<Found> {
@@ -504,12 +532,13 @@ impl Search {
     fn late(&self, s: &Set, now: u64) -> bool {
         let pace = GRACE_MS.saturating_add(s.got.saturating_mul(PIECE_MS));
         let r = self.record(s.holder);
-        now.saturating_sub(s.begun_ms) >= pace.saturating_mul(u64::from(r.sets.saturating_sub(r.lies).saturating_sub(r.bad).max(1)))
+        self.told(now).saturating_sub(s.begun_ms) >= pace.saturating_mul(u64::from(r.sets.saturating_sub(r.lies).saturating_sub(r.bad).max(1)))
     }
 
     /// Gives one place to the first in line that can have one: free, or that of a late set whose
     /// holder lied no less. `false` if nobody can.
     fn fill(&mut self, keys: &RecoveryKeys, now: u64) -> bool {
+        let told = self.told(now);
         let mut line: Vec<usize> = (0..self.queue.len()).collect();
         line.sort_by_key(|&i| self.place(i));
         for i in line {
@@ -521,7 +550,7 @@ impl Search {
             let same = self.sets.iter().filter(|s| s.first == q.first).count() >= SAME_MAX;
             let mut goes = None;
             if let Some(k) = self.sets.iter().position(|s| s.holder == q.holder) {
-                if !self.sets.get(k).is_some_and(|s| stuck(s, now)) {
+                if !self.sets.get(k).is_some_and(|s| stuck(s, told)) {
                     continue;
                 }
                 goes = Some(k);

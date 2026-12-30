@@ -172,7 +172,7 @@ fn client(world: &World, store: &SimDhtStore, h: hp_netsim::HostId, seed: u8, ta
     cfg.pow_bits = 4;
     let c = SimNode::start(world, store, h, cfg, u64::from(seed));
     c.net.send(NetCmd::SetOwn(own(seed)));
-    c.net.send(NetCmd::SetMyTags(Tags(tags.to_vec())));
+    c.net.send(NetCmd::SetMyTags { tags: Tags(tags.to_vec()), held: Default::default() });
     c
 }
 
@@ -183,7 +183,7 @@ fn inviter(world: &World, store: &SimDhtStore, h: hp_netsim::HostId, seed: u8, t
     let c = SimNode::start(world, store, h, cfg, u64::from(seed));
     c.net.send(NetCmd::SetOwn(own(seed)));
     c.net.send(NetCmd::SetInviteCache(tags.iter().map(|t| (*t, hp_net::tagdir::Sealed(vec![seed; 300]), true)).collect()));
-    c.net.send(NetCmd::SetMyTags(Tags(tags.to_vec())));
+    c.net.send(NetCmd::SetMyTags { tags: Tags(tags.to_vec()), held: Default::default() });
     c
 }
 
@@ -313,7 +313,7 @@ async fn an_anchor_serves_a_tag_for_every_client_that_registers_it() {
     let t = [0x44; 8];
     c.net.send(NetCmd::SetInviteCache(vec![(t, hp_net::tagdir::Sealed(vec![1; 300]), true)]));
     assert!(wait_for(&mut c.events, 30, |e| matches!(e, NetEvent::InviteCached)).await.is_some());
-    d.net.send(NetCmd::SetMyTags(Tags(vec![TAGS[0], t])));
+    d.net.send(NetCmd::SetMyTags { tags: Tags(vec![TAGS[0], t]), held: Default::default() });
     assert!(wait_for(&mut d.events, 30, |e| matches!(e, NetEvent::Registered { ok: 1, refused: 1 })).await.is_some(), "a cached invite's requests go to its inviter alone");
     // and a bundle cannot be cached on a tag that somebody else uses, linked or not
     d.net.send(NetCmd::SetInviteCache(vec![(TAGS[1], hp_net::tagdir::Sealed(vec![2; 300]), true)]));
@@ -337,7 +337,7 @@ async fn a_client_of_a_full_anchor_finds_another_one() {
     let (mut r, _, hc) = relay_and_client(&world, &store);
     assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
     let own_tags = |n: u32| Tags((0..n).map(|i| (u64::from(i) << 8 | 0x99).to_be_bytes()).collect());
-    r.net.send(NetCmd::SetMyTags(own_tags(1_998)));
+    r.net.send(NetCmd::SetMyTags { tags: own_tags(1_998), held: Default::default() });
     let mut c = client(&world, &store, hc, 1, &TAGS);
     assert!(wait_for(&mut c.events, 120, |e| matches!(e, NetEvent::Registered { ok: 2, refused: 1 })).await.is_some(), "room for two");
     assert!(wait_for(&mut c.events, 120, |e| matches!(e, NetEvent::Anchored { .. })).await.is_none(), "there is no other relay yet");
@@ -349,10 +349,10 @@ async fn a_client_of_a_full_anchor_finds_another_one() {
     let mut r2 = SimNode::start(&world, &store, h2, cfg, 10);
     r2.net.send(NetCmd::SetOwn(own(10)));
     assert!(wait_for(&mut r2.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
-    assert!(wait_for(&mut c.events, 90, |e| matches!(e, NetEvent::Anchored { anchors: 2 })).await.is_some(), "it takes the second one too");
+    assert!(wait_for(&mut c.events, 90, |e| matches!(e, NetEvent::Anchored { anchors: 2, .. })).await.is_some(), "it takes the second one too");
     assert!(wait_for(&mut c.events, 5, registered).await.is_some(), "which has room for all");
     // the first one needs the room for itself
-    r.net.send(NetCmd::SetMyTags(own_tags(2_000)));
+    r.net.send(NetCmd::SetMyTags { tags: own_tags(2_000), held: Default::default() });
     assert!(wait_for(&mut r.events, 5, |e| matches!(e, NetEvent::ServedTags(s) if s.0.is_empty())).await.is_some());
     assert!(wait_for(&mut c.events, 5, |e| matches!(e, NetEvent::Registered { ok: 0, refused: 1 })).await.is_some(), "told");
     c.shutdown();
@@ -375,8 +375,275 @@ async fn a_client_registers_its_first_64_tags() {
     assert!(wait_for(&mut c.events, 60, |e| matches!(e, NetEvent::Registered { refused, .. } if *refused > 0)).await.is_none(), "it is refused nothing");
     // it drops them all for others: more than one message holds
     let tags: Vec<[u8; 8]> = (0..30u64).map(|i| (i << 8 | 0x78).to_be_bytes()).collect();
-    c.net.send(NetCmd::SetMyTags(Tags(tags)));
+    c.net.send(NetCmd::SetMyTags { tags: Tags(tags), held: Default::default() });
     assert!(wait_for(&mut r.events, 30, |e| matches!(e, NetEvent::ServedTags(s) if s.0.len() == 30)).await.is_some(), "the old ones are gone");
     c.shutdown();
     r.shutdown();
+}
+
+/// M4 §6.1: a client registers the tags of its invites, its joins and its old sets, but it never asks
+/// who holds something under them: others know them too, could announce an address there, and would
+/// learn the client's when it comes. It goes to who is announced under the tags that only its
+/// contacts know, and to its own anchors.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_client_goes_to_nobody_who_announces_a_tag_that_others_know() {
+    use hp_net::dht::DhtApi;
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let (mut r, _, hc) = relay_and_client(&world, &store);
+    let hx = world.add_host(Ipv4Addr::new(203, 0, 113, 66), None);
+    let _x = world.bind(hx, hp_netsim::NODE_PORT);
+    world.tap(hx);
+    let x = SimDht::new(&world, hx, hp_netsim::NODE_PORT, &store);
+    for t in TAGS {
+        x.announce(hp_net::tagdir::held_infohash(&t), Some(hp_netsim::NODE_PORT)).await.unwrap();
+    }
+    assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
+    let mut c = inviter(&world, &store, hc, 1, &TAGS);
+    assert!(wait_for(&mut c.events, 120, registered).await.is_some(), "registered");
+    // what a client tells its engine to keep for the next start
+    let had = |e: &NetEvent| matches!(e, NetEvent::AnchorsHad(h) if h.0.len() == 1);
+    assert!(wait_for(&mut c.events, 10, had).await.is_some(), "it remembers its anchor");
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(world.tapped().len(), 0, "the client came to somebody who only said to hold something for it");
+    // control: under a tag that only its contacts know it does ask, once a minute
+    c.net.send(NetCmd::AskHoldersOf(Tags(vec![TAGS[0]])));
+    tokio::time::sleep(Duration::from_secs(65)).await;
+    assert!(!world.tapped().is_empty(), "control: X is found under a tag that the client asks for");
+    c.shutdown();
+    r.shutdown();
+}
+
+/// For the friend test (orch, issue #1, 8219585102): the event of a new anchor says whether this device
+/// had one there before, so a trace tells a change of anchor from a link that came back.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_anchor_that_comes_back_is_told_from_a_new_one() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let (mut r, hr, hc) = relay_and_client(&world, &store);
+    assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
+    let mut c = client(&world, &store, hc, 1, &TAGS);
+    let last = std::cell::Cell::new(None);
+    let anchored = |e: &NetEvent| if let NetEvent::Anchored { anchors, had } = e { last.set(Some((*anchors, *had))); true } else { false };
+    assert!(wait_for(&mut c.events, 120, anchored).await.is_some());
+    assert_eq!(last.get(), Some((1, false)), "a new one");
+    assert!(wait_for(&mut c.events, 10, |e| matches!(e, NetEvent::AnchorsHad(_))).await.is_some());
+    world.block(hr, hc);
+    assert!(wait_for(&mut c.events, 120, |e| matches!(e, NetEvent::AnchorLost { .. })).await.is_some());
+    world.unblock(hr, hc);
+    assert!(wait_for(&mut c.events, 900, anchored).await.is_some());
+    assert_eq!(last.get(), Some((1, true)), "the one that it had");
+    c.shutdown();
+    r.shutdown();
+}
+
+/// M4 §6.1, *Held*: whoever knows a tag can ask the DHT whether its client is on, since an anchor
+/// announces a tag of a client that is away differently. For a tag with the mark "held" it looks the
+/// same all the time, in the DHT and to somebody else who registers it at the same anchor.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn nobody_sees_by_a_held_tag_whether_its_client_is_on() {
+    use std::cell::Cell;
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let (mut r, hr, hv) = relay_and_client(&world, &store);
+    assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
+    let (own_set, old, later) = ([0x61; 8], [0x62; 8], [0x63; 8]);
+    let mut v = client(&world, &store, hv, 1, &[]);
+    v.net.send(NetCmd::SetMyTags { tags: Tags(vec![own_set, old, later]), held: Tags(vec![old]) });
+    assert!(wait_for(&mut v.events, 120, registered).await.is_some(), "registered");
+    // (an announcement takes seconds with a real DHT's times, and goes one after another)
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let here = |t: &[u8; 8]| store.announced(&hp_net::tagdir::tag_infohash(t));
+    let away = |t: &[u8; 8]| store.announced(&hp_net::tagdir::held_infohash(t));
+    assert_eq!((here(&own_set), away(&own_set)), (1, 0), "control: a tag without the mark says that it is on");
+    assert_eq!((here(&old), away(&old)), (0, 1), "with it, V is on");
+    // a tag gets the mark later, when V blocks somebody
+    assert_eq!((here(&later), away(&later)), (1, 0));
+    v.net.send(NetCmd::SetMyTags { tags: Tags(vec![own_set, old, later]), held: Tags(vec![old, later]) });
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(away(&later), 1, "the anchor hears of the mark at once");
+    // Tom, who knows the tag, registers it at the same anchor, once with V on and once without
+    let mut told = Vec::new();
+    for (i, on) in [true, false].into_iter().enumerate() {
+        if !on {
+            world.block(hr, hv);
+            assert!(wait_for(&mut v.events, 120, |e| matches!(e, NetEvent::AnchorLost { .. })).await.is_some());
+            tokio::time::sleep(hp_wire::consts::RELAY_ANNOUNCE + Duration::from_secs(120)).await;
+            assert_eq!(away(&own_set), 1, "control: a tag without the mark says that it is away");
+            assert_eq!(away(&old), 1, "with it, V is away");
+        }
+        let ht = world.add_host(Ipv4Addr::new(192, 0, 2, 20 + i as u8), None);
+        let mut tom = client(&world, &store, ht, 2 + i as u8, &[]);
+        tom.net.send(NetCmd::SetMyTags { tags: Tags(vec![old]), held: Tags(vec![old]) });
+        // it gets the tag, as any client does
+        let got = Cell::new(None);
+        let answer = |e: &NetEvent| matches!(e, NetEvent::Registered { ok, refused } if got.replace(Some((*ok, *refused))).is_none());
+        assert!(wait_for(&mut tom.events, 120, answer).await.is_some(), "Tom is told");
+        told.push(got.get());
+        tom.shutdown();
+    }
+    assert_eq!(told, [Some((1, 0)); 2], "Tom is told the same");
+    assert_eq!(here(&old), 0, "and it is never announced as one that is on");
+    v.shutdown();
+    r.shutdown();
+}
+
+/// M4 §6.1, *Senders* (orch, issue #1, 8198191634): Rita's contacts all know her tags. One of them, X,
+/// announces an address of its own as her anchor. Somebody else who writes to her must not come
+/// there: X would learn that one's address, and when they are on. The sender's anchor comes instead.
+/// Without one the sender waits a minute, and goes only for a contact.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_sender_goes_to_nobody_who_announces_the_tag_it_writes_to() {
+    use hp_net::dht::DhtApi;
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let (mut r, hr, hs) = relay_and_client(&world, &store);
+    let hx = world.add_host(Ipv4Addr::new(203, 0, 113, 66), None);
+    let _x = world.bind(hx, hp_netsim::NODE_PORT);
+    world.tap(hx);
+    let x = SimDht::new(&world, hx, hp_netsim::NODE_PORT, &store);
+    let (rita, group) = ([0x52; 8], [0x53; 8]);
+    for t in [rita, group] {
+        x.announce(hp_net::tagdir::tag_infohash(&t), Some(hp_netsim::NODE_PORT)).await.unwrap();
+    }
+    assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
+    let relay = Ipv4Addr::new(203, 0, 113, 100);
+    let sender = |w: &World| w.tapped().iter().filter(|a| *a.ip() != relay).count();
+    // the sender has an anchor of its own
+    let mut s = client(&world, &store, hs, 1, &TAGS);
+    assert!(wait_for(&mut s.events, 120, registered).await.is_some(), "registered");
+    assert_eq!(world.tapped().len(), 0, "control: nobody comes to X before");
+    let seek = |contacts: &[[u8; 8]], others: &[[u8; 8]]| NetCmd::SeekTags { contacts: Tags(contacts.to_vec()), others: Tags(others.to_vec()) };
+    // (as the engine does, again and again: a lookup can find nothing)
+    for _ in 0..30 {
+        s.net.send(seek(&[rita], &[group]));
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
+    assert_eq!(sender(&world), 0, "the sender came to somebody who only said to be her anchor");
+    let came = world.tapped().len();
+    assert!(came > 0, "control: its anchor did");
+    // X shows no relay's hello: the anchor doesn't try it again at every asking
+    for _ in 0..8 {
+        s.net.send(seek(&[rita], &[group]));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+    assert_eq!(world.tapped().len(), came, "one try in ten minutes");
+    // its anchor goes away. For a minute it waits for another one
+    world.block(hr, hs);
+    assert!(wait_for(&mut s.events, 120, |e| matches!(e, NetEvent::AnchorLost { .. })).await.is_some());
+    for _ in 0..50 {
+        s.net.send(seek(&[rita], &[group]));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!(sender(&world), 0, "it waits");
+    for _ in 0..90 {
+        s.net.send(seek(&[], &[rita, group]));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!(sender(&world), 0, "to nobody who is no contact, however long");
+    // (a lookup takes seconds with a real DHT's times and can find nothing; a search for anchors that
+    // finds no relay starts the minute again)
+    for _ in 0..20 {
+        s.net.send(seek(&[rita], &[group]));
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        if sender(&world) > 0 {
+            break;
+        }
+    }
+    assert!(sender(&world) > 0, "for a contact it goes itself then");
+    s.shutdown();
+    r.shutdown();
+}
+
+/// M5a §6.3: a mailbox behind a NAT holds a backup of three pieces, and a restored device R asks for it
+/// by the mailbox's anchor. How long R takes, from its first question, while `others` links ask that
+/// anchor for four of the mailbox's own tags, 50 times a second.
+async fn a_backup_fetched_beside(others: u8) -> Duration {
+    use hp_net::tagdir::Sealed;
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 50), None);
+    let behind = |last: u8| {
+        let n = world.add_nat(NatCfg::new(Mapping::EndpointIndependent, Filtering::AddressPortDependent), Ipv4Addr::new(192, 0, 2, last), None);
+        world.add_host(Ipv4Addr::new(10, 0, 0, last), Some(n))
+    };
+    let (own_tags, pieces) = ([[0x74u8; 8], [0x75; 8], [0x76; 8], [0x77; 8]], [[1u8; 8], [2; 8], [3; 8]]);
+    let mut rcfg = NetConfig::new(false);
+    (rcfg.relay, rcfg.pow_bits) = (true, 4);
+    let mut relay = SimNode::start(&world, &store, hr, rcfg, 1);
+    relay.net.send(NetCmd::SetOwn(own(1)));
+    assert!(wait_for(&mut relay.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some(), "relay identity");
+    let mut b = client(&world, &store, behind(2), 2, &own_tags);
+    b.net.send(NetCmd::SetKept { tags: Tags(pieces.to_vec()), first: Tags(vec![pieces[0]]) });
+    // its own tags and the first piece's
+    for n in [own_tags.len(), 1] {
+        assert!(wait_for(&mut b.events, 120, |e| matches!(e, NetEvent::Registered { ok, refused: 0 } if *ok == n)).await.is_some(), "the mailbox's tags");
+    }
+    let net = b.net.clone();
+    let mailbox = tokio::spawn(async move {
+        while let Some(e) = b.events.recv().await {
+            if let NetEvent::PieceAsked { link, ask, tag } = e {
+                assert!(pieces.contains(&tag.0), "it is asked for its backups only");
+                net.send(NetCmd::SendPiece { link, ask, tag, piece: Some(Sealed(vec![tag.0[0]; 7_000])) });
+            }
+        }
+    });
+    let answers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+    for i in 0..others {
+        let mut o = client(&world, &store, behind(10 + i), 10 + i, &[]);
+        assert!(wait_for(&mut o.events, 120, |e| matches!(e, NetEvent::Anchored { .. })).await.is_some(), "one of the others at the anchor");
+        o.net.send(NetCmd::FetchRecovery { tags: Tags(own_tags.to_vec()), first: Tags(own_tags.to_vec()), busy: Vec::new() });
+        let answers = answers.clone();
+        tasks.push(tokio::spawn(async move {
+            let (mut at, mut again) = (None, tokio::time::interval(Duration::from_millis(20)));
+            loop {
+                tokio::select! {
+                    e = o.events.recv() => match e {
+                        Some(NetEvent::Recovery { link, bundle, .. }) => {
+                            assert!(bundle.is_none());
+                            answers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            at = Some(link);
+                        }
+                        Some(_) => {}
+                        None => break,
+                    },
+                    _ = again.tick() => if let Some(link) = at {
+                        o.net.send(NetCmd::AskPieces { link, first: None, tags: Tags(own_tags.to_vec()) });
+                    },
+                }
+            }
+        }));
+    }
+    let mut r = client(&world, &store, behind(3), 3, &[]);
+    assert!(wait_for(&mut r.events, 120, |e| matches!(e, NetEvent::Anchored { .. })).await.is_some(), "R at the anchor");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let before = answers.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(before >= 50 * usize::from(others), "the others ask on and on: {before}");
+    let t = tokio::time::Instant::now();
+    r.net.send(NetCmd::FetchRecovery { tags: Tags(vec![pieces[0]]), first: Tags(vec![pieces[0]]), busy: Vec::new() });
+    let mut got = std::collections::BTreeSet::new();
+    while got.len() < pieces.len() {
+        let e = tokio::time::timeout_at(t + Duration::from_secs(60), r.events.recv()).await.expect("the backup within a minute").unwrap();
+        if let NetEvent::Recovery { link, tag, bundle: Some(_) } = e {
+            if tag.0 == pieces[0] {
+                r.net.send(NetCmd::AskPieces { link, first: Some(tag), tags: Tags(pieces[1..].to_vec()) });
+            }
+            got.insert(tag.0);
+        }
+    }
+    let took = t.elapsed();
+    tasks.iter().chain([&mailbox]).for_each(|t| t.abort());
+    r.shutdown();
+    relay.shutdown();
+    took
+}
+
+/// Whoever knows tags that the mailbox registered for itself, as each of its contacts does, can't
+/// keep a restored device from the backup with them (orch, issue #1, 8201444963).
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn five_links_that_ask_for_a_mailboxs_own_tags_do_not_delay_a_restore() {
+    let (alone, beside) = (a_backup_fetched_beside(0).await, a_backup_fetched_beside(5).await);
+    eprintln!("the backup after {alone:?} alone, {beside:?} beside five that ask on and on");
+    assert!(beside <= alone + Duration::from_millis(50), "{alone:?}, {beside:?}");
 }

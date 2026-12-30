@@ -176,12 +176,22 @@ pub fn read_state(store: &Store, account: &[u8; 32]) -> Result<ReadState> {
 /// A read of `account`'s beacon ended at `now_ms`; `object`: the object fetched and taken with it.
 /// The rows of accounts that are no contacts any more go.
 pub fn note_read(store: &mut Store, account: &[u8; 32], object: Option<&[u8; 32]>, now_ms: u64) -> Result<()> {
+    note_reads(store, &[(*account, object.copied())], now_ms)
+}
+
+/// [`note_read`] for several accounts, in one transaction.
+pub fn note_reads(store: &mut Store, reads: &[([u8; 32], Option<[u8; 32]>)], now_ms: u64) -> Result<()> {
+    if reads.is_empty() {
+        return Ok(());
+    }
     txn(store, |tx, _| {
         tx.execute("DELETE FROM beacon_read WHERE account_id NOT IN (SELECT account_id FROM contact)", [])?;
-        tx.execute(
+        let mut put = tx.prepare(
             "INSERT INTO beacon_read (account_id, read_ms, object_hash) VALUES (?1, ?2, ?3) ON CONFLICT (account_id) DO UPDATE SET read_ms = excluded.read_ms, object_hash = coalesce(excluded.object_hash, object_hash)",
-            params![&account[..], now_ms as i64, object.map(|h| &h[..])],
         )?;
+        for (account, object) in reads {
+            put.execute(params![&account[..], now_ms as i64, object.as_ref().map(|h| &h[..])])?;
+        }
         Ok(())
     })
 }

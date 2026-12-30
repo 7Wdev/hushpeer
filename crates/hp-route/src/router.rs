@@ -6,11 +6,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use hp_crypto::{hash, postage_bits, tag, CoverKey, SecretBytes, TagKind};
 use hp_wire::route::{split, Bloom, Hello, Reassembly, RouteMsg, RoutePart};
 use hp_wire::{Bundle, BundleKind, Frame, FrameSize};
-use hp_wire::consts::{ANSWERS_WAIT_MAX, BUNDLE_PAYLOAD_LEN, FIRST_SUMMARY_WAIT, GATEWAY_IDS_KEPT, INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX, LISTEN_TAGS_MAX, MBOX_EXPIRY_JITTER, MBOX_HANDOVER_SKIP, REFUSED_BATCH, REFUSED_MAX, SKETCH_ANSWER_EVERY};
+use hp_wire::consts::{ANSWERS_AT_ONCE, ANSWERS_WAIT_MAX, ANSWER_EVERY, BUNDLE_PAYLOAD_LEN, FIRST_SUMMARY_WAIT, GATEWAY_IDS_KEPT, INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX, LISTEN_TAGS_MAX, MBOX_EXPIRY_JITTER, MBOX_HANDOVER_SKIP, REFUSED_BATCH, REFUSED_MAX, SKETCH_ANSWER_EVERY};
 use rand_core::CryptoRng;
 
 use crate::filter::{bloom_build, bloom_filled, bloom_honest, bloom_test, link_salt, positions, positions_with, salt_key, BitFilter, HeardSketch};
-use crate::params::{CopyBack, RouteParams};
+use crate::params::{CopyBack, RouteParams, FIRST_HOP_ONE_IN};
 use crate::store::{Admit, AckTable, AnchorQuotas, From, GossipTable, Held, OwnerDevice, Quotas, Rows, StoreKind, Stores, Who, Written, ITEM_SIZE, SAME_CONTENT, STORE_ROOM};
 
 pub type LinkId = u64;
@@ -33,6 +33,9 @@ pub enum Case {
     G,
     R,
     F,
+    /// M4 §6.1: an own bundle for this device's anchor, which takes it to the recipient's
+    /// (`Input::SetCouriers`). It costs no copy.
+    T,
 }
 
 impl Case {
@@ -41,7 +44,7 @@ impl Case {
             Case::D | Case::Dm | Case::Dp => 0,
             Case::L => 1,
             Case::G => 2,
-            Case::R => 3,
+            Case::R | Case::T => 3,
             Case::F => 4,
         }
     }
@@ -202,6 +205,10 @@ pub enum Input {
     /// publicly reachable inviter's reusable invite tags, shown only to its own anchors). They
     /// must also be listen tags (extra tags) for bundles on them to be taken.
     SetPrivateTags { tags: Vec<[u8; 8]>, links: Vec<LinkId> },
+    /// M4 §6.1, sender: the links to this device's anchors, which take its bundles to the recipients'
+    /// anchors. Such a link gets an own bundle whose recipient is on no link also when its copies are
+    /// spent (case T): the anchor may be a new one. Replaces the set.
+    SetCouriers(Vec<LinkId>),
     /// M4 §6.2 (anchor): a revoked invite. Held relay copies whose first tag is one of these are
     /// purged (the requests held for it); own bundles are kept.
     DropTags(Vec<[u8; 8]>),
@@ -350,6 +357,10 @@ struct Link {
     /// of it has gone, however often it asked.
     owes_sketch: bool,
     owes_acks: bool,
+    owes_interest: bool,
+    /// How often the peer's offers and its filters are answered (M2 §6.4).
+    pace_acks: Pace,
+    pace_interest: Pace,
     /// When the peer was last given the sketch: again only after `SKETCH_ANSWER_EVERY`.
     sketch_ms: Option<u64>,
     seq: u16,
@@ -514,6 +525,8 @@ pub struct Router {
     /// M4 §6.2: see `Input::SetPrivateTags`; `interest_private` is the filter with them.
     private: Vec<[u8; 8]>,
     private_links: Vec<LinkId>,
+    /// M4 §6.1: see `Input::SetCouriers`.
+    couriers: Vec<LinkId>,
     interest_private: BitFilter,
     /// M4 §6.2: own bundles on a private tag that arrived over a non-private link. They are
     /// treated as foreign relay copies (carried like any carrier would) and reach this device's
@@ -631,6 +644,30 @@ impl Bucket {
     }
 }
 
+/// How often one kind of question of one peer is answered: `ANSWERS_AT_ONCE` times at once, then
+/// once in `ANSWER_EVERY`.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pace {
+    /// When all that was answered is paid off.
+    paid_ms: u64,
+}
+
+impl Pace {
+    /// Whether a question may be answered now; if so, it counts as answered.
+    fn may(&mut self, now_ms: u64) -> bool {
+        let every = ANSWER_EVERY.as_millis() as u64;
+        let all = u64::from(ANSWERS_AT_ONCE) * every;
+        // a clock that was set back makes nobody wait longer than for one answer
+        let paid = self.paid_ms.clamp(now_ms, now_ms.saturating_add(all));
+        if paid - now_ms > all - every {
+            self.paid_ms = paid;
+            return false;
+        }
+        self.paid_ms = paid + every;
+        true
+    }
+}
+
 /// Keeps `n` of `v`, drawn at random.
 fn draw<T>(v: &mut Vec<T>, n: usize, rng: &mut dyn CryptoRng) {
     let n = n.min(v.len());
@@ -692,6 +729,7 @@ impl Router {
             link_client: BTreeMap::new(),
             private: Vec::new(),
             private_links: Vec::new(),
+            couriers: Vec::new(),
             interest_private: BitFilter::new(15),
             cloaked: BTreeSet::new(),
             shared: BTreeSet::new(),
@@ -789,6 +827,17 @@ impl Router {
     pub fn quotas(&self) -> Quotas {
         Quotas { own: self.p.own_quota, relay: self.p.relay_quota, mailbox_owner: self.p.mailbox_owner_quota, mailbox_total: self.p.mailbox_total_quota }
     }
+    /// The relay store's cap from now on (M1a §2.9). One below what is held drops nothing, but the
+    /// store doesn't grow.
+    pub fn set_relay_cap(&mut self, cap: u64) {
+        self.p.relay_quota = cap;
+    }
+    /// For a full disk (M1a §2.9): what the relay store holds over `to` bytes goes, lowest first. It is
+    /// in the next `persist_changes`.
+    pub fn trim_relay(&mut self, to: u64) {
+        self.stores.trim_relay(to);
+        self.settle();
+    }
     pub fn stores(&self) -> &Stores {
         &self.stores
     }
@@ -813,6 +862,10 @@ impl Router {
     }
     pub fn holds(&self, id: &[u8; 16]) -> bool {
         self.stores.contains(id) || self.pending_session.contains_key(id)
+    }
+    /// The tags of a bundle that this router holds, without the one for its ack.
+    pub fn tags_of(&self, id: &[u8; 16]) -> Option<[[u8; 8]; 4]> {
+        self.stores.held.get(id).map(|h| std::array::from_fn(|i| h.bundle.tags()[i]))
     }
     /// M5a §5.3: whether an own bundle past its 72 h is kept for its recipient (case D) alone.
     pub fn keeps_for_recipient(&self, id: &[u8; 16]) -> bool {
@@ -1087,6 +1140,15 @@ impl Router {
     /// extra tags): the ones registered at its anchors (`SetMyTags`). Never a duty's mailbox tag:
     /// a mailbox's anchor would learn whose mailbox it is, and announce it in the DHT (V10).
     pub fn own_listen_tags(&self) -> Vec<[u8; 8]> {
+        let mut v = self.own_set_tags();
+        v.extend_from_slice(&self.extra);
+        v
+    }
+
+    /// M4 §6.1: of these, the device and account tags of the own set that stands. Only its contacts
+    /// and own devices can compute them; the extra tags others know too (whoever has an invite's
+    /// link, a join's inviter, a contact that was blocked).
+    pub fn own_set_tags(&self) -> Vec<[u8; 8]> {
         let e = self.tags_epoch;
         let mut v = Vec::new();
         if let Some(own) = &self.own {
@@ -1096,7 +1158,6 @@ impl Router {
                 v.push(tag(&own.tag_key, TagKind::Account, ep));
             }
         }
-        v.extend_from_slice(&self.extra);
         v
     }
 
@@ -1830,6 +1891,14 @@ impl Router {
                     self.tick(now_ms, &mut out);
                 }
             }
+            Input::SetCouriers(links) => {
+                if links != self.couriers {
+                    // decided again there: what waited for an anchor goes to it
+                    let new: Vec<LinkId> = links.iter().copied().filter(|l| !self.couriers.contains(l)).collect();
+                    self.couriers = links;
+                    self.plan_needed.extend(new.into_iter().filter(|l| self.links.get(l).is_some_and(|k| k.peer.summary.is_some())));
+                }
+            }
             Input::DropTags(tags) => {
                 let gone: Vec<[u8; 16]> = self.stores.held.iter().filter(|(_, h)| h.from != From::Own && tags.contains(&h.bundle.tags()[0])).map(|(id, _)| *id).collect();
                 for id in gone {
@@ -2260,6 +2329,9 @@ impl Router {
             out: VecDeque::new(),
             owes_sketch: false,
             owes_acks: false,
+            owes_interest: false,
+            pace_acks: Pace::default(),
+            pace_interest: Pace::default(),
             sketch_ms: None,
             seq: 0,
             reasm: Reassembly::default(),
@@ -2508,14 +2580,30 @@ impl Router {
         self.links.get(&link).is_some_and(|k| k.out.len() >= ANSWERS_WAIT_MAX)
     }
 
-    /// What peers asked for while too much waited for their links, for each link that has sent it, and
-    /// the sketch that one asked for too soon.
+    /// Whether a filter or an offer of the peer's is answered now. Not while too much waits for the link,
+    /// and not when it says that kind of thing again and again: each is held against all that is here, so
+    /// a peer with a few hundred small frames a second would keep this device busy with nothing else
+    /// (M2 §6.4).
+    fn answers_now(&mut self, link: LinkId, pace: fn(&mut Link) -> &mut Pace, now_ms: u64) -> bool {
+        !self.answers_wait(link) && self.links.get_mut(&link).is_some_and(|k| pace(k).may(now_ms))
+    }
+
+    /// What peers asked for while too much waited for their links, or too soon after the last answer,
+    /// for each link that has sent what waited.
     fn answer_owed(&mut self, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
-        let due: Vec<LinkId> = self.links.iter().filter(|(_, k)| (k.owes_acks || k.owes_sketch && !k.had_sketch(now_ms)) && k.out.is_empty()).map(|(l, _)| *l).collect();
-        for l in due {
-            let Some(k) = self.links.get_mut(&l) else { continue };
-            let sketch = k.owes_sketch && !k.had_sketch(now_ms);
-            if std::mem::take(&mut k.owes_acks) {
+        let mut due = Vec::new();
+        for (l, k) in self.links.iter_mut().filter(|(_, k)| (k.owes_sketch || k.owes_acks || k.owes_interest) && k.out.is_empty()) {
+            let interest = k.owes_interest && k.pace_interest.may(now_ms);
+            let acks = k.owes_acks && k.pace_acks.may(now_ms);
+            k.owes_interest &= !interest;
+            k.owes_acks &= !acks;
+            due.push((*l, interest, acks, k.owes_sketch && !k.had_sketch(now_ms)));
+        }
+        for (l, interest, acks, sketch) in due {
+            if interest {
+                self.answer_interest(l, now_ms);
+            }
+            if acks {
                 self.answer_offer(l, now_ms, rng, out);
             }
             if sketch {
@@ -2531,6 +2619,25 @@ impl Router {
         }
         let e = self.sketch.export(self.p.heard_bits_log2);
         self.queue_msg(link, RouteMsg::SketchReply(Box::new(e)));
+    }
+
+    /// Contact step 4: what the peer's newest interest filter is answered with. Case-D bundles,
+    /// priority then oldest (an anchor's held requests after the rest, `order`), then the summary.
+    fn answer_interest(&mut self, link: LinkId, now_ms: u64) {
+        let mut d: Vec<(u8, u64, [u8; 16])> = Vec::new();
+        for (id, h) in self.stores.kept_all() {
+            if self.decide(id, link, true).is_some() {
+                d.push((order(h), h.arrival_seq, *id));
+            }
+        }
+        d.sort();
+        let ids = d.into_iter().map(|(_, _, id)| id);
+        let (wait, go): (VecDeque<[u8; 16]>, VecDeque<[u8; 16]>) = ids.partition(|id| self.first_waits(link, id));
+        if let Some(k) = self.links.get_mut(&link) {
+            k.d_queue = go;
+            k.first_wait = wait;
+        }
+        self.queue_summary(link, now_ms);
     }
 
     /// M2 §4.4: what the peer's newest `AckOffer` is answered with.
@@ -2614,22 +2721,13 @@ impl Router {
                 if let Some(k) = self.links.get_mut(&link) {
                     k.peer.interest = Some((period, f));
                 }
-                // contact step 4: case-D bundles, priority then oldest (an anchor's held requests
-                // after the rest, `order`)
-                let mut d: Vec<(u8, u64, [u8; 16])> = Vec::new();
-                for (id, h) in self.stores.kept_all() {
-                    if self.decide(id, link, true).is_some() {
-                        d.push((order(h), h.arrival_seq, *id));
-                    }
-                }
-                d.sort();
-                let ids = d.into_iter().map(|(_, _, id)| id);
-                let (wait, go): (VecDeque<[u8; 16]>, VecDeque<[u8; 16]>) = ids.partition(|id| self.first_waits(link, id));
+                let now = self.answers_now(link, |k| &mut k.pace_interest, now_ms);
                 if let Some(k) = self.links.get_mut(&link) {
-                    k.d_queue = go;
-                    k.first_wait = wait;
+                    k.owes_interest = !now;
                 }
-                self.queue_summary(link, now_ms);
+                if now {
+                    self.answer_interest(link, now_ms);
+                }
             }
             RouteMsg::Summary(b) => {
                 // M4 deferred delete: what this peer lists it received; the rest comes back
@@ -2709,12 +2807,12 @@ impl Router {
                 // M5a, M2 §4.4: one that claims every ack would be answered with the commits of all
                 // that this device holds. It counts as an empty one
                 let b = if bloom_honest(&b) { b } else { Bloom { n: 0, bits: Vec::new() } };
-                let wait = self.answers_wait(link);
+                let now = self.answers_now(link, |k| &mut k.pace_acks, now_ms);
                 if let Some(k) = self.links.get_mut(&link) {
                     k.peer.ack_offer = Some(b);
-                    k.owes_acks = wait;
+                    k.owes_acks = !now;
                 }
-                if !wait {
+                if now {
                     self.answer_offer(link, now_ms, rng, out);
                 }
             }
@@ -3624,6 +3722,10 @@ impl Router {
         // M4 (C2): a peer announcing no free store (paused, or full) takes no foreign copies:
         // only D and D′ (above) go to it
         let peer_full = self.p.m4_announce_full && k.peer.hello.as_ref().is_some_and(|hh| hh.store_free_kib == 0);
+        // M4 §6.1: an own bundle whose copies are spent goes to this device's anchor all the same
+        if h.copies <= 1 && !d_only && !peer_full && h.bundle.hops_left() > 0 && h.acts_own() && self.couriers.contains(&link) && self.links_for_tags(&tags[..1]).is_empty() {
+            return Ok(Case::T);
+        }
         // M5a: a bundle whose copies are all handed over goes straight to its recipient only
         if h.copies == 0 {
             return Err(false);
@@ -3920,7 +4022,7 @@ impl Router {
                     sent += 1;
                 }
             }
-            if let Some(b) = self.send_bundle(link, &id, d_only, now_ms, out) {
+            if let Some(b) = self.send_bundle(link, &id, d_only, now_ms, rng, out) {
                 if let Some(k) = self.links.get_mut(&link) {
                     k.bundles_sent = k.bundles_sent.saturating_add(1);
                 }
@@ -3957,7 +4059,7 @@ impl Router {
 
     /// Re-decides `id` now and, if a sending case applies, performs it and returns the bundle to
     /// frame (`pull` puts two in an M frame).
-    fn send_bundle(&mut self, link: LinkId, id: &[u8; 16], d_only: bool, now_ms: u64, out: &mut Vec<Output>) -> Option<Bundle> {
+    fn send_bundle(&mut self, link: LinkId, id: &[u8; 16], d_only: bool, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) -> Option<Bundle> {
         let _ = now_ms;
         let case = self.decide(id, link, d_only)?;
         self.no_longer_unseen(id);
@@ -3986,14 +4088,16 @@ impl Router {
         let mut b = h.bundle.clone();
         let copies = h.copies;
         let give = match case {
-            Case::D | Case::Dm | Case::Dp | Case::G | Case::F => 1,
+            Case::D | Case::Dm | Case::Dp | Case::G | Case::F | Case::T => 1,
             Case::L => copies,
             Case::R => copies / 2,
         };
         if b.set_copies(give.max(1)).is_err() {
             return None;
         }
-        let hops = if case == Case::Dp { b.hops_left() } else { b.hops_left().saturating_sub(1) };
+        // the count goes down from its start by lot only, so that a neighbour can't tell the author by it
+        let counts = b.hops_left() != self.p.hops_initial || (h.from != From::Own && rng.next_u32().is_multiple_of(FIRST_HOP_ONE_IN));
+        let hops = if case == Case::Dp || !counts { b.hops_left() } else { b.hops_left().saturating_sub(1) };
         b.set_hops_left(hops);
         // effects
         let mut delete = false;
@@ -4037,6 +4141,7 @@ impl Router {
                     }
                 }
                 Case::R => h.copies -= give,
+                Case::T => {}
             }
         }
         if case == Case::G {

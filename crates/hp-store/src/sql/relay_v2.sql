@@ -22,3 +22,7 @@ ALTER TABLE bucket ADD COLUMN post_device BLOB CHECK (post_device IS NULL OR len
 -- A restorer asks for pieces by their tags, and the internet node learns all of them (step 6e, in
 -- place): both answered from the index alone, since `tag` lies behind the piece in the row.
 CREATE INDEX item_tag ON item (tag, bucket_id, item_id, expires_ms) WHERE tag IS NOT NULL;
+-- The lower cap of what is carried for strangers after a full disk (M1a §2.9), in the bytes that the
+-- router counts, and when it was set. NULL: the platform's cap.
+ALTER TABLE totals ADD COLUMN low_cap INTEGER CHECK (low_cap IS NULL OR low_cap >= 0);
+ALTER TABLE totals ADD COLUMN low_ms INTEGER;

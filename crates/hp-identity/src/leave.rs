@@ -329,13 +329,14 @@ pub fn confirmed(store: &Store) -> Result<bool> {
 /// The tables a leave empties (§3.4 step 3): the account's and the device's own keys, the address
 /// key sets with the tags and covers kept of them, the routes to others, the sessions with everything
 /// held for them, a history copy, what still waited to be sent or applied, the mailboxes (this
-/// account's and the ones it serves), its backup, its restore and its beacon. Children before their parents.
-pub const EMPTIED: [&str; 60] = [
+/// account's and the ones it serves), its backup, its restore, its beacon and
+/// the relays it used. Children before their parents.
+pub const EMPTIED: [&str; 61] = [
     "account", "device_self", "own_spk", "address_key_set", "invite_prekey", "invite_used", "request", "flood_state", "invite", "outgoing_request", "joining", "join_secret", "skipped_key", "session", "engine_state", "outbox", "held_envelope",
     "fragment", "held_chunk", "pending_content", "held_setup", "prekey_waiting", "mailbox_own", "mailbox_key_held", "mailbox_duty", "sync_pending", "forward_out", "rotation_unsent", "manifest_publish_pending",
     "contact_route", "held_content", "history_in", "history_out", "history_out_conv", "identity_due", "join_queue", "leave_receipt", "link_setup_pending", "own_again", "own_aks_lag", "own_old_tag", "own_pair_key", "own_rebuild", "pending_receipt",
     "seen_envelope", "session_number", "identity_sent", "identity_pending", "backup_heard", "backup_mailbox", "backup_none", "backup_out", "backup_post", "backup_retag", "beacon_alert", "beacon_object", "beacon_old", "beacon_read",
-    "restore_state", "restored_device",
+    "restore_state", "restored_device", "past_anchor",
 ];
 
 /// Step 5, after [`Store::erase_vault`]: deletes the sealed rows in one transaction, overwritten by

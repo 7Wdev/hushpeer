@@ -203,3 +203,33 @@ impl Spqr {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::NoTrace;
+    use hp_wire::consts::PQ_UNSEALED_CHAINS_MAX;
+
+    /// §5.9, Q-R2: the chain of an epoch stays open when the message that would have sealed it never
+    /// came. At most `PQ_UNSEALED_CHAINS_MAX` of them stay, and the lowest epoch goes first.
+    #[test]
+    fn of_the_chains_that_were_never_sealed_eight_are_kept_and_the_lowest_goes_first() {
+        let max = u64::from(PQ_UNSEALED_CHAINS_MAX);
+        let mut s = Spqr::init(&K::from_array([7; 32]), true, 0);
+        let open = |s: &Spqr| s.chains.iter().filter(|(e, c)| **e < s.receiving_epoch && c.recv.is_some()).map(|(e, _)| *e).collect::<Vec<_>>();
+        let mut want = Vec::new();
+        for k in 1..=max + 3 {
+            for e in [2 * k - 1, 2 * k] {
+                s.new_epoch_key(&(e, K::from_array([e as u8; 32])), k, &mut NoTrace).unwrap();
+            }
+            // of each two epochs only the second is heard: the one two before it is never sealed
+            s.receive_key(2 * k + 1, 0, 1, k).unwrap();
+            want.push(2 * k - 2);
+            let from = want.len().saturating_sub(max as usize);
+            assert_eq!(open(&s), want[from..], "after {k}");
+        }
+        // what is kept still opens a late message, and what went doesn't
+        assert!(s.receive_key(want[3] + 1, 0, 9, 99).is_ok());
+        assert!(matches!(s.receive_key(want[2] + 1, 0, 9, 99), Err(SessionError::SkipLimit)));
+    }
+}
