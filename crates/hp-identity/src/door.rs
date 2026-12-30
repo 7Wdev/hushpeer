@@ -12,7 +12,7 @@
 //! 1. A time that lies ahead of this device's clock counts as now, until the clock gets there.
 //! 2. "Open now" ends exactly the words whose op id is below its own, whatever the times are.
 //! 3. An account came after an earlier word if one of its ways in has a time at or after that word's,
-//!    **or a counter that isn't below that word's**: whoever had heard of the word writes a higher one.
+//!    **or a counter that isn't below that word's**: a way in has the highest one that its device knew then.
 //! 4. While a word about an account stands, **every way in that is known of it counts, whenever that was**
 //!    (orch, 8237161753). By a device that is ahead he came "tomorrow", and one that hadn't heard of the
 //!    word may have let him in after it.
