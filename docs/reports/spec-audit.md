@@ -2,13 +2,13 @@
 
 For orch's question in 8201803626 (issue #1), 30 December 2026. Code: read on `orch/train-5` 35f5cce8, tried on b6a02ebc. `main` e52497cb has the seven of part A too, by comparing the source; the readers compared the rest with `main` 6b641ab6.
 
-**How it was made.** Four readers went through M1a with M1b, M2 with M3 and HLD §1 to §9 and §13 to §17, M4, and M5a, rule by rule, and looked for the code and the test of each. The worst findings were then tried. *Tried* means a test in this branch that fails today; everything else is **by reading only**. Groups (M5b) and blocking (M5c) aren't built yet by plan, so they aren't in here. Nothing is corrected.
+**How it was made.** Four readers went through M1a with M1b, M2 with M3 and HLD §1 to §9 and §13 to §17, M4, and M5a, rule by rule, and looked for the code and the test of each. The worst findings were then tried. *Tried* means a test in this branch that fails today; everything else is **by reading only**. Groups (M5b) and blocking (M5c) aren't built yet by plan, so they aren't in here. Corrected since: 3 and 4 (`claude/spec-cures`).
 
 **The tests.** All that show a fault are `#[ignore]`d, with the number here. `cargo test -p hp-net -- --ignored open_faults` and so on; whoever cures one takes `ignore` away.
 
 **Whom it reaches today.** The app's own screens don't use the engine yet (no `hp-*` in the UI crates), so it's those who run `hp-cli` or the test builds.
 
-## A. Tried: seven faults
+## A. Tried: seven faults, two of them cured
 
 ### 1. One DHT node can make a device flood somebody else, or send into its own network
 - **Rule:** HLD §7.3: "Forged entries cost a few probe packets and fail the handshake."
@@ -30,12 +30,15 @@ For orch's question in 8201803626 (issue #1), 30 December 2026. Code: read on `o
 - **Code:** `hp-node` `preview.rs` `dechunk`: `i + size`, with `size` from the page. `ffffffffffffffff` wraps round, and the slice panics. Release builds have `panic = "abort"`, so the app ends.
 - **Tried:** the test panics in debug. The same function alone, built with `-O` and `panic=abort`, ends with SIGABRT.
 - **Who can:** whoever runs a web site whose address somebody types or pastes, with previews on, as they are at first. Nothing leaks.
+- **Cured** (`claude/spec-cures`, 2026-12-30): a size is taken for no more than what came, and nothing in `dechunk` is indexed or added up any more. `a_made_up_chunk_size_is_no_panic` passes, and `a_chunked_body_is_joined_and_its_sizes_are_not_believed` is new: until then no test had a chunked page at all.
 
 ### 4. The old device takes a linking hello over the internet
 - **Rule:** M5a V9, §2.9: linking on the LAN only, so that who sees the code can act "from the same LAN" only.
 - **Code:** `engine/linking.rs` `devlink_link_event`: every device-link frame goes to `ELink::on_frame`, whatever link it came on. Only the *new* device checks for the LAN.
 - **Tried:** a hello with the code on a link of kind `Internet`: the old device answers and is in a session. *By reading, not tried:* the same for `PeerRelay` and `ResumeHello`.
 - **Who can:** somebody far away who has the code (a picture of it "for support"), a link to the device, and gets its user to type six digits. The digits still stand in between, so it isn't silent. What's at stake is the whole account.
+- **Cured** (`claude/spec-cures`, 2026-12-30): the old device hears device-link frames only on links that came up as the LAN's; from any other it gives no answer and counts no wrong proof. Now tried for `Internet` and `PeerRelay`, with `Hello` and `ResumeHello`: `the_old_device_takes_a_hello_on_the_lan_only`, `the_old_device_goes_on_with_a_copy_on_the_lan_only`; without the check both fail.
+- **What stays, by reading:** "the LAN's" means that the link came to the LAN endpoint. That listens on every address, and nobody looks at where a link comes from. So a device with a public address and no firewall, or with that port forwarded, takes a link from anywhere as the LAN's.
 
 ### 5. One byte tells every neighbour who wrote a bundle
 - **Rule:** HLD §9.1: "a device's own first transmission is indistinguishable from a relay transmission". The mailbox rules of M5a §5.3 rest on it.
@@ -43,7 +46,23 @@ For orch's question in 8201803626 (issue #1), 30 December 2026. Code: read on `o
 - **Tried:** author, relay, neighbour in a row: 31 and 30.
 - **Who can:** whoever has a link: an anchor, a mailbox, a neighbour on the LAN. With the tag beside it, it reads "this device writes to that tag".
 - **Why no test saw it:** `stays.rs` gives author and relay the same header, and M9 doesn't look at hops.
-- *To be thought through first:* a drawn start value has odds of its own, and M9 should measure whatever is chosen.
+- **Measured** (2026-12-30, orch's idea of 8205451265; `hp-sim m9`, seeds 1, 2, 3: 200 accounts, 7 days, 2 400 messages; 100.0 % delivered in all three, as before). A guesser names the peer as the author. The table has the best one that finds at least half of what came first-hand, and how much better than the base rate that is.
+
+| Rule | At the recipient's mailboxes (base 5.1 to 5.7 %) | At any other device (base 18.4 to 20.0 %) |
+|---|---|---|
+| **today** | **100 %** right, 18 to 20 times the base | **100 %**, 5 times |
+| the author sends 32, whoever hands on a 32 takes one off in 1 of 4 cases | 10.2 to 10.9 %, 1.9 to 2.0 times | 30.1 to 31.5 %, 1.6 times |
+| 1 of 8 | 7.0 to 7.9 %, 1.4 times | 23.7 to 25.4 %, 1.3 times |
+| **1 of 16** | **6.1 to 6.7 %, 1.2 times** | **20.9 to 22.7 %, 1.1 times** |
+| the same with the author counting like the rest, 1 of 16 | 6.1 to 6.8 %, 1.2 times | 21.1 to 22.7 %, 1.1 times |
+| the start drawn from 25 to 32, one off each time | 14.1 to 15.1 %, 2.6 to 2.8 times; and certain for 11 to 18 % | 30.6 to 35.4 %, 1.7 to 1.9 times; and certain for 12 to 13 % |
+| the start drawn from 17 to 32 | 9.2 to 10.3 %, 1.8 times | 25.4 to 26.4 %, 1.3 to 1.4 times |
+
+  - **1 of 16 is the best of these.** At a mailbox it gives a guesser a little more than the expiry does already (1.18 to 1.19 times the base, against 1.08 to 1.13).
+  - *It costs nothing here:* no copy came near 0 (at most 13 of the 32 used, 22 today), so not one hand-over changes, nor what arrives. The rules are worked out beside one run; three of them were also run for real in the router, in a small run, with the same hand-overs.
+  - A drawn start value is worse, since the highest value is the author's for certain.
+  - *Not measured:* what many bundles to one tag from one neighbour say together.
+- **`copies` says it too, which nobody had seen.** An author's first spray carries 4. Of the bundles that came to a stranger with a 4, 99.0 to 99.5 % were the author's own (2 445 of 2 458, 2 466 of 2 484, 2 464 of 2 489), and that's 28 % of all that authors hand to strangers. A 2 is the author's in half of the cases. A mailbox always sees 1, so there it says nothing. **The cure of `hops_left` alone leaves this open,** and a cure costs copies or time, so it needs measuring of its own.
 
 ### 6. A message that waits still goes to somebody who was blocked after it was written
 - **Rule:** M5a §5.3: a row ends with "its ack, its header's end, a dropped device or a block".
@@ -130,13 +149,22 @@ For orch's question in 8201803626 (issue #1), 30 December 2026. Code: read on `o
 
 **Where strangers are answered:** every incoming internet link is taken, without a limit (the LAN has `Gate`). On it, `FetchBundle` gives a single-use invite's bundle to whoever knows its tag, `Register` is refused by whoever is no relay, `RelayIncoming` is accepted from *any* link up to 16 at once (M4 §4.6 means an anchor's), and a `RelayHello` costs a restoring device 64 MiB of Argon2id each time.
 
-## F. Safety rules with code and without a test, found by grep: places to look
+## F. Safety rules with code and without a test
 
-- M1a §6.5: a request that claims the inviter's own account is dropped.
-- M1b §5.9: `PQ_UNSEALED_CHAINS_MAX`.
-- M4: a dial that meets another node key is closed; a relay with a bad hello is no anchor (tested for past ones only); an invite punch counts from an anchor's link only; a circuit ends at its cap; at most 4 early streams.
-- M3 §10.1: a LAN dial that meets another key is closed (`NAME_MISMATCH`).
-- M3 §5.8: what a contribution level *does*. `contribution.rs` tests the event.
+Found by grep. **Seven tests for six of them are in now** (2026-12-30, `claude/spec-cures`), all pass, and each fails when its rule is taken out:
+
+| Rule | Test |
+|---|---|
+| M1a §6.5: a request in the inviter's own name is dropped | `hp-identity` `a_request_in_the_inviters_own_name_is_dropped` |
+| M1b §5.9: at most `PQ_UNSEALED_CHAINS_MAX` chains stay unsealed | `hp-session` `of_the_chains_that_were_never_sealed_eight_are_kept_and_the_lowest_goes_first` |
+| M4 §4.1: a dial that meets another node is closed (a contact's address, a knock's, the last known ones) | `hp-net` `a_dial_that_meets_another_node_is_closed` |
+| M3 §2.6: the same on the LAN | `hp-link` `a_node_that_answers_in_anothers_name_gets_no_link` |
+| M4 §4.3: a relay without a valid hello is no anchor | `hp-net` `a_relay_without_a_valid_hello_is_no_anchor` |
+| M4 §15.28: an invite punch counts from an anchor's link only | `hp-net` `an_invite_punch_counts_from_an_anchors_link_only` |
+| M4 §15.15: at most 4 streams of a link wait for their circuit | `hp-net` `few_streams_are_held_before_their_circuit_is_opened` |
+
+- **Still without one:** a circuit ends at its cap. The cap is 2 GB and stands in the function, and part C has it changed (for the device and the day), so the test belongs to that.
+- **Corrected:** what a contribution level *does* in the router is tested (`hp-route` `tests/router.rs`, `stays.rs`). This list had it wrong.
 
 ## G. What was not read
 
