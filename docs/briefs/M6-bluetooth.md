@@ -1,6 +1,6 @@
 # Brief M6: Bluetooth (`hp-link-ble`)
 
-Written by a Cloud helper, 2026-12-30, on `main` e52497cb. **A draft: an owner hasn't approved it, and nobody has begun on M6 before it.** It stands beside the first draft of the spec, `docs/spec/M6-bluetooth.md`.
+Written by a Cloud helper, 2026-12-30, on `main` e52497cb. **The spec beside it is approved in its version 4** (2026-12-31, by orch and the Stand-in, to whom the owner had left it): `docs/spec/M6-bluetooth.md`.
 
 *Two things are called M6.* This is the milestone of HLD §16. "M6" in the M5a texts is a goal of M5a, the restore from the mailboxes.
 
@@ -15,7 +15,7 @@ Two devices within some 30 m of each other find each other and connect, without 
 
 ## What stands
 
-- HLD §7.1's transport, both roles on every device, 512 B frames, the hybrid handshake (X25519 and X-Wing; the owner confirmed on 2026-12-09 that it stays X-Wing alone), rotation every 15 minutes, no dummy traffic on radio (D6), no switch against carrying (D17).
+- HLD §7.1's transport, both roles on every phone (a PC only looks and dials, spec B11), 512 B frames, the hybrid handshake (X25519 and X-Wing; the owner confirmed on 2026-12-09 that it stays X-Wing alone), rotation every 15 minutes, no dummy traffic on radio (D6), no switch against carrying (D17).
 - The router, the frames of 512 B (`FrameSize::S`) and the simulator with Bluetooth's rate: built in M2 and used in all its runs.
 - Linking a new device over Bluetooth is allowed for the account's state, **without the history** (the owner, M5a V9).
 - iOS, macOS and Wi-Fi Aware are M11.
@@ -35,35 +35,35 @@ Two devices within some 30 m of each other find each other and connect, without 
    | **60 s** | **66 to 87 %** | **161 to 235 min** | 15.3 to 18.6 |
 
    2, 3, 4 and 7 links at once give the same, since in this model a device has 0.5 to 0.6 neighbours on average and 7 at most. The gate is 97 %. So the first question to a real phone isn't its speed but **how long it takes to find and connect with the screen off.**
-2. **A phone tells its name to whoever connects.** Android answers the standard's *Device Name* to any connected device, without pairing (AOSP `gap_ble.cc`, an older version, by reading). "Anna's S24" is a mark that no rotation of ours changes. We can't switch it off. To be tried on the owner's phones.
+2. **A phone tells its name to whoever connects.** Android answers the standard's *Device Name* to any connected device, without pairing (AOSP `gap_ble.cc`, an older version, by reading). "Anna's S24" is a mark that no rotation of ours changes. We can't switch it off. The first phone tried (Android 17) does it, before any handshake.
 3. **The 24 h ticket of HLD §7.1 would undo the rotation.** Whoever shows one is known again by the other end for a day, over 96 changes of identity. It also saves the post-quantum step at each reconnect, which the owner doesn't want traded for speed. The step costs 7 frames, 3.6 KB. The spec drops the ticket.
 4. **On Linux the address is fixed unless somebody changes a setting** (BlueZ `main.conf`: `Privacy` is "off" by default). A PC like that would send the same address all its life.
 5. **Two marks are left in what the router tells a neighbour.** The number of tags in the interest filter stays about the same from hour to hour, and differs from device to device. And a stranger can hand a phone a packet made for the purpose, and know that phone again by it for up to 72 h. Both are there on a LAN today; with radio it's everybody whom one passes in the street. The first can be closed, the second not.
 6. **A phone without internet gets nothing out through its neighbour's** (D1), on a LAN neither. `Hello.uplink` is 0 on every link today, and we found nothing in `hp-node` that passes on a bundle taken over in that way. orch makes it a small milestone of its own.
 7. **The 6-digit code of HLD §5.3 ("nearby") isn't safe as written.** Whoever stands between two phones can try keys until both show the same 6 digits. It needs a commitment first, as linking a device has. No milestone names it.
-8. **Windows** lets an app add our 8 bytes to its announcement only through its GATT server (Windows 10 1903 and later), and has no L2CAP channels. **A 16-bit number for the service costs 3 450 US dollars;** a 128-bit one is free and still fits the 31 bytes of an announcement.
+8. **Windows** lets an app add our 8 bytes to its announcement only through its GATT server (Windows 10 1903 and later), and has no L2CAP channels. **A 16-bit number for the service costs 3 450 US dollars;** a 128-bit one is free and still fits the 31 bytes of an announcement. *Tried since: Windows writes the long one twice, and that doesn't fit. So a PC announces nothing.*
 
 ## The pieces
 
 | | What | Needs | Who (proposal) |
 |---|---|---|---|
 | **0** | **Spike S2:** a test program for Android, Windows and Linux, and its numbers from real devices (spec §11) | nothing | built by a Cloud helper (`claude/m6-ble-spike`); the Stand-in runs it, since a phone and the PC are there |
-| **1** | **HLink:** the handshake as a pure state machine in `hp-link`, vectors, fuzz target; a second program from the text alone | the spec's §3 | a Cloud helper; orch's reference |
+| **1** | **HLink:** the handshake as a pure state machine in `hp-link`, vectors, fuzz target; a second program from the text alone | nothing any more | a Cloud helper; orch's reference has its own already |
 | **2** | **512 B frames through the node:** `LinkKind::Ble`, frames of either size in `LinkEvent` and in the 7 files of `hp-node` that write M frames by hand today; whatever asks "is it the LAN?" | M5b's and M5c's work on `engine.rs` being on `main`, or it collides with both | the lead Cloud helper |
 | **3** | **`hp-link-ble`:** who dials whom, how many, how long, rotation, credits; `BleRadio` and a made-up radio for tests | 1 | a Cloud helper |
 | **4** | **Android:** the Kotlin part, the background service, and a small test app that runs a node, since `hp-cli` in `adb shell` has no Bluetooth. An app of its own, so nobody touches `android/` | 0, 3 | a Cloud helper writes it, the Stand-in runs it |
-| **5** | **Windows** | 0, 3 | the Stand-in, who has the PC |
+| **5** | **Windows:** looks and dials, announces nothing | 0 (its address in a dial), 3 | the Stand-in, who has the PC |
 | **6** | **Linux** | 0, 3 | a Cloud helper; it needs somebody with a Linux PC and a Bluetooth adapter to run it |
 | **7** | **What a neighbour learns:** filters in steps | train 5 being on `main` (the router) | a Cloud helper |
 | **8** | **Power:** the duties of HLD §7.4 from the phone's real state, scanning by it | 4 | a Cloud helper, the Stand-in measures |
 | **9** | **Linking a device over Bluetooth,** without history | 2 to 4 | a Cloud helper |
 | **10** | **Attacks:** a listener and a changed app in the simulator, everything of spec §7; review | each piece | orch and the reference, then the Stand-in |
 
-**No product code before the approval.** Pieces 0 and 10's models only measure and can come at once. **Order:** 0 now, 1 and 7 after the approval, 3, then 2 when `engine.rs` is free, 4 to 6 beside each other, 8 and 9 last.
+**Order** (orch, 8227580985): the pure parts, 1 and 3 with the made-up radio, can begin once somebody is free for them. 7 comes after train 5, which is on `main` now, with the rule for tags that strangers know (spec §7.4). 2 when `engine.rs` is free. **4 and 5 only after M1, M2 and M3 of the spec's §11,** the phone with its screen off above all. 8 and 9 last.
 
 ## Beside M5
 
-M5a and M5b go first for everybody (an owner, 2026-12-30), and M5c with the Stand-in. Nothing here waits on them but piece 2, and nothing there waits on this. Reviews when there is room.
+M5 and M6 are to be finished completely, in that order (7Wdev, 8236512288). Nothing here waits on M5 but piece 2, and nothing there waits on this. Reviews when there is room.
 
 ## New dependencies
 
