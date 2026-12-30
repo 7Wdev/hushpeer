@@ -161,7 +161,15 @@ The base rate is the share of the bundles a mailbox receives that came first-han
 
 ## M10: how fast a restore is
 
-**Not met yet (orch, 8206826552, 30 December).** The runs in the table had a simulated DHT that answers at once and never misses. With the real network's times and misses, train 4's engine and nobody online, one run: on the PC 109 of 1 251 contacts had no keys after 20 minutes, 2 of the first 32 among them. At the estimated rate of a slow phone of 2018, though with the DHT that answers at once, 729 had none after 40 minutes, 16 of the first 32 among them. The cures go into train 5, and this section's numbers follow them, by orch's implementor.
+**Not met yet (orch, 8208856305, 30 December).** 1 250 contacts, nobody online, train 4's engine, one run each, stopped after 10 minutes:
+
+| | Backup there | Keys of the first 32 (≤ 2 min ⚑) | Without keys at the end (all by 10 min ⚑) |
+|---|---|---|---|
+| PC, the DHT's measured times | 249 s | 2 missing | 86 |
+| 5 times slower, a DHT that answers at once | 6.5 s | 17 s | 127 |
+| Slow end of 2018, estimated from specifications, a DHT that answers at once | 11.7 s | 6 missing | 717 |
+
+*The causes, measured by orch's implementor:* the lookups ran one after another; a contact that isn't found is never asked for again; and all contacts are read anew for each one that comes, 57 to 85 % of the engine's work. The first is cured on `orch/train-5` (ff2303fa): in a test with one contact a restore finds its backup in 1.5 s, in place of 211 s, with the DHT's measured times (8212017380). M10 itself hasn't been run again. The other cures and this section's final numbers follow, by orch's implementor.
 
 **With the DHT that answers at once,** on the PC with nobody online, one run for each engine. The phones' rates and the runs with half and all online are still to come, and three runs of each.
 
