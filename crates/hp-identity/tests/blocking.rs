@@ -19,7 +19,7 @@ use hp_identity::syncrepair::{ListRoute, RepairMemory, SyncHashKey};
 use hp_identity::transfer::export_state;
 use hp_identity::{syncstore, Account};
 use hp_platform::{InMemoryVault, NoAuth};
-use hp_store::Store;
+use hp_store::{sql::params, Store};
 use hp_wire::block::Marks;
 use hp_wire::consts::CAME_KEPT_MAX;
 use hp_wire::devrecord::StateItem;
@@ -447,6 +447,110 @@ fn what_comes_before_its_contact_comes_once_more() {
         }
         assert_eq!(holds(&o, 1), [1, 1], "adds: {adds}");
     }
+}
+
+/// Somebody who claims to be `who` and has not proven it, as an accepted request leaves them (M1a §6.9).
+fn unproven(store: &Store, d: &Account, own_id: [u8; 32], until: u64) {
+    let (dev, dik) = (d.device.device_id, hp_crypto::hash(d.device_entry(1).dik_pub.as_slice()));
+    store
+        .conn()
+        .execute(
+            "INSERT INTO contact (account_id, display_name, name_skeleton, verified, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, added_ms, claimed_account_id) VALUES (?1, 'Dee', 'dee', 0, 1, ?2, ?3, ?4, 5, ?5)",
+            params![&own_id[..], until as i64, &dev[..], &dik[..16], &d.account_id[..]],
+        )
+        .unwrap();
+}
+
+/// orch's attack (issue #1, 8236584877, point 3): somebody comes by a friend's word, never proves the
+/// account, and lapses. No op tells of it, so the digests stay the same and nothing goes back and forth.
+/// Whoever proves it is told of, with the time and the way of both of their devices.
+#[test]
+fn a_way_is_told_only_once_the_account_is_proven() {
+    let mut o = Own::new("bl-claim", 3_380, 2, 2);
+    o.all_hear();
+    let friend = Way::Friend { friend: o.id(1), day: 20_000, n: 1, named: false };
+    let (_, key) = o.shares(0, InviteKeyKind::Given);
+    o.all_hear();
+    let came = |o: &Own| -> Vec<usize> { o.d.iter().map(|d| keys_of(&d.store, sync_kind::CAME).len()).collect() };
+    let comes = |o: &mut Own, own_id: [u8; 32], way: Way| {
+        unproven(&o.d[0].store, &o.people[0].account, own_id, T0 + 7 * DAY);
+        let Dev3 { store, account, .. } = &mut o.d[0];
+        blockstore::came(store, account, &own_id, way, o.now, &mut o.rng).unwrap();
+        assert_eq!(blockstore::say_ways(store, account, o.now, &mut o.rng).unwrap(), 0);
+    };
+    comes(&mut o, [0xF1; 32], friend);
+    comes(&mut o, [0xF2; 32], key);
+    let quiet = |o: &mut Own| {
+        let d = syncstore::digest_op(&o.d[0].store, &o.hk, &o.d[0].own()).unwrap().unwrap();
+        let first = o.d[0].id();
+        o.d[1].mem = RepairMemory::default();
+        assert!(o.same() && o.hears(1, first, &d).iter().all(|op| op.body.kind() == sync_kind::SYNC_DIGEST), "nothing to repair");
+    };
+    assert_eq!(came(&o), [0, 0]);
+    quiet(&mut o);
+    assert_eq!(account::provisional_tick(&mut o.d[0].store, T0 + 8 * DAY).unwrap().len(), 2);
+    for _ in 0..3 {
+        o.round(0, 1);
+    }
+    assert_eq!(came(&o), [0, 0]);
+    quiet(&mut o);
+    // again, and this time the account is proven, for both at once
+    let at = o.now;
+    comes(&mut o, [0xF1; 32], friend);
+    comes(&mut o, [0xF2; 32], key);
+    o.comes(0, 0, None);
+    assert_eq!(account::settle_claims(&mut o.d[0].store, None, o.now).unwrap().proven.len(), 2);
+    let Dev3 { store, account, .. } = &mut o.d[0];
+    assert_eq!(blockstore::say_ways(store, account, o.now, &mut o.rng).unwrap(), 2);
+    assert_eq!(blockstore::say_ways(store, account, o.now, &mut o.rng).unwrap(), 0);
+    o.all_hear();
+    assert_eq!(came(&o), [2, 2]);
+    let tom = o.id(0);
+    for way in [friend, key] {
+        assert!(syncstore::rebuild(&o.d[1].store, sync_kind::CAME, &hp_wire::sync::came_key(&tom, at, &way)).unwrap().is_some(), "with the time at which it came");
+    }
+    quiet(&mut o);
+}
+
+/// Whoever is blocked before they have proven the account leave the key by which they came dead.
+#[test]
+fn a_block_of_an_unproven_account_kills_the_key_too() {
+    // blocked on the device where they are, and on the other one, which doesn't know them
+    for by in [0, 1] {
+        let mut o = Own::new("bl-claim-b", 3_390, 2, 1);
+        let (toms, way) = o.shares(0, InviteKeyKind::Public);
+        o.all_hear();
+        unproven(&o.d[0].store, &o.people[0].account, [0xF1; 32], T0 + 7 * DAY);
+        let Dev3 { store, account, .. } = &mut o.d[0];
+        blockstore::came(store, account, &[0xF1; 32], way, o.now, &mut o.rng).unwrap();
+        assert_eq!(o.dead(&toms), [false; 2]);
+        o.blocks(by, 0, true);
+        o.all_hear();
+        assert_eq!(o.dead(&toms), [true; 2], "blocked on device {by}");
+        assert!(blockstore::door(&o.d[1].store, o.now).unwrap().opens_at().is_some() && o.same());
+        let left: i64 = o.d[0].store.conn().query_row("SELECT count(*) FROM contact WHERE claimed_account_id IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
+    // and by a backup that a restored device finds only later
+    let mut o = Own::new("bl-claim-r", 3_395, 1, 1);
+    let (toms, way) = o.shares(0, InviteKeyKind::Given);
+    let copy = |o: &Own| contents_v2(&o.d[0].store, &o.d[0].account, o.now / 1000, o.d[0].id(), o.now).unwrap();
+    let without = copy(&o);
+    o.blocks(0, 0, false);
+    let with = copy(&o);
+    let words = o.d[0].account.phrase(&o.d[0].store, &mut o.vault, &mut NoAuth).unwrap();
+    let mut rng = TestRng::seeded(3_396);
+    let dir = tmpdir("bl-claim-r2");
+    let mut vault = InMemoryVault::new(&mut rng);
+    let (mut store, account) = Account::restore(&dir, words.expose_secret(), &mut vault, &mut NoAuth, &mut rng, o.now, "R").unwrap();
+    account::replace_restore_v2(&mut store, &account, None, &without, o.now, &mut rng).unwrap();
+    unproven(&store, &o.people[0].account, [0xF1; 32], T0 + 7 * DAY);
+    blockstore::came(&mut store, &account, &[0xF1; 32], way, o.now, &mut rng).unwrap();
+    assert!(!dead_on(&store, &toms, o.now));
+    account::replace_restore_v2(&mut store, &account, None, &with, o.now, &mut rng).unwrap();
+    assert_eq!((dead_on(&store, &toms, o.now), keys_of(&store, sync_kind::CAME).len()), (true, 1));
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// One device removes him while another blocks him, and they hear of each other in either order: the

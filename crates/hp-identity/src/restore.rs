@@ -714,6 +714,8 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
             "INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET version = excluded.version",
             [version as i64],
         )?;
+        // by what those came who are blocked with this, and whoever claims to be them
+        let ways = blocked.iter().map(|a| Ok((*a, blockstore::ways_at_block(tx, a)?))).collect::<Result<Vec<_>>>()?;
         // the accounts that go, before anything new is written
         for a in &dropped {
             if blocked.contains(a) {
@@ -825,6 +827,10 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
         }
         for op in &n.ops {
             blockstore::merge_whole_in(tx, &mut syncstore::Sealing { sealer, rng: &mut *rng }, &me, op, now_ms)?;
+        }
+        let own = syncstore::OwnDevices::load_conn(tx, account)?;
+        for (a, ways) in &ways {
+            blockstore::say_blocked_ways(tx, sealer, rng, &own, a, ways, now_ms)?;
         }
         blockstore::tidy_in(tx)?;
         // each personal link's bundle is sealed for this device, with the newest prekey and the list

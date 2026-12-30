@@ -481,6 +481,14 @@ fn blocking_ops() {
         Way::Friend { friend: pat(1), day: 1, n: INTRO_A_DAY, named: false },
     ] {
         assert!(op(came(bad)).encode().is_err());
+        assert!(bad.encode().is_err());
+    }
+    // a way by itself is those bytes of the body, and nothing else is one
+    for way in [by_friend(), Way::Given { number: GIVEN }, Way::Public { number: PUBLIC }, Way::Group { group: pat(0x5F) }] {
+        let w = way.encode().unwrap();
+        assert_eq!((&w[..], Way::decode(&w).unwrap()), (&bytes(came(way))[B + 40..], way));
+        assert!(Way::decode(&[&[5], &w[1..]].concat().try_into().unwrap()).is_err());
+        assert!(Way::decode(&[&w[..WAY_LEN - 1], &[2]].concat().try_into().unwrap()).is_err());
     }
     // its key: `account ‖ at_ms ‖ way ‖ by[..15]`; two ways, two times or two accounts are two rows
     let k = came_key(&pat(0x40), 5, &by_friend());

@@ -83,6 +83,8 @@ A mark is `r (4) ‖ m (4)`. A device has two if its two places for the secret d
 - **`DoorList`.** The list behind the link as V's devices share it, and the day on which each place ends. Which places are real isn't said: they are those that belong to a blocked account's `Mark`. If two devices change it at once, one of the two wins, and whoever sees that a blocked account's mark is missing puts it in again.
 - **`BlockedBy`.** `state`: 1 it stands, 2 ended, and then `s` is zero. A later block has another `s`, so another row, and an old end never ends it. **The state is in the key, and a row with 2 guards and deletes the one with 1:** else a device that was away and hears its notice late would write "it stands" with a higher id after the end (the blocking helper, 8219963508). An ended row stays, some 80 B.
 
+**A `Came` is made only once the account is proven** (orch, 8236584877). An accepted request is a claim: it stands under an id of its own, on one device alone, and may lapse without a word (M1a §6.9). Until then its ways stand in `contact.came` there, each as `at_ms (8) ‖ way (39)`, and go with it. Once it's proven they become `Came`s with the times at which it came, and they do so at a block of the account that it claims to be as well: what it came by is dead then. *Whoever looks whether a friend's word is used up looks there too.* So "is a contact" below means one that is proven.
+
 **`Mark` lives as long as the account is a contact, a `Block` of it is known** (M5a §4.3's *cut:* standing, or undone and not yet in `sync_gone`), **or a `ContactRemoved` of it isn't in `sync_gone` yet. `Came` lives so too, and also as long as the key that it names can still open the door** (orch, 8219843462 and 8221655943):
 
 - An op of these kinds for any other account is dropped and leaves no row.
@@ -144,5 +146,6 @@ One fragment (M1b §6.4) of object type `0x18`, under the cover of kind 8: `secr
 - Tom came by a key, was removed, and the removal is forgotten; then he comes by a one-time link and is blocked: the key is dead. 5 000 who came and were removed: 4 096 rows, the same on all devices.
 - Wrong clocks, behind and ahead: the reference's 314 cases (`m5c-door-ridc-inputs.kat`), and the door's laws on random histories in which any device's clock is wrong.
 - Who came by a friend's word, and with which marks, is heard of before the contact: it leaves no row, and comes once more.
+- Somebody comes by a friend's word and never proves the account: no op, equal digests, nothing on the way. Then with proof, by two devices at once. And blocked before the proof.
 - An old backup with a block and a newer one without it, in both orders.
 - A notice that is heard after its end, on another device.

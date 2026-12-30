@@ -1954,10 +1954,11 @@ fn prove_in(tx: &Transaction<'_>, c: &Claim, device: &[u8; DEVICE_ID_LEN]) -> Re
     // a contact held already keeps its name; the new device's identity is still under way through
     // the link (`UNDER_WAY`)
     tx.execute(
-        "INSERT INTO contact (account_id, display_name, name_skeleton, verified, provisional, origin_invite, added_ms, reintro_secret_sealed) \
-         SELECT ?2, display_name, name_skeleton, 0, 0, origin_invite, added_ms, reintro_secret_sealed FROM contact WHERE account_id = ?1 \
+        "INSERT INTO contact (account_id, display_name, name_skeleton, verified, provisional, origin_invite, added_ms, reintro_secret_sealed, came) \
+         SELECT ?2, display_name, name_skeleton, 0, 0, origin_invite, added_ms, reintro_secret_sealed, came FROM contact WHERE account_id = ?1 \
          ON CONFLICT (account_id) DO UPDATE SET provisional = 0, provisional_until_ms = NULL, claimed_device_id = ?3, claimed_dik_hash = NULL, \
-         claimed_account_id = NULL, origin_invite = excluded.origin_invite, reintro_secret_sealed = coalesce(excluded.reintro_secret_sealed, reintro_secret_sealed)",
+         claimed_account_id = NULL, origin_invite = excluded.origin_invite, reintro_secret_sealed = coalesce(excluded.reintro_secret_sealed, reintro_secret_sealed), \
+         came = CASE WHEN excluded.came IS NULL THEN contact.came ELSE CAST(coalesce(contact.came, x'') || excluded.came AS BLOB) END",
         params![from, to, &device[..]],
     )?;
     tx.execute("UPDATE session SET peer_account_id = ?2 WHERE peer_account_id = ?1", params![from, to])?;

@@ -240,6 +240,9 @@ pub fn split_block_key(key: &[u8]) -> Option<([u8; ACCOUNT_ID_LEN], OpId)> {
     Some((a.try_into().ok()?, id))
 }
 
+/// The length of a [`Way`] as it is encoded.
+pub const WAY_LEN: usize = 1 + 32 + 4 + 1 + 1;
+
 /// How an account came to be a contact (M5c layouts §4). One-time links and people met nearby have
 /// none of these: the user has chosen them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -277,6 +280,32 @@ impl Way {
             Self::Group { group } => group != &[0; 32],
             Self::Friend { friend, n, .. } => friend != &[0; ACCOUNT_ID_LEN] && *n < INTRO_A_DAY,
         }
+    }
+
+    /// `way (1) ‖ by (32) ‖ day (4) ‖ n (1) ‖ named (1)`, as in a `Came`.
+    pub fn encode(&self) -> Result<[u8; WAY_LEN]> {
+        if !self.is_valid() {
+            return Err(oor(Field::Way, 0));
+        }
+        let (day, n, named) = match self {
+            Self::Friend { day, n, named, .. } => (*day, *n, *named),
+            _ => (0, 0, false),
+        };
+        let (w, by) = self.put_by();
+        let mut out = [0; WAY_LEN];
+        let bytes = core::iter::once(w).chain(by).chain(day.to_be_bytes()).chain([n, u8::from(named)]);
+        for (x, y) in out.iter_mut().zip(bytes) {
+            *x = y;
+        }
+        Ok(out)
+    }
+
+    /// What [`Self::encode`] made, and nothing else.
+    pub fn decode(bytes: &[u8; WAY_LEN]) -> Result<Self> {
+        let mut r = Reader::new(bytes);
+        let way = get_way(&mut r)?;
+        r.finish()?;
+        Ok(way)
     }
 
     /// `way (1) ‖ by (32)`.
@@ -688,20 +717,10 @@ impl SyncBody {
             Self::SyncDigest(d) => d.put(v),
             Self::SyncList(l) => l.put(v, SYNC_HEADER_LEN)?,
             Self::Came { account_id, at_ms, way } => {
-                if !way.is_valid() {
-                    return Err(oor(Field::Way, SYNC_HEADER_LEN + WAY_AT));
-                }
+                let way = way.encode().map_err(|_| oor(Field::Way, SYNC_HEADER_LEN + WAY_AT))?;
                 v.extend_from_slice(account_id);
                 v.extend_from_slice(&at_ms.to_be_bytes());
-                let (w, by) = way.put_by();
-                v.push(w);
-                v.extend_from_slice(&by);
-                let (day, n, named) = match way {
-                    Way::Friend { day, n, named, .. } => (*day, *n, *named),
-                    _ => (0, 0, false),
-                };
-                v.extend_from_slice(&day.to_be_bytes());
-                v.extend_from_slice(&[n, u8::from(named)]);
+                v.extend_from_slice(&way);
             }
             Self::Mark { account_id, device_id, marks } => {
                 if device_id == &[0; DEVICE_ID_LEN] {

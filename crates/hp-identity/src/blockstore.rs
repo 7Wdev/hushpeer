@@ -20,7 +20,7 @@ use hp_store::{ColumnSealer, Store};
 use hp_wire::block::{Mark, MarkList, Marks};
 use hp_wire::consts::{ACCOUNT_ID_LEN, BLOCK_TOLD_DEVICES, CAME_KEPT_MAX, DEVICE_ID_LEN, MARK_EVERY, MARK_LEN, MARK_SLOTS, TAG_LEN};
 use hp_wire::devrecord::UserText;
-use hp_wire::sync::{split_block_key, sync_kind, whole_op_key, BlockOp, BlockedState, DoorPlaces, LinkShared, OpId, SharedTo, SyncBody, SyncOp};
+use hp_wire::sync::{split_block_key, sync_kind, whole_op_key, WAY_LEN, BlockOp, BlockedState, DoorPlaces, LinkShared, OpId, SharedTo, SyncBody, SyncOp};
 use hp_wire::{LinkWord, SecretKey32, Word, WordKind};
 use rand_core::CryptoRng;
 use zeroize::Zeroizing;
@@ -134,12 +134,13 @@ pub fn personal_link(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM invite WHERE kind = 2 AND state = 1)", [], |r| r.get(0))?)
 }
 
-/// The accounts for which a `Came` and a `Mark` are kept, whatever the way: contacts, those of which a
+/// The accounts for which a `Came` and a `Mark` are kept, whatever the way: contacts that are proven (an
+/// unproven one is on this device alone, and may lapse without a word), those of which a
 /// `Block` is known here, standing or undone, itself or by the `Unblock` that names it
 /// ([`crate::sync::BlockState::cut`]), and those whose removal isn't in `sync_gone` yet.
 fn known_accounts(conn: &Connection) -> Result<BTreeSet<Acc>> {
     let mut out = BTreeSet::new();
-    let mut st = conn.prepare("SELECT account_id FROM contact UNION SELECT key FROM sync_lww WHERE kind IN (1, 4)")?;
+    let mut st = conn.prepare("SELECT account_id FROM contact WHERE provisional = 0 UNION SELECT key FROM sync_lww WHERE kind IN (1, 4)")?;
     for a in st.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
         out.insert(arr(&a?, "account_id")?);
     }
@@ -156,7 +157,7 @@ fn known_accounts(conn: &Connection) -> Result<BTreeSet<Acc>> {
 
 fn known(conn: &Connection, account: &Acc) -> Result<bool> {
     let row: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM contact WHERE account_id = ?1) OR EXISTS (SELECT 1 FROM sync_lww WHERE kind IN (1, 4) AND key = ?1)",
+        "SELECT EXISTS (SELECT 1 FROM contact WHERE account_id = ?1 AND provisional = 0) OR EXISTS (SELECT 1 FROM sync_lww WHERE kind IN (1, 4) AND key = ?1)",
         [&account[..]],
         |r| r.get(0),
     )?;
@@ -358,20 +359,83 @@ pub(crate) fn numbers_known(conn: &Connection) -> Result<BTreeSet<u32>> {
 
 // ----------------------------------------------------------------------------- making the ops
 
-/// `account` came in here at `now_ms`, in the transaction that makes it a contact and after its row:
-/// with neither a contact nor a block of it known this is refused, as every other device would drop it.
-pub(crate) fn came_in(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn CryptoRng, own: &OwnDevices, account: &Acc, way: hp_wire::sync::Way, now_ms: u64) -> Result<OpId> {
-    let (id, applied) = syncstore::make_op_in(tx, sealer, rng, None, own, SyncBody::Came { account_id: *account, at_ms: now_ms, way }, now_ms)?;
-    if !applied.stored {
+/// The length of one way in `contact.came`.
+const CAME_LEN: usize = 8 + WAY_LEN;
+
+/// `contact` came in here at `now_ms` by `way`, in the transaction that makes it a contact and after its
+/// row. The own other devices hear of it once the account is proven ([`say_ways_in`]): before that the
+/// contact is on this device alone, under an id of its own, and anybody can claim to be anybody.
+pub(crate) fn came_in(tx: &Transaction<'_>, contact: &Acc, way: hp_wire::sync::Way, now_ms: u64) -> Result<()> {
+    let entry = [&now_ms.to_be_bytes()[..], &way.encode()?[..]].concat();
+    let n = tx.execute("UPDATE contact SET came = CAST(coalesce(came, x'') || ?2 AS BLOB) WHERE account_id = ?1", params![&contact[..], entry])?;
+    if n == 0 {
         return Err(IdentityError::InvalidInput("came in without a contact"));
     }
-    Ok(id)
+    Ok(())
 }
 
-/// [`came_in`] in a transaction of its own.
-pub fn came(store: &mut Store, account: &Account, who: &Acc, way: hp_wire::sync::Way, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<OpId> {
-    let own = OwnDevices::load(store, account)?;
-    txn(store, |tx, sealer| came_in(tx, sealer, rng, &own, who, way, now_ms))
+/// [`came_in`] and [`say_ways_in`] in a transaction of their own.
+pub fn came(store: &mut Store, account: &Account, contact: &Acc, way: hp_wire::sync::Way, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
+    txn(store, |tx, sealer| {
+        came_in(tx, contact, way, now_ms)?;
+        say_ways_in(tx, sealer, rng, account, now_ms).map(|_| ())
+    })
+}
+
+/// Makes the `Came` ops of contacts that are proven by now. The driver calls it after claims were
+/// settled and at its start: a stop in between only leaves it for later. How many were made.
+pub fn say_ways(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<usize> {
+    let due: bool = store.conn().query_row("SELECT EXISTS (SELECT 1 FROM contact WHERE provisional = 0 AND came IS NOT NULL)", [], |r| r.get(0))?;
+    if !due {
+        return Ok(0);
+    }
+    txn(store, |tx, sealer| say_ways_in(tx, sealer, rng, account, now_ms))
+}
+
+fn say_ways_in(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn CryptoRng, account: &Account, now_ms: u64) -> Result<usize> {
+    let rows = ways_of(tx, "provisional = 0", None)?;
+    let own = OwnDevices::load_conn(tx, account)?;
+    let mut made = 0;
+    for (who, ways) in rows {
+        tx.execute("UPDATE contact SET came = NULL WHERE account_id = ?1", [&who[..]])?;
+        made += make_ways(tx, sealer, rng, &own, &who, &ways, now_ms)?;
+    }
+    Ok(made)
+}
+
+/// The ways in `contact.came` of the contacts that `which` names; `arg` is its `?1`, if it has one.
+fn ways_of(conn: &Connection, which: &str, arg: Option<&Acc>) -> Result<Vec<(Acc, Vec<u8>)>> {
+    let mut st = conn.prepare(&format!("SELECT account_id, came FROM contact WHERE came IS NOT NULL AND ({which}) ORDER BY account_id"))?;
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = st.query_map(hp_store::sql::params_from_iter(arg.map(|a| &a[..])), |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<core::result::Result<_, _>>()?;
+    rows.into_iter().map(|(a, w)| Ok((arr(&a, "account_id")?, w))).collect()
+}
+
+/// A `Came` of `who` for each entry of `ways`.
+fn make_ways(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn CryptoRng, own: &OwnDevices, who: &Acc, ways: &[u8], now_ms: u64) -> Result<usize> {
+    let (entries, rest) = ways.as_chunks::<CAME_LEN>();
+    if !rest.is_empty() {
+        return Err(IdentityError::Corrupt("contact.came"));
+    }
+    for e in entries {
+        let (at, way) = e.split_at(8);
+        let way = hp_wire::sync::Way::decode(&arr(way, "contact.came")?).map_err(|_| IdentityError::Corrupt("contact.came"))?;
+        let body = SyncBody::Came { account_id: *who, at_ms: u64::from_be_bytes(arr(at, "contact.came")?), way };
+        if !syncstore::make_op_in(tx, sealer, rng, None, own, body, now_ms)?.1.stored {
+            return Err(IdentityError::InvalidInput("came in without a contact"));
+        }
+    }
+    Ok(entries.len())
+}
+
+/// The ways that no `Came` tells yet of an account that is being blocked: its own, and those of whoever
+/// claims to be it and has not proven it. They are read before the block takes the contacts away, and
+/// said right after it ([`say_blocked_ways`]): what they came by is dead with the rest.
+pub(crate) fn ways_at_block(tx: &Transaction<'_>, who: &Acc) -> Result<Vec<u8>> {
+    Ok(ways_of(tx, "account_id = ?1 OR claimed_account_id = ?1", Some(who))?.into_iter().flat_map(|(_, w)| w).collect())
+}
+
+pub(crate) fn say_blocked_ways(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn CryptoRng, own: &OwnDevices, who: &Acc, ways: &[u8], now_ms: u64) -> Result<()> {
+    make_ways(tx, sealer, rng, own, who, ways, now_ms).map(|_| ())
 }
 
 /// Device `device` of `who` says these marks of itself (`MARKS`, spec §3.2). They go to the own other

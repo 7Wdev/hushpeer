@@ -144,7 +144,7 @@ impl OwnDevices {
         Self::load_conn(store.conn(), account)
     }
 
-    fn load_conn(conn: &Connection, account: &Account) -> Result<Self> {
+    pub(crate) fn load_conn(conn: &Connection, account: &Account) -> Result<Self> {
         let bytes: Vec<u8> = conn
             .query_row("SELECT bytes FROM manifest WHERE account_id = ?1", [&account.account_id[..]], |r| r.get(0))
             .optional()?
@@ -1169,7 +1169,16 @@ fn apply_op_in(
     // §6.1: only a reusable invite is in the backup, and not that it was used
     let theirs = session.is_some() && op.id.device_id != own.device && crate::posting::changes_backup(kind);
     let invite = if theirs { crate::posting::invite_decided(tx, &op.body)? } else { None };
+    // whoever claims to be an account that another own device blocks goes with it here; by what they
+    // came, only this device knows
+    let ways = match (&op.body, session) {
+        (SyncBody::Block(b), Some(_)) => Some((b.account_id, blockstore::ways_at_block(tx, &b.account_id)?)),
+        _ => None,
+    };
     out.effect = apply_body(tx, own, &op.body, op.id.device_id != own.device, cut_rose, &mut Sealing { sealer, rng }, &mut out.mailbox, &mut out.contact, now_ms)?;
+    if let Some((who, ways)) = &ways {
+        blockstore::say_blocked_ways(tx, sealer, rng, own, who, ways, now_ms)?;
+    }
     for slot in std::mem::take(&mut out.mailbox.reassert) {
         remake(tx, own, sync_kind::MAILBOX_CHOICE, &[slot])?;
     }
@@ -1635,9 +1644,11 @@ pub fn block_as_with_op(
 ) -> Result<()> {
     txn(store, |tx, sealer| {
         let body = blockstore::block_body(tx, sealer, rng, blocked, source, how, now_ms)?;
+        let ways = blockstore::ways_at_block(tx, blocked)?;
         crate::account::block_rows(tx, blocked, source, now_ms)?;
         let own = OwnDevices::load_conn(tx, account)?;
         make_op_in(tx, sealer, rng, hk, &own, body, now_ms)?;
+        blockstore::say_blocked_ways(tx, sealer, rng, &own, blocked, &ways, now_ms)?;
         Ok(())
     })?;
     mailbox_store::drop_owner_bucket(store, blocked);
