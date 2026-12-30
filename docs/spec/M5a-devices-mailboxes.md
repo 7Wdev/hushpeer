@@ -1259,6 +1259,10 @@ R does not have the contacts' manifests or prekey records, and contacts do not k
      - *The notices don't wait for it* (step 6): the pull counts as over once each contact was read. A contact that is not found because it is off needs the notice.
      - *Its cost:* two lookups for each contact without a manifest an hour. How much data and battery that is with hundreds of contacts that have been off for long wasn't measured.
      - *A new internet node* (another network, for instance) begins the reads that were under way anew. Before, their contacts were lost to the pull until the next start.
+   - **What a read brings is used at once** (orch, 2026-12-30). The first answer of a lookup comes after about 0.25 s, its end after 2.5 to 3 s in the median, and a read has two. So an object that is here and checked is applied while its read's lookups go on, and the read makes room for the next contact.
+     - It isn't the last word: a beacon with a higher manifest version that the lookups still bring is fetched, and its manifest replaces the first by the rule for any newer manifest (M1a §5.3).
+     - At most 64 reads go on at once, 32 of them without their object yet (*provisional, for orch:* each lookup asks dozens of nodes, and what a home router bears of that wasn't measured).
+     - The own beacon is still read to the end before it is published: its number has to be above the highest there.
    - A contact that is not found is also pulled when it writes, and gets the push below.
      *As built (2026-12-29; orch):* its setup is held (§2.5) although no manifest of it is here, and the beacon is read by case (d) below. Before, it was refused with `UnknownInitiator`: the session layer knew a contact by its devices only.
      - Only for a final contact that is not blocked. Any other unknown name is refused as before, and nobody hears a difference.

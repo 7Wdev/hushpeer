@@ -210,15 +210,21 @@ impl State {
 
     /// A read or a fetch for `account` goes on, or what it brought is not applied and written yet.
     pub(super) fn at_work(&self, account: &[u8; 32]) -> bool {
-        self.reader.busy(account) || self.ended.iter().any(|e| e.account == *account) || self.noted.iter().any(|n| n.account == *account)
+        self.reader.busy(account) || self.taking(account)
     }
 
-    /// The pull after a restore is not over for one of `accounts`. Those that a metered network keeps
-    /// from being pulled don't count, and neither do those that were read and not found: the notices, which
-    /// wait for the pull, are what such a contact needs if it is off.
+    /// What a read of `account` brought is not applied and written yet.
+    fn taking(&self, account: &[u8; 32]) -> bool {
+        self.ended.iter().any(|e| e.account == *account) || self.noted.iter().any(|n| n.account == *account)
+    }
+
+    /// The pull after a restore is not over for one of `accounts`. It is for one whose object is here, though
+    /// its lookups go on. Those that a metered network keeps from being pulled don't count, and neither do
+    /// those that were read and not found: the notices, which wait for the pull, are what such a contact
+    /// needs if it is off.
     pub(super) fn pulling(&self, accounts: &[[u8; 32]]) -> bool {
         let queued: BTreeSet<&[u8; 32]> = self.queue.iter().collect();
-        !self.resumed || !self.restored.is_empty() || accounts.iter().any(|a| queued.contains(a) || self.at_work(a) && !self.again.contains_key(a))
+        !self.resumed || !self.restored.is_empty() || accounts.iter().any(|a| queued.contains(a) || (self.reader.waits(a) || self.taking(a)) && !self.again.contains_key(a))
     }
 
     /// The internet node has the own object, for whoever asks.
@@ -331,7 +337,7 @@ impl Live {
         if self.beacon.reader.busy(account) || !self.is_contact(account) {
             return;
         }
-        let r = Request { account: *account, keys: Vec::new(), stored: self.object_held(account), skip: Vec::new(), links };
+        let r = Request { account: *account, keys: Vec::new(), stored: self.object_held(account), skip: Vec::new(), links, early: true };
         let out = self.beacon.reader.fetch(r, manifest_version, copy_ref(object), anchors.to_vec(), now);
         self.beacon.took(out);
     }
@@ -390,7 +396,7 @@ impl Live {
         let set = account::current_aks(&self.store, account).ok()??;
         let epoch = beacon_epoch(now / 1000);
         let keys: Vec<Key> = [epoch, epoch.saturating_sub(1)].iter().filter_map(|e| key_of(&set, *e)).collect();
-        (!keys.is_empty()).then(|| Request { account: *account, keys, stored: self.object_held(account), skip: Vec::new(), links: self.links_to(account) })
+        (!keys.is_empty()).then(|| Request { account: *account, keys, stored: self.object_held(account), skip: Vec::new(), links: self.links_to(account), early: true })
     }
 
     /// §6.3, cases (a) to (d): the contacts whose beacon is due now.
@@ -530,7 +536,7 @@ impl Live {
         }
         let Ok(Some((m, _))) = account::load_manifest(&self.store, &me) else { return };
         let stored = Some((m.version, self.beacon.own.object.unwrap_or_default()));
-        let r = Request { account: me, keys, stored, skip: self.beacon.own.fetched.into_iter().collect(), links: self.links_to(&me) };
+        let r = Request { account: me, keys, stored, skip: self.beacon.own.fetched.into_iter().collect(), links: self.links_to(&me), early: false };
         self.beacon.own.asked = Some((state, with, epoch));
         let out = self.beacon.reader.read(r, now);
         self.beacon.took(out);
@@ -587,13 +593,15 @@ impl Live {
         }
     }
 
-    /// The read of a contact's beacon is over: its object goes the way of received records.
+    /// The read of a contact's beacon is over, or has brought an object while its lookups go on: the object
+    /// goes the way of received records. A newer one that they bring takes its place, as any newer manifest
+    /// does.
     fn contact_read_ended(&mut self, e: End, now: u64) {
         if !self.is_contact(&e.account) {
             self.beacon.again.remove(&e.account);
             return;
         }
-        if e.object.is_some() || account::load_manifest(&self.store, &e.account).is_ok_and(|m| m.is_some()) {
+        if e.brought || account::load_manifest(&self.store, &e.account).is_ok_and(|m| m.is_some()) {
             self.beacon.again.remove(&e.account);
         } else {
             self.beacon.missed(e.account, now);
@@ -616,7 +624,8 @@ impl Live {
             }
             self.dirty = true;
             noted.object = Some(object.object_hash);
-            noted.first = stored.is_none();
+            // once, also when a newer one came before this one was applied
+            noted.first = stored.is_none() && !self.beacon.noted.iter().any(|n| n.account == e.account && n.first);
         }
         self.beacon.noted.push(noted);
     }

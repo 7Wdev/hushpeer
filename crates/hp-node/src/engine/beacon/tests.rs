@@ -587,3 +587,43 @@ fn a_new_internet_node_loses_no_read() {
     let queue: Vec<_> = p.e.live().beacon.queue.iter().copied().filter(|a| *a != own).collect();
     assert_eq!(queue, order);
 }
+
+/// The first answer of a read is an old beacon, and the newer one comes 3 s later: the old manifest is used
+/// in between, and the newer one takes its place.
+#[test]
+fn a_newer_manifest_that_comes_later_in_a_read_replaces_the_first() {
+    let (mut p, _, t) = posting("bc-later", 691);
+    let mut net = Net::default();
+    let ek = p.e.key().0;
+    p.unlink(7);
+    let mut seen = Vec::new();
+    for i in 1..=2u8 {
+        let live = p.e.e.live.as_mut().unwrap();
+        let keys = live.account.aik(&live.store, &mut *p.e.e.plat.vault, &mut NoAuth).unwrap();
+        let (m, _) = account::load_manifest(&live.store, &ek).unwrap().unwrap();
+        let next = hp_identity::manifest::build_manifest(&keys.aik, m.devices.clone(), vec![], m.version, t / 1000, &mut TestRng::seeded(u64::from(i))).unwrap();
+        account::accept_manifest(&mut live.store, &next, Some(&ek), t).unwrap();
+        let at = net.at(&p.clock, t + u64::from(i) * MIN);
+        net.join(E, &mut p.e, at);
+        seen.push((manifest(&mut p.e, &ek).unwrap().version, net.items.clone()));
+    }
+    let t = net.at(&p.clock, t + 3 * MIN);
+    net.step(M, &mut p.m, t);
+    p.m.live().beacon.want(ek, true);
+    let asks = p.m.e.beacon_work(true, t);
+    let (ask, keys) = asks.into_iter().find_map(|c| if let NetCmd::ReadBeacon { ask, keys } = c { Some((ask, keys)) } else { None }).expect("the read");
+    let mut last = 0;
+    for (i, (version, items)) in seen.into_iter().enumerate() {
+        let now = net.at(&p.clock, t + 250 + 3_000 * i as u64);
+        let (at, (seq, v)) = keys.iter().enumerate().find_map(|(at, k)| Some((at, items.get(k)?))).expect("E's item");
+        p.m.e.input(EngineInput::Net(NetEvent::BeaconItem { ask, at, seq: *seq, value: Sealed(v.clone()) }));
+        net.step(M, &mut p.m, now);
+        assert_eq!(manifest(&mut p.m, &ek).unwrap().version, version);
+        assert!(version > last && p.m.live().beacon.reader.busy(&ek), "its lookups go on");
+        last = version;
+    }
+    p.m.e.input(EngineInput::Net(NetEvent::BeaconEnd { ask }));
+    net.step(M, &mut p.m, t + 5_000);
+    assert!(!p.m.live().beacon.reader.busy(&ek) && p.m.live().beacon.again.is_empty());
+    assert_eq!(manifest(&mut p.m, &ek).unwrap().version, last);
+}
