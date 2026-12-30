@@ -689,7 +689,7 @@ The mobile renderer passes the surface configuration required by the locked vers
 - **A chat asks for no word,** so nothing changes for it but the one byte.
 - **In the engine** only this: a relay tells `hp-net` of each hand-over by case D (`NetCmd::HandedOver`).
 - **Open:** a joiner's own anchor could fetch the invite's bundle the same way, but the joiner doesn't know the inviter's anchor, only the tag.
-@@RAN2@@
+- **What ran** (Linux): `hp-net` 105 passed, 0 failed, 7 ignored (debug); `hp-netsim` `app` `an_anchor_says_what_came_of_an_errand_and_fetches_a_piece`, once with a DHT that answers at once and with `HP_NETSIM_DHT=real` for seeds 1 to 6; clippy (`hp-wire`, `hp-route`, `hp-net`, `hp-node`). With all of train 5's branches joined, `hp-node --lib` 693/0/6. *Not run:* the rest of `hp-netsim`, crash points, Windows.
 
 **The mark *held*: nobody sees by a tag whether its client is on (Cloud helper, 2026-12-30, branch `claude/m5a-take-there` on `orch/train-5` 738cd84f, for review, not gated).** For train 5, and M5c needs it (issue #1, 8194387083, 8194426160). Spec M4 §5, §6.1 rule 8. **Wire change:** bit 2 of `Register`'s flags (`REG_HELD`), in `NET_VERSION` 3; vector `net_register_held`. No schema change.
 - **What it closes:** an anchor announces a tag of a linked client under `IH_tag` and of one that is away under `IH_held`. So whoever knows a tag sees in the DHT when its client is on: somebody who was blocked, by an old set's tags; whoever has an invite's link; a join's inviter.
