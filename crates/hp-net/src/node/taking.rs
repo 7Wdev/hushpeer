@@ -6,8 +6,8 @@
 //! anchor, which has the bundles already or gets them (`hp-route`, case T), looks up who is announced,
 //! goes there, and its router hands over by case D. Its own address is public.
 //!
-//! Whoever is announced may take a bundle and say nothing. So the anchor goes to several, and keeps
-//! the bundle until its ack ([`NetEvent::TakenTags`]).
+//! Whoever is announced may take a bundle and say nothing. So the anchor goes to several. Its router
+//! keeps the last copy at each hand-over by case D, until the ack.
 //!
 //! Without an anchor a device waits for one, and then goes itself, but only to its contacts' anchors.
 
@@ -24,8 +24,7 @@ const LOOKUPS_WAIT_MAX: usize = 512;
 /// What one client can have looked up: so many tags at once, and one a second after that.
 const CLIENT_TAGS_BURST: u64 = 256;
 const CLIENT_TAG_MS: u64 = 1_000;
-/// A bundle on a tag is kept for the recipient this long after the tag was last asked for.
-const TAKEN_KEEP_MS: u64 = 3_600_000;
+/// Tags that were looked up less than `LOOKUP_AGAIN_MS` ago, at most.
 const TAKEN_MAX: usize = 4_096;
 /// An address without a valid `RelayHello` so far: one try in this time, two for an IP, at most
 /// `STRANGERS_AT_ONCE` of those found under a tag, and `STRANGERS_HOUR` in an hour.
@@ -43,9 +42,8 @@ const LINK_KEEP_MS: u64 = 900_000;
 pub(super) struct Taking {
     /// Sender: since when it has looked for an anchor and found relays, but got none.
     alone_since: Option<u64>,
-    /// Anchor: the tags asked for, with when each goes, and when it may be looked up again.
-    tags: BTreeMap<[u8; 8], (u64, u64)>,
-    told: BTreeSet<[u8; 8]>,
+    /// Anchor: the tags looked up, with when each may be again.
+    tags: BTreeMap<[u8; 8], u64>,
     wait: VecDeque<[u8; 8]>,
     running: usize,
     /// Each client's room for lookups: how much is used, and when that was so.
@@ -77,7 +75,7 @@ impl Taking {
         self.alone_since.is_some_and(|t| now >= t + ALONE_MS)
     }
 
-    /// Anchor: `peer` wants these tags looked up. Whether there is anything to tell the router.
+    /// Anchor: `peer` wants these tags looked up.
     fn asked(&mut self, peer: NodeId, tags: &[[u8; 8]], now: u64) {
         let (used, at) = self.used.get(&peer).copied().unwrap_or((0, now));
         let mut used = used.saturating_sub(now.saturating_sub(at) / CLIENT_TAG_MS);
@@ -86,10 +84,9 @@ impl Taking {
                 break;
             }
             used += 1;
-            let e = self.tags.entry(*t).or_insert((0, 0));
-            e.0 = now + TAKEN_KEEP_MS;
-            if e.1 <= now && self.wait.len() < LOOKUPS_WAIT_MAX && !self.wait.contains(t) {
-                e.1 = now + LOOKUP_AGAIN_MS;
+            let again = self.tags.entry(*t).or_insert(0);
+            if *again <= now && self.wait.len() < LOOKUPS_WAIT_MAX && !self.wait.contains(t) {
+                *again = now + LOOKUP_AGAIN_MS;
                 self.wait.push_back(*t);
             }
         }
@@ -177,15 +174,7 @@ impl<D: DhtApi> Actor<D> {
             return;
         }
         self.taking.asked(peer, &tags, now_ms());
-        self.tell_taken();
         self.look_up_taken();
-    }
-
-    fn tell_taken(&mut self) {
-        if !self.taking.tags.keys().eq(self.taking.told.iter()) {
-            self.taking.told = self.taking.tags.keys().copied().collect();
-            let _ = self.events.send(NetEvent::TakenTags(Tags(self.taking.told.iter().copied().collect())));
-        }
     }
 
     fn look_up_taken(&mut self) {
@@ -270,9 +259,8 @@ impl<D: DhtApi> Actor<D> {
         if self.relay.is_none() {
             return;
         }
-        self.taking.tags.retain(|_, (until, _)| *until > now);
+        self.taking.tags.retain(|_, again| *again > now);
         self.taking.used.retain(|_, (used, at)| now.saturating_sub(*at) / CLIENT_TAG_MS < *used);
-        self.tell_taken();
         let over: Vec<NodeId> = self.taking.peers.iter().filter(|(_, (_, wait, used))| wait.is_some_and(|w| now >= w) || now >= used + LINK_KEEP_MS).map(|(k, _)| *k).collect();
         for p in over {
             self.taking.peers.remove(&p);

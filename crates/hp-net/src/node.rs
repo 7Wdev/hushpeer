@@ -505,9 +505,7 @@ pub enum NetEvent {
     Registered { ok: usize, refused: usize },
     /// Sender or collector: holders/anchors found for a lookup, and dialed.
     TagPeers { found: usize },
-    /// Anchor: the tags that clients have it take bundles to (to the router: `SetTakenTags`), and how
-    /// many addresses a lookup for one found.
-    TakenTags(Tags),
+    /// Anchor: how many addresses a lookup for a client's tag found (`TakeThere`).
     TakenPeers { found: usize },
     /// Joiner: an invite bundle fetched from an anchor (§6.2).
     InviteBundle(Sealed),

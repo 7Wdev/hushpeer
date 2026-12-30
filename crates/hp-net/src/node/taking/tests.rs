@@ -78,14 +78,10 @@ fn a_client_has_its_own_room_for_lookups() {
     assert_eq!(t.wait.len(), 10, "one a second");
 }
 
-fn sent(k: &mut mpsc::UnboundedReceiver<NetEvent>) -> Vec<usize> {
-    std::iter::from_fn(|| k.try_recv().ok()).filter_map(|e| if let NetEvent::TakenTags(t) = e { Some(t.0.len()) } else { None }).collect()
-}
-
 /// Only a relay takes anything anywhere, and only for its clients.
 #[tokio::test]
 async fn an_anchor_works_for_its_clients_only() {
-    let (mut a, (mut events, _i, _l)) = actor(Quiet::default());
+    let (mut a, _keep) = actor(Quiet::default());
     let ask = NetMsg::TakeThere(vec![[7; 8]]);
     a.on_net_msg(1, ask.clone());
     assert!(a.taking.tags.is_empty(), "no relay");
@@ -98,10 +94,8 @@ async fn an_anchor_works_for_its_clients_only() {
     assert!(a.taking.tags.is_empty(), "another one's client");
     a.on_net_msg(1, ask);
     assert_eq!((a.taking.tags.len(), a.taking.running), (1, 1));
-    assert_eq!(sent(&mut events), vec![1]);
-    // an hour later the tag goes
-    a.tick_taking(now_ms() + TAKEN_KEEP_MS);
-    assert_eq!(sent(&mut events), vec![0]);
+    a.tick_taking(now_ms() + LOOKUP_AGAIN_MS + 1);
+    assert!(a.taking.tags.is_empty());
 }
 
 /// Sender: with an anchor it asks that one and looks nothing up. Without, it goes itself to contacts'

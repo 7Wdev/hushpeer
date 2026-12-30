@@ -419,6 +419,7 @@ async fn a_client_goes_to_nobody_who_announces_a_tag_that_others_know() {
 /// same all the time, in the DHT and to somebody else who registers it at the same anchor.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn nobody_sees_by_a_held_tag_whether_its_client_is_on() {
+    use std::cell::Cell;
     let world = World::new();
     let store = SimDhtStore::new(&world);
     let (mut r, hr, hv) = relay_and_client(&world, &store);
@@ -427,7 +428,8 @@ async fn nobody_sees_by_a_held_tag_whether_its_client_is_on() {
     let mut v = client(&world, &store, hv, 1, &[]);
     v.net.send(NetCmd::SetMyTags { tags: Tags(vec![own_set, old, later]), held: Tags(vec![old]) });
     assert!(wait_for(&mut v.events, 120, registered).await.is_some(), "registered");
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    // (an announcement takes seconds with a real DHT's times, and goes one after another)
+    tokio::time::sleep(Duration::from_secs(60)).await;
     let here = |t: &[u8; 8]| store.announced(&hp_net::tagdir::tag_infohash(t));
     let away = |t: &[u8; 8]| store.announced(&hp_net::tagdir::held_infohash(t));
     assert_eq!((here(&own_set), away(&own_set)), (1, 0), "control: a tag without the mark says that it is on");
@@ -435,7 +437,7 @@ async fn nobody_sees_by_a_held_tag_whether_its_client_is_on() {
     // a tag gets the mark later, when V blocks somebody
     assert_eq!((here(&later), away(&later)), (1, 0));
     v.net.send(NetCmd::SetMyTags { tags: Tags(vec![own_set, old, later]), held: Tags(vec![old, later]) });
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(away(&later), 1, "the anchor hears of the mark at once");
     // Tom, who knows the tag, registers it at the same anchor, once with V on and once without
     let mut told = Vec::new();
@@ -443,18 +445,21 @@ async fn nobody_sees_by_a_held_tag_whether_its_client_is_on() {
         if !on {
             world.block(hr, hv);
             assert!(wait_for(&mut v.events, 120, |e| matches!(e, NetEvent::AnchorLost { .. })).await.is_some());
-            tokio::time::sleep(hp_wire::consts::RELAY_ANNOUNCE + Duration::from_secs(60)).await;
+            tokio::time::sleep(hp_wire::consts::RELAY_ANNOUNCE + Duration::from_secs(120)).await;
             assert_eq!(away(&own_set), 1, "control: a tag without the mark says that it is away");
             assert_eq!(away(&old), 1, "with it, V is away");
         }
         let ht = world.add_host(Ipv4Addr::new(192, 0, 2, 20 + i as u8), None);
         let mut tom = client(&world, &store, ht, 2 + i as u8, &[]);
         tom.net.send(NetCmd::SetMyTags { tags: Tags(vec![old]), held: Tags(vec![old]) });
-        let answer = wait_for(&mut tom.events, 120, |e| matches!(e, NetEvent::Registered { .. })).await.expect("Tom is told");
-        told.push(format!("{answer:?}"));
+        // it gets the tag, as any client does
+        let got = Cell::new(None);
+        let answer = |e: &NetEvent| matches!(e, NetEvent::Registered { ok, refused } if got.replace(Some((*ok, *refused))).is_none());
+        assert!(wait_for(&mut tom.events, 120, answer).await.is_some(), "Tom is told");
+        told.push(got.get());
         tom.shutdown();
     }
-    assert_eq!(told[0], told[1], "Tom is told the same");
+    assert_eq!(told, [Some((1, 0)); 2], "Tom is told the same");
     assert_eq!(here(&old), 0, "and it is never announced as one that is on");
     v.shutdown();
     r.shutdown();
@@ -486,8 +491,11 @@ async fn a_sender_goes_to_nobody_who_announces_the_tag_it_writes_to() {
     assert!(wait_for(&mut s.events, 120, registered).await.is_some(), "registered");
     assert_eq!(world.tapped().len(), 0, "control: nobody comes to X before");
     let seek = |contacts: &[[u8; 8]], others: &[[u8; 8]]| NetCmd::SeekTags { contacts: Tags(contacts.to_vec()), others: Tags(others.to_vec()) };
-    s.net.send(seek(&[rita], &[group]));
-    tokio::time::sleep(Duration::from_secs(60)).await;
+    // (as the engine does, again and again: a lookup can find nothing)
+    for _ in 0..30 {
+        s.net.send(seek(&[rita], &[group]));
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
     assert_eq!(sender(&world), 0, "the sender came to somebody who only said to be her anchor");
     let came = world.tapped().len();
     assert!(came > 0, "control: its anchor did");
@@ -510,8 +518,15 @@ async fn a_sender_goes_to_nobody_who_announces_the_tag_it_writes_to() {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     assert_eq!(sender(&world), 0, "to nobody who is no contact, however long");
-    s.net.send(seek(&[rita], &[group]));
-    tokio::time::sleep(Duration::from_secs(20)).await;
+    // (a lookup takes seconds with a real DHT's times and can find nothing; a search for anchors that
+    // finds no relay starts the minute again)
+    for _ in 0..20 {
+        s.net.send(seek(&[rita], &[group]));
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        if sender(&world) > 0 {
+            break;
+        }
+    }
     assert!(sender(&world) > 0, "for a contact it goes itself then");
     s.shutdown();
     r.shutdown();

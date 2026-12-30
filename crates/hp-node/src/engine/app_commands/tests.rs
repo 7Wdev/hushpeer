@@ -202,3 +202,32 @@ fn an_exclusion_that_changes_nothing_makes_no_op() {
     assert!(matches!(k, ErrorKind::NotFound | ErrorKind::Invalid), "{k:?}");
     assert!(!mailbox_store::is_excluded(&e.live().store, &own).unwrap());
 }
+
+/// M4 §6.1: which tags the anchors announce as if this device were away: those that others know than
+/// contacts and own devices, and all while somebody who was blocked knows the own set. And whose tags
+/// a device without an anchor may go to itself: its contacts' and its own account's.
+#[test]
+fn tags_that_others_know_get_the_mark_and_only_contacts_tags_are_gone_to() {
+    let mut e = E::new("cmd-held", 73, T0);
+    let live = e.live();
+    let (own, (mine, held)) = live.own_and_anchor_tags();
+    assert!(!own.is_empty() && own.iter().all(|t| mine.contains(t) && !held.contains(t)));
+    let rest: Vec<_> = mine.iter().filter(|t| !own.contains(t)).copied().collect();
+    assert_eq!(held, rest);
+    // an invite's tag, say
+    let invite = [0x49; 8];
+    let mut rng = TestRng::seeded(5);
+    live.router.step(RIn::SetExtraTags(vec![invite]), T0, &mut rng);
+    assert_eq!(live.own_and_anchor_tags().1.1, [invite]);
+    live.store.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, 1)", params![&[0x58u8; 32][..], (T0 + 1_000_000_000) as i64]).unwrap();
+    let (own, (mine, held)) = live.own_and_anchor_tags();
+    assert!(own.is_empty() && held == mine && mine.contains(&invite), "somebody who was blocked knows them all");
+
+    // (the fixture's contact has no address keys: the own account's tag stands for a contact's)
+    let me = live.account.account_id;
+    let b = live.address(&me, None, T0).expect("its tag");
+    assert_eq!(live.contacts_among(vec![b, invite], T0), (vec![b], vec![invite]));
+    // a tag that comes a moment later is looked at, too
+    let c = live.address(&me, None, T0 + 86_400_000).expect("its tag of tomorrow");
+    assert_eq!(live.contacts_among(vec![c], T0 + 2_000), (vec![c], vec![]));
+}

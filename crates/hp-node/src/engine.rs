@@ -532,6 +532,8 @@ struct Live {
     /// M4 §15.16: give them at the next tick, not at the next 2-s round (an invite was opened).
     net_tags_now: bool,
     net_tags: (Vec<[u8; 8]>, Vec<[u8; 8]>),
+    /// See `contacts_among`: when, for which tags, and those of them that are a contact's.
+    seek_known: (u64, BTreeSet<[u8; 8]>, BTreeSet<[u8; 8]>),
     /// M4 §6.2: links to this device's anchors (private tags are shown on them only).
     anchor_links: Vec<u64>,
     /// M4 §6.2 tap: the link each received bundle came on (or the anchor it was handed to, for a
@@ -1498,6 +1500,7 @@ impl Engine {
             last_net_tags_ms: 0,
             net_tags_now: false,
             net_tags: Default::default(),
+            seek_known: Default::default(),
             anchor_links: Vec::new(),
             recv_link: BTreeMap::new(),
             own_off_anchor: 0,
@@ -2158,13 +2161,6 @@ impl Engine {
                     }
                     self.set_private_tags();
                 }
-                // M4 §6.1 (anchor): the tags that clients have it take bundles to
-                if let hp_net::node::NetEvent::TakenTags(t) = &e
-                    && let Some(live) = self.live.as_mut()
-                {
-                    let outs = live.router.step(RIn::SetTakenTags(t.0.clone()), now, &mut *self.plat.rng);
-                    live.handle_router(outs, now, &mut *self.plat.rng);
-                }
                 // M4 §6.3 (anchor): cached invites' tags are kept within INVITE_TAG_QUOTA (N7)
                 if let hp_net::node::NetEvent::ReservedTags(t) = &e
                     && let Some(live) = self.live.as_mut()
@@ -2597,13 +2593,7 @@ impl Engine {
         {
             live.last_net_tags_ms = now;
             live.net_tags_now = false;
-            // somebody who was blocked knows the own set, until its keys have changed
-            let known = account::own_set_is_known_outside(&live.store, &live.account.account_id).unwrap_or(true);
-            let own = if known { Vec::new() } else { live.router.own_set_tags() };
-            let mine = anchor_tags(&live.router);
-            // whoever knows a tag can ask the DHT whether its client is on, but for these
-            let held: Vec<[u8; 8]> = mine.iter().filter(|t| !own.contains(t)).copied().collect();
-            let mine = (mine, held);
+            let (own, mine) = live.own_and_anchor_tags();
             if mine != live.net_tags {
                 live.net_tags = mine.clone();
                 let tags = hp_net::tagdir::Tags;
@@ -2615,8 +2605,7 @@ impl Engine {
             let seek = live.router.own_unlinked_tags();
             if !seek.is_empty() {
                 // which of them are a contact's matters only while no anchor can go there
-                let known = if live.anchor_links.is_empty() { live.contact_tags(now) } else { BTreeSet::new() };
-                let (contacts, others) = seek.into_iter().partition(|t| known.contains(t));
+                let (contacts, others) = if live.anchor_links.is_empty() { live.contacts_among(seek, now) } else { (Vec::new(), seek) };
                 n.send(hp_net::node::NetCmd::SeekTags { contacts: hp_net::tagdir::Tags(contacts), others: hp_net::tagdir::Tags(others) });
             }
             // M4 §6.2 (joiner): invite tags of joins whose bundle is still missing
@@ -5121,6 +5110,8 @@ fn known_from_manifest(store: &Store, acc: &[u8; 32]) -> Vec<Known> {
     v
 }
 
+type TagList = Vec<[u8; 8]>;
+
 /// M4 §6.1, M5a §5.4 (orch, §6.4): the tags the internet node registers at this device's
 /// anchors (`SetMyTags`). Only this device's own: registering the mailbox tags of an owner it
 /// serves would tell its anchor whose mailbox it is, and the anchor would announce `IH_tag` or
@@ -5259,6 +5250,31 @@ impl Live {
     /// The tag to address a device (or its account, for chunks): `address_of`.
     fn address(&self, acc: &[u8; 32], dev: Option<[u8; 16]>, now: u64) -> Option<[u8; 8]> {
         address_of(&self.store, &self.account, &self.contacts, acc, dev, now)
+    }
+
+    /// M4 §6.1: the tags of the own set that only contacts and own devices know, none while somebody who
+    /// was blocked knows that set (until its keys have changed); and what goes to the anchors: all tags,
+    /// and those with the mark *held*, which are all but the first. By a tag without it whoever knows
+    /// it sees in the DHT when this device is on.
+    fn own_and_anchor_tags(&self) -> (TagList, (TagList, TagList)) {
+        let known = account::own_set_is_known_outside(&self.store, &self.account.account_id).unwrap_or(true);
+        let own = if known { Vec::new() } else { self.router.own_set_tags() };
+        let mine = anchor_tags(&self.router);
+        let held = mine.iter().filter(|t| !own.contains(t)).copied().collect();
+        (own, (mine, held))
+    }
+
+    /// M4 §6.1: which of `tags` are a contact's or the own account's, and the others. All contacts' tags
+    /// are worked out only when a tag comes that wasn't asked for before, and once a minute: this
+    /// goes on for as long as there is no anchor, and with many contacts it is much for a slow phone.
+    fn contacts_among(&mut self, tags: Vec<[u8; 8]>, now: u64) -> (Vec<[u8; 8]>, Vec<[u8; 8]>) {
+        let (at, asked, _) = &self.seek_known;
+        if now >= at + 60_000 || now < *at || tags.iter().any(|t| !asked.contains(t)) {
+            let known = self.contact_tags(now);
+            self.seek_known = (now, tags.iter().copied().collect(), tags.iter().copied().filter(|t| known.contains(t)).collect());
+        }
+        let known = &self.seek_known.2;
+        tags.into_iter().partition(|t| known.contains(t))
     }
 
     /// M4 §6.1: the tags of yesterday, today and tomorrow under which what waits goes to contacts and to
