@@ -67,10 +67,23 @@ impl SimDhtStore {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).mutable.clear();
     }
 
+    /// Whether an item (BEP-44) without a salt is stored under `key`.
+    pub fn has_item(&self, key: &[u8; 32]) -> bool {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).mutable.contains_key(&(*key, Vec::new()))
+    }
+
     /// How many peers are announced (BEP-5) on `ih` now: what any `get_peers` on it would answer
     /// (M5a §9.2 M2, V10: none on a mailbox tag's `IH_held` or `IH_tag`).
     pub fn announced(&self, ih: &[u8; 20]) -> usize {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).peers.get(ih).map_or(0, Vec::len)
+    }
+
+    /// Stores `item` as a node's put does: contacts that are data only have no node (M5a §9.2 M10).
+    pub fn put(&self, item: MutableItem) {
+        let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let at = s.puts;
+        s.puts += 1;
+        s.mutable.insert((*item.key(), item.salt().unwrap_or_default().to_vec()), (item, at));
     }
 
     /// A point in the order of puts, for `lapse_items_put_before`.

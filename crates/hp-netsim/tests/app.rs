@@ -17,6 +17,9 @@ use hp_identity::backup::RecoveryKeys;
 use hp_store::Store;
 use hp_wire::backup::BackupPiece;
 
+#[path = "app/restore_speed.rs"]
+mod restore_speed;
+
 pub struct App {
     pub tx: CommandSender,
     pub rx: EventReceiver,
