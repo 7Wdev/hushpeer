@@ -192,6 +192,9 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
   - *Why (found while writing this):* an admin could add somebody who is in already, the owner too, and so know a join key for them. With it they could name a key of their own for a device of the owner's that hasn't been heard of yet, and act as the owner. Dated back it would look like the first `Add`. No order of the two can be trusted, so the session decides, which nobody but that device can have.
   - *What it costs honest people:* after a removal and a new `Add`, or a restore from the 24 words, each member needs one session with that account before it takes its next operation: 20 stamps, once, within the limits of spec §5.3. Its messages don't wait for it.
   - Whoever makes two join keys for one account on purpose is seen: the app names the one who wrote the second `Add`.
+- **Tried in a small model** (`whose_key.py`, 20 000 random logs with a cheat who adds members and the owner again and signs for them): with 4.3 as it stands no false key is ever taken for the first owner's devices, nor for anybody whom somebody else had added and who has shown a `Devices`. If every join key counted, it would be in 6 of 10 and 9 of 10 logs. With a session to everybody all true keys are known and no false one.
+  - *What is left:* a member who was added and **hasn't shown a `Devices` yet.** Until that one comes, the cheat's own can be taken for it. So the app offers "make admin" and "give the group to" only for people who have been heard in a session.
+- **An operation can be taken out again,** when a second join key shows up and its key is in doubt. The state is then worked out anew without it, as if it had never come, until the session has spoken.
 - Waiting changes nothing about which operations count (spec §6.3): with the same operations taken in, all have the same state.
 - *What a lying adder can do:* sign in the newcomer's name until that one has been heard in a session, since they know the seed. They could as well have added an account of their own. The device list must be the one of the manifest, which has the account key's signature, so no foreign device reads anything by it.
 - *It proves nothing to outsiders:* both keys are made for this group, and nothing in the log ties them to the account's own keys.
@@ -313,4 +316,4 @@ A message is a row of `message`, with `conversation.kind = 2`. An operation, the
 
 One golden vector and one round trip for each row of §2 to §6, a fuzz target for each decoder, and for the reference: this document alone, `reigns.py`'s cases as bytes, and the state `S` of each. It sends its vectors before it sees ours.
 
-**For orch, please look at these first:** the join key, and whether 1 to 4 leave a way to speak for somebody else (§4.3, by reasoning only, no model); the trial of `ack_key`s (§2.2); and that a helper passes on what it can't open.
+**For orch, please look at these first:** the join key, and whether 1 to 4 leave a way to speak for somebody else (§4.3, a small model by the author alone); the trial of `ack_key`s (§2.2); and that a helper passes on what it can't open.

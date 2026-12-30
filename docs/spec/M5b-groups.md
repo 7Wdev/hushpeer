@@ -1,8 +1,13 @@
 # M5b spec: groups (`hp-group`)
 
-**Status: sixth draft, 2026-12-30, for review. Nothing is approved and no code is written.** Drafted by a Cloud helper from `docs/briefs/M5b-groups.md` (orch), on `main` a9c430e2.
+**Status: seventh draft, 2026-12-30, for review. Nothing is approved and no code is written.** Drafted by a Cloud helper from `docs/briefs/M5b-groups.md` (orch), on `main` a9c430e2.
 
-**What is new since the fifth draft (a7652e31)**
+**What is new since the sixth draft (6817a4c4)**
+- §6.3 has the last two sentences that orch and the reference asked for (8205002938). *They have nothing more against it:* one state in each of 118 046 random histories, and the same as `reigns.py`.
+- Lookups that find nothing are in the times (§1.2), and the anchor looks again (§1.5, rule 7).
+- Whose key an operation has is tried in a model (layouts §4.3).
+
+**Since the fifth draft (a7652e31)**
 - **The exact layouts are written:** `docs/spec/M5b-layouts.md`. They are approved together with this document.
 - An open offer can't split an honest group any more (§6.6), from orch (8204710261, point 2).
 - **Whose key an operation has** can be told without a session with everybody (§6.1). The layouts showed that this was missing.
@@ -115,6 +120,7 @@ Unchanged: the roles and the table of §10.4, 250 members, no history for newcom
 - **2 contacts for each member is the least that there is while people are added directly:** whoever is added was a contact of somebody who was in. Half of a group with 4 contacts each has the message after 0.8 s. *With group links (M5b-2) there can be fewer.*
 - The stamps are the same, about 1 for each device and message. The busiest device makes up to 41 on the S24 and 23 at the slow end of 2018, where it was 16.
 - *Assumed:* 7 in 10 pairs of contacts who are both on have a direct link, the rest sit behind NATs that let none through. How many are asleep on real phones hasn't been measured.
+- **3 of 40 lookups find nothing** (`docs/spikes/dht-punch.md`: one PC, one day). Then 0.9 % of those who are on don't get the message this way with 4 contacts each, 2 % with 2, and 6 % with none (`miss.py`, 250 members, S24). **If the anchor looks again after 5 s, up to 3 times in all, everybody has it,** in 4.1 / 7.5 s in place of 3.9 / 7.1 with 4 contacts, 7.0 / 11.0 in place of 6.1 / 9.6 with 2, and 13.9 / 20.6 in place of 11.5 / 18.5 with none. *Assumed:* each lookup misses by chance and for itself. Whether that's so hasn't been measured (orch, 8204928714).
 - **1 in 10 devices that take a part and do nothing** (they don't say that they took it): 4.2 / 7.7 s for 250 members with 4 contacts, and nobody is left out.
 - **Members who say that they took a part and do nothing,** 250 members with 4 contacts each. How many of those who are on don't get the message this way and have to wait for §5.5, on average (S24 / slow end of 2018):
 
@@ -162,7 +168,7 @@ HLD §10.2's one bundle is right there, above all over Bluetooth. A shared tag f
 6. **What is still missing** (a helper went off, or a changed app took an arc and did nothing): §5.5. Whom a helper serves is drawn anew by each message's hash. So a bad member, also one with a link to the writer, can hold up a part of one message, never the same people again and again.
 7. **A device never goes anywhere itself for a group,** and never to a member who isn't a contact.
    - *Why:* every member can work out everybody's inbox tags. So Mallory could announce herself under all of them, and each writer and helper would come to her with its address. An operation or a manifest with her relay in it would bring all devices of the group (orch, 8198191634, point 1).
-   - **It hands each bundle to its own anchor, and that one looks for the tag and goes there.** The same for all that it fetches: operations, manifests, `ObjectRef`s. That is train 5's common piece for 1:1 chats, *"take it there"* (8199698247, 8199861527), and groups wait for it. A relay that has shown a valid `RelayHello` counts against none of its limits, or a chat would stop.
+   - **It hands each bundle to its own anchor, and that one looks for the tag and goes there.** If it finds nobody, it looks again after `GROUP_LOOK_AGAIN` (5 s), up to 3 times in all. The same for all that it fetches: operations, manifests, `ObjectRef`s. That is train 5's common piece for 1:1 chats, *"take it there"* (8199698247, 8199861527), and groups wait for it. A relay that has shown a valid `RelayHello` counts against none of its limits, or a chat would stop.
    - The anchor hands a bundle to all of the receiver's relays that answer, 2 or 3, and not only to the first. So somebody who takes it and says nothing stops nobody, and the relay with the shortest hold decides the time.
    - **Without an anchor just now it waits for one.** It doesn't go itself, however long that takes.
    - **One anchor for each group.** The device picks one of its 2 or 3 anchors for it and changes only when that one goes. Otherwise all of them would get the list of the group's tags.
@@ -361,7 +367,7 @@ An operation waits until all its parents are here, its signature holds and its k
 **1. Reigns.** The first reign starts with `Create`, and its owner is the author of that.
 - An `Accept` is *good* for a reign if its offer (`TransferOwner`) is by the reign's owner, has seen a start of the reign, and names the author of the `Accept`, which has seen the offer. **An offer or `Accept` that has seen a `Devices` revoking its own device has no effect.**
 - **Of the good ones, the first that the app got says who is the next owner.** *The starts* of the next reign are then all good ones by that account, whichever came first. *The ending offers* of this reign are theirs.
-- **When that next reign ends in its turn, only those starts are left that one of its own ending offers has seen.**
+- **When that next reign ends in its turn, only those starts are left that one of its own ending offers has seen.** The ending offers of this reign are from then on those of the starts *that are left,* and no others *(orch)*.
 - An owner who takes an offer to themself (that withdraws an open one, §6.6) starts a reign as well. There only the first `Accept` that came, and others of the same offer, are its starts.
 - All other offers and `Accept`s have no effect.
 - To *have seen the start* of a reign is to have seen one of its starts. The *reign of an operation* is the last one whose start it has seen. For an `Accept` that is a start, it's the one that it starts.
@@ -412,6 +418,7 @@ An operation waits until all its parents are here, its signature holds and its k
 - If the owner removes an admin while the two can't reach each other, what that admin did meanwhile is undone, for two weeks if need be. *People who were let in that way aren't thrown out in silence:* they show as join requests, and any admin takes them again with one tap.
 - What an owner did after making an offer is void once it's accepted. So the owner's app does nothing while one is open (§6.6), and the new owner's app writes again what it had seen of the rest.
 - **Who leaves on one device while accepting the group on another** is the owner, and the `Leave` is lost. Their app says so, and writes it again once they have given the group on.
+- **Who takes a group over on two devices that don't know of each other** and later hands it on from the first loses what the second did as the owner. If it had removed somebody, that one is back at a moment when nobody did anything *(orch)*. So the app hands a group on only once its devices have heard from each other, or the user says that the other one is gone.
 - **A lost phone's last acts:** what it did before it was lost goes too, if the device that revokes it hadn't heard of that (§7.2).
 - **A `Leave` can't be taken back.** Whoever steals an unlocked phone can leave its groups, and somebody has to add the account again. The owner can't be made to leave.
 - **Two devices of one owner that promote and remove the same person at once:** out, and after a new `Add` a member and no admin.
@@ -447,7 +454,7 @@ An operation waits until all its parents are here, its signature holds and its k
 - **1 500 histories full of transfers** among few people, 443 of them with a reign that the same account started twice: one solution in each of the 1 478 that were small enough, and the same state in 11 830 other orders with the same owners.
 - **830 times** two owners of before slipped in a second offer, dated back, with an operation before it: nothing changed. With offers to oneself: one solution in each of 1 170 histories, and an offer accepted after its withdrawal changed nothing (18 times).
 - Four deliberate mistakes in the new rules are each found by a case.
-- **The reference** built the second draft's §6.3 from the text alone: one state in each of 82 527 histories, and the same as this model but for one point where the text was silent (now 6(g)). *It hasn't seen this draft yet.*
+- **The reference** built the second draft's §6.3 from the text alone: one state in each of 82 527 histories, and the same as this model but for one point where the text was silent (now 6(g)). It then built the fifth draft's as well: one state in each of 118 046, 5 850 of them with three or more reigns and 5 503 with two accepted offers, and no difference from this model (8205002938). *Not with the time limits of §6.6, which are no rules of the log.*
 - **Beside the reference's older model,** with the second draft: 4 500 histories without transfers and revocations. The two differ in about 1 of 60. With three changes taken back (rule 6(e) "have seen every", 5's *settled*, and a promotion that has itself lost), 4 498 are the same. In the other two an admin's role hangs on a member's `Add`, which is what 6(e) cures as well.
 
 **The reference's five gaps, and what closes them**
@@ -583,7 +590,7 @@ M5c has "a common group" as a way to reach somebody, and needs to know **that a 
 - **`hp-group`:** pure, `step(state, input) -> (state, outputs)`: the log, the rules of §6.3, the arcs of §1.5, chains, cut-offs. No clock, network or files.
 - **Main database, migration 10** (layouts §6; 9 is M5c's): groups, operations, members and their devices, own and others' chains (sealed), who has which chain, secrets and door keys (sealed), kept envelopes, cut-offs, who took each reign first. `conversation.kind = 2`; reading, the graph, edits and reactions use the tables of 1:1 chats.
 - **Wire: `docs/spec/M5b-layouts.md`,** with the numbers from orch's table (`docs/wire-numbers.md`): envelope `0x17`, cover kinds 6 and 7, `dtype 0x06`, content types `0x0D`, `0x0E` and `0x28` to `0x2F`, 17 kinds of operations, objects, channel `0x06` between linked members, sync ops, records for a device link, one backup section. Each with golden vectors, a fuzz target and the Python reference.
-- **New constants, none in HLD §17 but the first two, if the owner wants them there:** `GROUPS_MAX` 20, and 50 once it's shown that relays carry it (§3.2), `GROUP_PAIRWISE_MAX` 24 (back at 16), `GROUP_PARTS` 24 or 8, `GROUP_HAND_WAIT` 4.5 s, `GROUP_SHARE_WAIT` 1 s, `GROUP_SERVED_WAIT` 15 s, `GROUP_SETUP_WAIT` 10 min, `GROUP_SETUPS_DAY` 30, `GROUP_RATE` 60 in 10 min and 1 000 a day, `GROUP_KEEP` 30 days and 16 MiB, `GROUP_DOORS` 3 and 90 days, `GROUP_OFFER_FOR` 5 days and `GROUP_OFFER_BACK` 7 days, `GROUP_PARTS_MAX` 8, `GROUP_SKIP_MAX` 1 000, `GROUP_OP_MAX` 40 KB, `GROUP_OBJECT_HOLD` 3 days, `ANCHOR_CLIENT_TAGS_MAX` 128 (was 64).
+- **New constants, none in HLD §17 but the first two, if the owner wants them there:** `GROUPS_MAX` 20, and 50 once it's shown that relays carry it (§3.2), `GROUP_PAIRWISE_MAX` 24 (back at 16), `GROUP_PARTS` 24 or 8, `GROUP_HAND_WAIT` 4.5 s, `GROUP_SHARE_WAIT` 1 s, `GROUP_SERVED_WAIT` 15 s, `GROUP_LOOK_AGAIN` 5 s and 3 times, `GROUP_SETUP_WAIT` 10 min, `GROUP_SETUPS_DAY` 30, `GROUP_RATE` 60 in 10 min and 1 000 a day, `GROUP_KEEP` 30 days and 16 MiB, `GROUP_DOORS` 3 and 90 days, `GROUP_OFFER_FOR` 5 days and `GROUP_OFFER_BACK` 7 days, `GROUP_PARTS_MAX` 8, `GROUP_SKIP_MAX` 1 000, `GROUP_OP_MAX` 40 KB, `GROUP_OBJECT_HOLD` 3 days, `ANCHOR_CLIENT_TAGS_MAX` 128 (was 64).
 - **Crypto:** no new primitive and none left out. Every setup is the one of 1:1 chats, with HQC.
 
 **Ways to save time that were left out, because they lower security**
@@ -715,6 +722,6 @@ M5b-2 has HLD §16's tests of group links beside these, and:
 **Open:**
 1. **The layouts,** first of all the join key (layouts §4.3), the trial of `ack_key`s (§2.2 there), and that a helper passes on what it can't open.
 2. **`docs/wire-numbers.md`** lacks cover kinds (6 and 7) and AD types (0x12).
-3. **The reference** on this draft's §6.3.
+3. **The reference** on the layouts.
 
 **For the Stand-in:** is §9.3 what the blocking design needs from groups? The price is in its last line.
