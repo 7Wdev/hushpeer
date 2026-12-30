@@ -641,9 +641,9 @@ The mobile renderer passes the surface configuration required by the locked vers
 **Who does what, since 2026-12-30** (7Wdev's decision, issue #1, 8204687252; orch, 8204710261): the Cloud helpers finish M5a and M5b; the Stand-in builds M5c (blocking, `docs/briefs/M5c-blocking.md`) and does the real phones; orch reviews M5b's layouts and pieces and M5c's pieces 2 and 4, and attacks with the reference; orch's implementor has M10 and four pieces of train 5 (the order kept on a contact's own link, the link proof with its cure, a peer that refuses everything, `QuotaFull`). **Numbers for the wire and the stores: `docs/wire-numbers.md`.**
 
 **M6 (Bluetooth) has a brief and a first draft of its spec (Cloud helper, 2026-12-30, `claude/m6-draft`). Not approved, no product code.** `docs/briefs/M6-bluetooth.md`, `docs/spec/M6-bluetooth.md`. M5a and M5b go first.
-- **Waits for:** an owner (the twelve questions of spec §12, then the approval), orch when there's room (§13), and the numbers of the Bluetooth test, spike S2 (§11; built on `claude/m6-ble-spike`, not yet run).
+- **Waits for:** orch and the Stand-in, to whom the owner leaves the questions of spec §12; then an owner's approval; orch's reading of the rest (§3, §7 and §13 are read, the key schedule holds); and the numbers of the Bluetooth test, spike S2 (§11; built on `claude/m6-ble-spike`, not yet run).
 - **Measured in the simulator:** two devices have to be linked within 20 s of being in range, or the A1 gate (97 %) breaks; how many links a device holds (2 to 7) hardly counts. `hp-sim a1 --radio links,delay,hold,rotate` and `--devices n` are new, diagnostics only. No gate ran, only clippy and the `port` test of `hp-sim`.
-- **Next:** with the approval, pieces 1 (HLink) and 7 (filters in steps) of the brief can begin; neither touches `engine.rs`.
+- **Next:** with the approval, piece 1 (HLink) of the brief can begin, and piece 7 (filters in steps) after train 5; neither touches `engine.rs`.
 
 **A device chose its anchors by the lowest address (orch and orch's implementor, 2026-12-29, in train 4).** `hp-net` `node/choice.rs`, `node.rs` `dial_relays`; M4 §4.3. No wire change, no store change.
 - **What was wrong, since 2026-12-02:** the relays found were sorted and the first free ones dialed, by every device alike. M4 §4.3 asks for different /16 networks. Whoever ran three relays with low addresses became the only anchors of all who found them, saw when these are on, and could hold back what comes for them. The implementor met it in M10's harness, where the lowest addresses filled up first.
@@ -1677,6 +1677,9 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
    - *Next:* hear what builds 3 to 18 show on Windows (folding toolbar, press effect, caret in mixed Arabic/Hebrew + English, wrapping, swipe badge, the matrix pages, and `hushpeer-perf.txt` from `--preview-menu=perf-styled-20`); fix what they reveal. A further speed-up would split the sidebar and timeline into their own cached GPUI views so a scrolled frame stops re-rendering the whole window (not started). Cross-build command: `vendor/gpui-pre-windows/HUSHPEER_PATCH.md`. The UI branch `claude/festive-shannon-hp24yx` was removed after the round 6 merge (see the merge note below if the remote deletion was refused).
 
 ## Open items the next people must know
+
+- **"Nearby" (HLD §5.3) isn't safe as written:** somebody between the two phones can try keys until both show the same 6 digits. It needs a commitment before the keys, as linking a device has. HLD §5.3 has to change, whether M6 has it or not (orch, 8205484202; M6 spec §9.2). Nothing of it is built.
+- **A phone without internet gets nothing out through a neighbour's (D1):** `Hello.uplink` is 0 everywhere and its other half isn't built. A small milestone of its own, by the own anchor, after train 5 (M6 spec §6.3).
 
 - **A removed device never learns of its own removal** (2026-12-24): an own manifest without this device isn't applied (`own_manifest_ok`), since that is the account beacon watch's to report (M1a §3.6), which isn't built. Until then a removed device keeps its rows, which open nothing any more at the others. `a_device_that_was_removed_itself_forgets_its_keys_at_once` stores such a manifest directly.
 
