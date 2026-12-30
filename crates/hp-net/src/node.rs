@@ -3778,3 +3778,5 @@ mod register_again_tests {
 
 #[cfg(test)]
 mod open_faults_tests;
+#[cfg(test)]
+mod rules_tests;

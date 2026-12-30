@@ -1095,3 +1095,42 @@ async fn count(urgent: bool) {
     assert!(none(id).await && none(id + 1).await, "nothing waits for a link that is gone");
     a.shutdown();
 }
+
+/// §2.6, §3.2: an announcement is anybody's word. If another node than the one that was announced
+/// answers at the address, there's no link, and it's told why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_answers_in_anothers_name_gets_no_link() {
+    let _g = SERIAL.lock().await;
+    let mut rng = TestRng::seeded(82);
+    let (a, mut rx) = LinkManager::start(cfg(), Box::new(TestRng::seeded(81)), 0).unwrap();
+    let mut node = || {
+        let ident = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
+        let name = hp_link::identity::instance_name(ident.node_id());
+        (name, QuicNode::bind(ident, "127.0.0.1:0".parse().unwrap()).unwrap())
+    };
+    let ((victim, _off), (own, n)) = (node(), node());
+    let addr = n.local_addr().unwrap();
+    let wait = Duration::from_secs(20);
+    a.announced(victim, addr);
+    // the refusal can come before this end has the link
+    match tokio::time::timeout(wait, n.accept()).await.expect("dialed").unwrap() {
+        Ok(l) => assert_eq!(tokio::time::timeout(wait, l.closed_reason()).await.expect("closed"), Some(CloseReason::NameMismatch)),
+        Err(e) => assert!(format!("{e:?}").contains(&format!("closed by peer: {}", CloseReason::NameMismatch as u32)), "{e:?}"),
+    }
+    let end = tokio::time::Instant::now() + Duration::from_millis(500);
+    while let Ok(Some(e)) = tokio::time::timeout_at(end, rx.recv()).await {
+        assert!(!matches!(e, LinkEvent::Up { .. }), "it is reported");
+    }
+    // control: under its own name it is linked
+    a.announced(own, addr);
+    let up = async {
+        loop {
+            tokio::select! {
+                l = n.accept() => drop(l),
+                e = rx.recv() => if matches!(e, Some(LinkEvent::Up { .. })) { return },
+            }
+        }
+    };
+    tokio::time::timeout(wait, up).await.expect("control: a link");
+    a.shutdown();
+}
