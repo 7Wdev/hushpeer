@@ -50,6 +50,10 @@ class Readings:
     # v5: the ending offers of a reign are the offers of the next reign's starts as they are left
     # after that next reign has ended ("left"), or of all its starts ("all").
     ending: str = "left"
+    # v5: the order in which the starts are pruned: from the last reign back to the first, as the
+    # eighth draft (92972563) says ("back"), or reign by reign as they are found ("forward"), which
+    # my model did before and which is wrong after four changes of hands.
+    prune: str = "back"
 
 
 TEXT = Readings()
@@ -135,6 +139,7 @@ class Group:
         self.starts = [frozenset(create)]          # each start: a set of Accepts of one offer
         self.owners = [L.ops[create[0]].author]
         self.offers = [frozenset()]                # the offers that led to each reign
+        self.firsts = [create[0]]                  # the first good Accept that came, of each reign
         if self.cfg.rules == "v5":
             self._reigns_v5()
             return
@@ -162,15 +167,39 @@ class Group:
             self.offers.append(frozenset([t]))
         self._reign_of_ops()
 
+    # -- hooks for the key rule (M5b-layouts §4.3; keys.py). The defaults: no keys asked. ------
+    def _no_effect(self, h):
+        """h is in the log and has no effect."""
+        return h in self.inert
+
+    def _counts_for(self, d, h):
+        """The Devices or Leave d counts against h (rules 1, 5(a), 5(b))."""
+        return d not in self.inert
+
+    def _good_keys(self, t, a):
+        """Offer t and Accept a may make a good Accept, as far as keys go."""
+        return a not in self.inert and t not in self.inert
+
+    def _starts_of(self, first, same):
+        """The starts of the next reign, of the good Accepts `same`, `first` the first that came."""
+        return same
+
+    def _void_f(self, h, lo):
+        """Rule 5(f) of the eighth draft; None if it doesn't make h void."""
+        return None
+
+    def _leave_kept(self, l, p):
+        """Rule 6(c) of the eighth draft: is the Leave l kept beside the remaining promotion p?"""
+        return True
+
     def _revoked_seen(self, h):
         """Has op h seen a Devices that revokes its own device?"""
         L, o = self.log, self.log.ops[h]
         return any(L.ops[d].kind == "Devices" and L.ops[d].author == o.author
-                   and L.ops[d].arg("revoke") == o.device and d not in self.inert for d in L.anc[h])
+                   and L.ops[d].arg("revoke") == o.device and self._counts_for(d, h) for d in L.anc[h])
 
     def _reigns_v5(self):
         L = self.log
-        all_starts = []
         while True:
             k = len(self.starts) - 1
             s, w = self.starts[k], self.owners[k]
@@ -185,7 +214,7 @@ class Group:
                     continue
                 if self._revoked_seen(t.h) or self._revoked_seen(h):
                     continue
-                if h in self.inert or t.h in self.inert:
+                if not self._good_keys(t.h, h):
                     continue
                 good.append(h)
             if not good:
@@ -196,16 +225,27 @@ class Group:
                 same = frozenset(h for h in good if L.ops[h].arg("transfer") == L.ops[first].arg("transfer"))
             else:
                 same = frozenset(h for h in good if L.ops[h].author == nxt)
-            ending = frozenset(L.ops[h].arg("transfer") for h in same)
-            all_starts.append(same)
-            if k >= 1:                             # reign k ends: keep the starts its ending offers saw
-                kept = frozenset(a for a in s if any(a in L.anc[t] for t in ending))
+            same = self._starts_of(first, same)
+            self.firsts.append(first)
+            if self.cfg.prune == "forward":        # the order of the drafts before the eighth
+                ending = frozenset(L.ops[h].arg("transfer") for h in same)
+                if k >= 1:
+                    kept = frozenset(a for a in s if any(a in L.anc[t] for t in ending))
+                    self.starts[k] = kept
+                    if self.cfg.ending == "left":
+                        self.offers[k] = frozenset(L.ops[a].arg("transfer") for a in kept)
+                self.offers.append(ending)
+            else:
+                self.offers.append(frozenset(L.ops[h].arg("transfer") for h in same))
+            self.starts.append(same)
+            self.owners.append(nxt)
+        if self.cfg.prune == "back":               # eighth draft: from the last reign to the first
+            for k in range(len(self.starts) - 2, 0, -1):
+                ending = self.offers[k + 1]        # of reign k+1's starts as they are left
+                kept = frozenset(a for a in self.starts[k] if any(a in L.anc[t] for t in ending))
                 self.starts[k] = kept
                 if self.cfg.ending == "left":
                     self.offers[k] = frozenset(L.ops[a].arg("transfer") for a in kept)
-            self.starts.append(same)
-            self.owners.append(nxt)
-            self.offers.append(ending)
         self._reign_of_ops()
 
     def _reign_of_ops(self):
@@ -229,7 +269,7 @@ class Group:
     partial = False      # the walk: what isn't decided yet counts as not standing
 
     def stands(self, h):
-        if h in self.inert:
+        if self._no_effect(h):
             return False
         o = self.log.ops[h]
         if o.kind in RULE2:
@@ -266,7 +306,7 @@ class Group:
 
     # -- rule 4 ----------------------------------------------------------------------------
     def right(self, h):
-        if h in self.inert:
+        if self._no_effect(h):
             return False
         o = self.log.ops[h]
         if o.kind in RULE2:
@@ -370,7 +410,7 @@ class Group:
         lo = self.level(h)
         for d in L.order:
             do = L.ops[d]
-            if d in self.inert:
+            if do.kind not in ("Devices", "Leave") or not self._counts_for(d, h):
                 continue
             # (a)
             if do.kind == "Devices" and do.author == o.author and do.arg("revoke") == o.device \
@@ -398,6 +438,9 @@ class Group:
             if lo == 3 and ro.kind == "SetPolicy" and ro.arg("add_members") == "admins" \
                     and self.stands(r):
                 return "e"
+        # (f)
+        if lo in (2, 3):
+            return self._void_f(h, lo)
         return None
 
     def equation(self, h):
@@ -473,6 +516,9 @@ class Group:
         proms = [h for h in ops if is_promotion(L.ops[h])]
         ops = [h for h in ops if not (lv[h] == 2 and L.ops[h].kind in ("Remove", "Mute")
                                       and any(self.beside(h, q) for q in proms))]
+        proms = [h for h in ops if is_promotion(L.ops[h])]
+        ops = [h for h in ops if not (L.ops[h].kind == "Leave" and any(
+            self.beside(h, q) and not self._leave_kept(h, q) for q in proms))]
 
         def last(hs):
             return [h for h in hs if not any(self.seen(q, h) for q in hs)]

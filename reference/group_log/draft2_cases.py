@@ -501,6 +501,46 @@ def v5_pruned_honest_start():
     assert "Y" not in S0.roles and "Y" in S.roles and not st[ry.h]
 
 
+def _round(people):
+    """O1 offers the group to people[0]; beside the offer O2 removes Y, too late. D's offer has
+    seen that Remove. Then the group goes on round `people`."""
+    ops, last = chain(*add("D", "E", "Y"))
+    t = mk("O", "O1", "TransferOwner", [last], to=people[0])
+    late = mk("O", "O2", "Remove", [last], member="Y")
+    ops += [t, late]
+    cur = t
+    for i, who in enumerate(people):
+        a = mk(who, who + "1", "Accept", [cur], transfer=cur.h)
+        ops.append(a)
+        if i + 1 < len(people):
+            cur = mk(who, who + "1", "TransferOwner", [a] + ([late] if i == 0 else []), to=people[i + 1])
+            ops.append(cur)
+    return ops, late
+
+
+@case
+def v8_prune_back_four_hands():
+    """Eighth draft, rule 1: O -> D -> O -> D -> O, and O2's Remove of Y beside the first offer.
+    D's second Accept is good for reign 1 as well (its offer by O has seen Create). Pruned from
+    the last reign back, reign 1 keeps only the first, so O2's Remove is void and Y in. Pruned
+    reign by reign, as my model did before, it stands."""
+    ops, late = _round(["D", "O", "D", "O"])
+    S, st, g = one(ops)
+    assert "Y" in S.roles and not st[late.h] and S.owner == "O"
+    S2, st2, _ = one(ops, replace(TEXT, prune="forward"), quiet=True)
+    assert "Y" not in S2.roles and st2[late.h]
+
+
+@case
+def v8_prune_back_five_hands():
+    """Eighth draft, rule 1: O -> D -> E -> O -> D -> E, as the other side reported it."""
+    ops, late = _round(["D", "E", "O", "D", "E"])
+    S, st, g = one(ops)
+    assert "Y" in S.roles and not st[late.h] and S.owner == "E"
+    S2, st2, _ = one(ops, replace(TEXT, prune="forward"), quiet=True)
+    assert "Y" not in S2.roles and st2[late.h]
+
+
 def main():
     names = sys.argv[1:] or list(CASES)
     fails = 0
