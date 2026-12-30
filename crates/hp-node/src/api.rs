@@ -417,7 +417,8 @@ pub enum Event {
     /// The answer to `ShowPhrase`.
     Phrase(Phrase),
     /// M5a §3.2, §3.3: an own device was revoked. A device whose vault was open to someone can
-    /// still sign a newer manifest (`root_exposed_if_unlocked`, always true): the UI says so.
+    /// still sign a newer manifest (`root_exposed_if_unlocked`, always true): the UI says so. Every
+    /// other own device says it too, when it takes the manifest without the device.
     DeviceRevoked { device: DeviceId, root_exposed_if_unlocked: bool },
     /// M5a §3.4: this device is leaving its account and waits. Sent when what it waits for changes,
     /// and at every start until it ends. The app says so and offers `EraseNow`.
@@ -501,7 +502,9 @@ pub enum Event {
     /// M5a §2.4 (N, orch 2026-12-17): the account offered, after E's user typed the digits.
     LinkAccount { account_name: String, existing_label: String, device_count: u8 },
     LinkProgress { stage: LinkStage },
-    /// M5a §2.5 (E, the commit point): the new device is in the account, published.
+    /// M5a §2.5 (E, the commit point): the new device is in the account, published. Every other own
+    /// device says it too, when it takes the manifest that adds the device (§8). There `label` can be
+    /// empty: it comes by the sync, and `ListOwnDevices` shows it then.
     DeviceAdded { device: DeviceId, label: String },
     /// E: the new device confirmed. N: its store is in place and the account opened (then
     /// `AccountReady`).

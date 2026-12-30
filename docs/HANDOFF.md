@@ -674,6 +674,13 @@ The mobile renderer passes the surface configuration required by the locked vers
 - **And the last two:** anchors are drawn from different networks; what the user wrote goes before old manifests and prekey records. Each has its own entry here.
 - **Train 5:** relays that do something in a client's name, on one common piece: the joiner's own anchor fetches the bundle, "take it there", and a backup held by a mailbox behind a NAT (M6).
 
+**Every own device says that a device was added or removed (Cloud helper, 2026-12-30, branch `claude/m5a-device-added` on `orch/train-5` 667f8e62, for review, not gated).** For train 5. The audit's 11 (`docs/reports/spec-audit.md`; issue #1, 8205451265); spec M5a §8. `hp-node` `engine/app_commands.rs` (`own_devices_changed`), `engine.rs`. No change on the wire, no migration.
+- **What was missing:** only the device that linked or removed one raised `DeviceAdded` or `DeviceRevoked`. Whoever has an unlocked device could add one of their own, and the user's other devices said nothing.
+- **What it does:** a device raises both for each own manifest that it takes from another own device, once. `label` is empty if it hasn't come by the sync yet. A device that leaves the account by itself is named the same way.
+- **Of `claude/wip-m5a-step7` nothing else is missing here:** its commands came with later steps.
+- **Known limit:** the event goes to the app that runs. If the process ends between the commit and the event, only `ListOwnDevices` shows the change.
+- **Test:** `a_device_that_another_own_device_adds_or_removes_is_named_to_the_app`.
+
 **The event of an internet link says whose node it is (Cloud helper, report, 2026-12-30, branch `claude/m5a-link-name` on `orch/train-5` 5d4f3895, for review, not gated).** For train 5. orch's cure 1 for the link that is never proven (issue #1, 8199126055); spec M4 §15.15. No change on the wire, no migration, no crash point.
 - **What it does:** `hp-net` names each contact device's node key to `hp-link` before it dials it (`ManagerHandle::name_node`, `keep_names`). `LinkEvent::Up` carries the devices that have the link's key (`whose`), and the exchange makes its offer by them. A blocked contact, an own device or one that is no contact gets none.
 - ***Provisional, for orch,* a commit of its own:** `EXCHANGE_ANSWER_LATEST` is 10 s, it was 3 s (node-local, not HLD §17). Without it an end that dialed and is held up for 5 s still loses the link.

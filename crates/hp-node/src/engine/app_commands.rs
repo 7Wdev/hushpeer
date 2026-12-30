@@ -94,6 +94,18 @@ impl Live {
             });
         }
     }
+
+    /// Another own device's manifest is stored: the app hears of the devices that it adds and removes.
+    /// `had`: the devices before it.
+    pub(super) fn own_devices_changed(&self, had: &[[u8; 16]], removed: &[[u8; 16]], ev: &mpsc::UnboundedSender<Event>) {
+        for d in removed {
+            let _ = ev.send(Event::DeviceRevoked { device: DeviceId(*d), root_exposed_if_unlocked: true });
+        }
+        for d in own_device_ids(&self.store, &self.account.account_id).into_iter().filter(|d| !had.contains(d)) {
+            let label = own_device_row(&self.store, &d).ok().flatten().map_or_else(String::new, |(l, _)| l);
+            let _ = ev.send(Event::DeviceAdded { device: DeviceId(d), label });
+        }
+    }
 }
 
 fn storage(e: impl std::fmt::Debug) -> (ErrorKind, String) {
