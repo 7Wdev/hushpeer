@@ -355,7 +355,7 @@ fn restore(run: &Run) -> Measured {
         let code = e.wait(30, "the code", |e| if let Event::LinkCode { code } = e { Some(code.clone()) } else { None });
         n.tx.send(Command::JoinWithCode { code, label: "second".into() });
         let digits = n.wait(60, "the digits", |e| if let Event::LinkDigits { digits } = e { Some(*digits) } else { None });
-        e.tx.send(Command::ConfirmLink { digits, copy_history: false });
+        e.tx.send(Command::ConfirmLink { digits, copy_history: false, auth: hp_node::api::Secret::new("any".into()) });
         n.wait(60, "the account offered", |e| matches!(e, Event::LinkAccount { .. }).then_some(()));
         n.tx.send(Command::ConfirmJoin { accept: true });
         n.wait(300, "the second device linked", |e| matches!(e, Event::LinkDone { device: None }).then_some(()));

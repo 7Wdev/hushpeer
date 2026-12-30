@@ -659,10 +659,10 @@ impl ELink {
         }
     }
 
-    /// `ConfirmLink`: the digits shown on N, typed on E, and the user authentication that unlocks
-    /// `root_seed` (§2.4 step 2).
+    /// `ConfirmLink`: the digits shown on N, typed on E, and the `root_seed` that the command's own
+    /// user authentication unlocked (§2.4 step 2, §3.5).
     #[allow(clippy::too_many_arguments)]
-    pub fn confirm(&mut self, digits: u32, copy_history: bool, store: &Store, account: &Account, vault: &mut dyn KeyVault, auth: &mut dyn UserAuth, now: u64) -> Vec<DlOut> {
+    pub fn confirm(&mut self, digits: u32, copy_history: bool, store: &Store, account: &Account, root: SecretBytes<32>, now: u64) -> Vec<DlOut> {
         let mut out = Vec::new();
         let Some(p) = self.pre.as_mut() else { return out };
         let (EStage::Digits, Some(sess)) = (&p.stage, p.sess.as_mut()) else { return out };
@@ -677,13 +677,6 @@ impl ELink {
                 return out;
             }
         }
-        let root = match account.root_seed(store, vault, auth) {
-            Ok(r) => r,
-            Err(_) => {
-                self.fail_pre(AbortReason::AuthRefused, true, &mut out);
-                return out;
-            }
-        };
         let keys = AccountKeys::derive(&root);
         let count = account::load_manifest(store, &account.account_id).ok().flatten().map_or(1, |(m, _)| m.devices.len()) as u8;
         let label: String = store.conn().query_row("SELECT label FROM own_device WHERE device_id = ?1", [&account.device.device_id[..]], |r| r.get::<_, Option<String>>(0)).ok().flatten().unwrap_or_default();

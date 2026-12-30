@@ -255,7 +255,7 @@ impl Engine {
                 };
                 self.dl_outs(outs, now);
             }
-            Command::ConfirmLink { digits, copy_history } => {
+            Command::ConfirmLink { digits, copy_history, auth } => {
                 let Some(live) = self.live.as_ref() else {
                     err(&self.ev, Some(id), ErrorKind::NoAccount, "no account");
                     return true;
@@ -264,7 +264,16 @@ impl Engine {
                     err(&self.ev, Some(id), ErrorKind::NotFound, "no link under way");
                     return true;
                 }
-                let outs = self.linking.e.confirm(*digits, *copy_history, &live.store, &live.account, &mut *self.plat.vault, &mut *self.plat.auth, now);
+                // §3.5: the command's own passphrase, before a try of the digits is used up
+                let mut a = auth.with_secret(hp_platform::FixedAuth::new);
+                let root = match live.account.root_seed(&live.store, &mut *self.plat.vault, &mut a) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        err(&self.ev, Some(id), ErrorKind::NotAllowed, "user authentication failed");
+                        return true;
+                    }
+                };
+                let outs = self.linking.e.confirm(*digits, *copy_history, &live.store, &live.account, root, now);
                 self.dl_outs(outs, now);
             }
             #[cfg(feature = "sim")]
@@ -976,6 +985,8 @@ mod lan_hold_tests {
         /// N's final ack, at `Copy`.
         ack: Vec<Vec<u8>>,
         device: [u8; 16],
+        /// What N shows, from `Digits` on.
+        digits: u32,
     }
 
     fn e_at(stage: Stage, rt: &tokio::runtime::Runtime, rotation: Duration) -> E {
@@ -986,6 +997,7 @@ mod lan_hold_tests {
             Stage::Copy => p.confirm_but_the_final_ack(),
         }
         let device = p.e_ev.iter().find_map(|e| if let DlEvent::DeviceAdded { device, .. } = e { Some(*device) } else { None }).unwrap_or_default();
+        let digits = p.n_ev.iter().find_map(|e| if let DlEvent::Digits(d) = e { Some(*d) } else { None }).unwrap_or_default();
         let (now, link) = (p.now, p.up.map_or(0, |(e, _)| e));
         let Pair { e, es, evault, lost, .. } = p;
         let (mut eng, rx) = engine(es.dir(), evault, now, rt, rotation);
@@ -995,7 +1007,7 @@ mod lan_hold_tests {
         if stage != Stage::Code {
             eng.linking.e = e;
         }
-        E { eng, rx, now, link, ack: lost, device }
+        E { eng, rx, now, link, ack: lost, device, digits }
     }
 
     fn lan(eng: &Engine) -> Vec<std::net::SocketAddr> {
@@ -1049,6 +1061,54 @@ mod lan_hold_tests {
         }
     }
 
+    /// §3.5: `ConfirmLink` unlocks the account slot with its own passphrase, never with the one given
+    /// at the start. A wrong one is told and changes nothing: the link goes on, and none of the three
+    /// tries of the digits is used up.
+    #[test]
+    fn a_link_is_confirmed_with_the_commands_own_passphrase_only() {
+        struct Asks(Box<dyn hp_platform::KeyVault + Send>);
+        impl hp_platform::KeyVault for Asks {
+            fn kind(&self) -> hp_platform::VaultKind {
+                self.0.kind()
+            }
+            fn wrap(&mut self, slot: hp_platform::VaultSlot, key: &SecretBytes<32>, auth: &mut dyn hp_platform::UserAuth, rng: &mut dyn CryptoRng) -> Result<Vec<u8>, hp_platform::VaultError> {
+                self.0.wrap(slot, key, auth, rng)
+            }
+            fn unwrap(&mut self, slot: hp_platform::VaultSlot, blob: &[u8], auth: &mut dyn hp_platform::UserAuth) -> Result<SecretBytes<32>, hp_platform::VaultError> {
+                if slot == hp_platform::VaultSlot::Account && auth.passphrase(hp_platform::AuthPurpose::UnlockAccount)?.expose_secret() != b"right" {
+                    return Err(hp_platform::VaultError::AuthFailed);
+                }
+                self.0.unwrap(slot, blob, auth)
+            }
+        }
+        let rt = runtime();
+        let mut e = e_at(Stage::Digits, &rt, NEVER);
+        let none = Box::new(hp_platform::InMemoryVault::new(&mut hp_crypto::test_rng::TestRng::seeded(1)));
+        e.eng.plat.vault = Box::new(Asks(std::mem::replace(&mut e.eng.plat.vault, none)));
+        // what the node was started with is right, and doesn't count
+        e.eng.plat.auth = Box::new(hp_platform::FixedAuth::new("right"));
+        let digits = e.digits;
+        let mut n = 10;
+        let mut said = |e: &mut E, digits: u32, auth: &str| -> Vec<Event> {
+            while e.rx.try_recv().is_ok() {}
+            n += 1;
+            assert!(e.eng.link_command(n, &Command::ConfirmLink { digits, copy_history: false, auth: crate::api::Secret::new(auth.into()) }, e.now));
+            std::iter::from_fn(|| e.rx.try_recv().ok()).collect()
+        };
+        for wrong in ["wrong", "", "right ", "Right"] {
+            for d in [digits, 1_000_000] {
+                let got = said(&mut e, d, wrong);
+                assert!(matches!(&got[..], [Event::Error { command: Some(_), kind: ErrorKind::NotAllowed, .. }]), "{got:?}");
+                assert!(e.eng.linking.e.busy(), "the link goes on");
+            }
+        }
+        let got = said(&mut e, 1_000_000, "right");
+        assert!(matches!(&got[..], [Event::LinkWrongDigits { left: 2 }]), "all three tries were left: {got:?}");
+        assert_eq!(said(&mut e, digits, "right"), []);
+        assert!(e.eng.linking.e.busy());
+        assert_eq!(said(&mut e, 1_000_000, "right"), [], "the digits were taken: they are asked for no more");
+    }
+
     /// Every way a link can end on E: the identity changes at once, not when 15 min are over.
     #[test]
     fn e_changes_its_lan_identity_at_once_when_the_link_is_over() {
@@ -1068,7 +1128,7 @@ mod lan_hold_tests {
                 Stage::Digits,
                 Box::new(|e| {
                     for i in 0..3 {
-                        assert!(e.eng.link_command(2 + i, &Command::ConfirmLink { digits: 1_000_000 + i as u32, copy_history: false }, e.now));
+                        assert!(e.eng.link_command(2 + i, &Command::ConfirmLink { digits: 1_000_000 + i as u32, copy_history: false, auth: crate::api::Secret::new("any".into()) }, e.now));
                     }
                 }),
             ),

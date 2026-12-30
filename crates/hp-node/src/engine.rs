@@ -2737,7 +2737,7 @@ impl Engine {
         }
         // M5a §3.4: once its manifest is stored, a leaving device only shows what it has: what it
         // made or changed now would be lost with it
-        if self.live.as_ref().is_some_and(|l| l.leave.is_some()) && !matches!(c, Command::RevokeDevice { .. } | Command::EraseNow { .. } | Command::ShowPhrase | Command::ListConversations | Command::LoadMessages { .. } | Command::Stats) {
+        if self.live.as_ref().is_some_and(|l| l.leave.is_some()) && !matches!(c, Command::RevokeDevice { .. } | Command::EraseNow { .. } | Command::ShowPhrase | Command::ListConversations | Command::ShowSafetyCode { .. } | Command::LoadMessages { .. } | Command::Stats) {
             return err(&self.ev, Some(id), ErrorKind::NotAllowed, "this device is leaving the account");
         }
         if self.link_command(id, &c, now) {
@@ -3194,7 +3194,7 @@ impl Engine {
                 let items = live.messages(&conv.0, limit);
                 let _ = self.ev.send(Event::Messages { conv, items });
             }
-            c @ (Command::ListOwnDevices | Command::ListMailboxes | Command::ExcludeMailbox { .. }) => live.app_command(id, &c, &self.ev, now, rng),
+            c @ (Command::ListOwnDevices | Command::ListMailboxes | Command::ExcludeMailbox { .. } | Command::ShowSafetyCode { .. } | Command::SetVerified { .. } | Command::SetNickname { .. }) => live.app_command(id, &c, &self.ev, now, rng),
             _ => err(&self.ev, Some(id), ErrorKind::NotYet, "not in M3"),
         }
         if keys_changed {
@@ -7040,8 +7040,11 @@ impl Live {
                 self.backup_changed();
                 true
             }
-            S::ContactChanged(_) => {
+            S::ContactChanged(acc) => {
                 self.backup_changed();
+                if let Ok(Some((nickname, verified))) = app_commands::contact_marks(&self.store, &acc) {
+                    let _ = ev.send(Event::ContactChanged { conv: ConvId(conv_of(&acc)), nickname, verified });
+                }
                 true
             }
             // a contact added on another own device (opkinds): the contact list is read again
@@ -9029,7 +9032,8 @@ impl Live {
             let sql = format!("SELECT coalesce((SELECT max(sent_ms) FROM message WHERE conv_id = ?1 AND {}), (SELECT added_ms FROM contact WHERE account_id = ?2), 0)", hp_identity::backup::SHOWN_ROW);
             let last: i64 = self.store.conn().query_row(&sql, params![&conv[..], &acc[..]], |r| r.get(0)).unwrap_or(0);
             let ds: Option<i64> = self.store.conn().query_row("SELECT disappearing_s FROM conversation WHERE conv_id = ?1", [&conv[..]], |r| r.get(0)).ok().flatten();
-            v.push(ConversationItem { conv: ConvId(conv), display_name: c.name.clone(), disappear_s: ds.unwrap_or(0) as u32, last_ms: last as u64 });
+            let (nickname, verified) = app_commands::contact_marks(&self.store, acc).ok().flatten().unwrap_or_default();
+            v.push(ConversationItem { conv: ConvId(conv), display_name: c.name.clone(), nickname, verified, disappear_s: ds.unwrap_or(0) as u32, last_ms: last as u64 });
         }
         v
     }
@@ -15666,6 +15670,9 @@ mod duty_tests {
             | Command::ListMailboxes
             // who holds this account's own bundles, not whom it serves
             | Command::ExcludeMailbox { .. }
+            | Command::ShowSafetyCode { .. }
+            | Command::SetVerified { .. }
+            | Command::SetNickname { .. }
             | Command::EraseNow { .. }
             | Command::LinkDevice
             | Command::JoinWithCode { .. }

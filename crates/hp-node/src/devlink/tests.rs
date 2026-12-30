@@ -75,7 +75,7 @@ pub(crate) struct Pair {
     to_n: VecDeque<Vec<u8>>,
     to_e: VecDeque<Vec<u8>>,
     pub(crate) e_ev: Vec<DlEvent>,
-    n_ev: Vec<DlEvent>,
+    pub(crate) n_ev: Vec<DlEvent>,
     pub(crate) published: usize,
     nodes: usize,
     cut: Cut,
@@ -390,7 +390,7 @@ impl Pair {
 
     fn confirm_digits(&mut self, copy_history: bool) {
         let d = self.n_ev.iter().find_map(|e| if let DlEvent::Digits(d) = e { Some(*d) } else { None }).expect("N shows the digits");
-        let out = self.e.confirm(d, copy_history, &self.es, &self.ea, &mut self.evault, &mut NoAuth, self.now);
+        let out = self.e.confirm(d, copy_history, &self.es, &self.ea, self.ea.root_seed(&self.es, &mut self.evault, &mut NoAuth).unwrap(), self.now);
         self.on_e_out(out);
         self.run();
         assert!(self.n_ev.iter().any(|e| matches!(e, DlEvent::Account { name, .. } if name == "Alice")), "N shows the account: {:?}", self.n_ev);
@@ -466,7 +466,7 @@ fn three_wrong_digits_abort_and_nothing_is_published() {
     p.run();
     let d = p.n_ev.iter().find_map(|e| if let DlEvent::Digits(d) = e { Some(*d) } else { None }).unwrap();
     for i in 0..3 {
-        let out = p.e.confirm((d + 1 + i) % 1_000_000, true, &p.es, &p.ea, &mut p.evault, &mut NoAuth, p.now);
+        let out = p.e.confirm((d + 1 + i) % 1_000_000, true, &p.es, &p.ea, p.ea.root_seed(&p.es, &mut p.evault, &mut NoAuth).unwrap(), p.now);
         p.on_e_out(out);
         p.run();
     }
@@ -474,7 +474,7 @@ fn three_wrong_digits_abort_and_nothing_is_published() {
     assert!(p.e_ev.contains(&DlEvent::Failed(Failure::Aborted(AbortReason::WrongDigits))));
     assert!(p.n_ev.contains(&DlEvent::Failed(Failure::Aborted(AbortReason::WrongDigits))), "{:?}", p.n_ev);
     // the right digits now: refused, the code is burned
-    let out = p.e.confirm(d, true, &p.es, &p.ea, &mut p.evault, &mut NoAuth, p.now);
+    let out = p.e.confirm(d, true, &p.es, &p.ea, p.ea.root_seed(&p.es, &mut p.evault, &mut NoAuth).unwrap(), p.now);
     assert!(out.is_empty());
     assert_eq!((p.published, p.e_devices()), (0, 1));
     assert!(!p.ndir.exists() && creating(&p.ndir) == 0);
@@ -938,7 +938,7 @@ impl Pair {
     pub(crate) fn until_account_sent(&mut self, copy_history: bool) {
         self.run();
         let d = self.n_ev.iter().find_map(|e| if let DlEvent::Digits(d) = e { Some(*d) } else { None }).expect("the digits");
-        let out = self.e.confirm(d, copy_history, &self.es, &self.ea, &mut self.evault, &mut NoAuth, self.now);
+        let out = self.e.confirm(d, copy_history, &self.es, &self.ea, self.ea.root_seed(&self.es, &mut self.evault, &mut NoAuth).unwrap(), self.now);
         self.on_e_out(out);
         self.run();
         let out = self.n.answer(true, "phone", self.now, &mut self.rng);

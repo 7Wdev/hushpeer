@@ -263,7 +263,7 @@ fn own_devices_on_the_lan_with_the_contact_on_the_internet() {
     let code = e.wait(30, "code", |x| if let Event::LinkCode { code } = x { Some(code.clone()) } else { None });
     n.tx.send(Command::JoinWithCode { code, label: "phone".into() });
     let digits = n.wait(60, "digits", |x| if let Event::LinkDigits { digits } = x { Some(*digits) } else { None });
-    e.tx.send(Command::ConfirmLink { digits, copy_history: true });
+    e.tx.send(Command::ConfirmLink { digits, copy_history: true, auth: hp_node::api::Secret::new("any".into()) });
     n.wait(60, "the account", |x| matches!(x, Event::LinkAccount { .. }).then_some(()));
     n.tx.send(Command::ConfirmJoin { accept: true });
     n.wait(60, "history", |x| matches!(x, Event::HistoryCopied { complete: true, .. }).then_some(()));
