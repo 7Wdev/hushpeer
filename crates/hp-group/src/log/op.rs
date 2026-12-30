@@ -40,11 +40,12 @@ pub enum Body {
     Create { write: Who, add: Who, timer_s: u32, picture: bool },
     Add { accounts: Vec<AccountId> },
     Remove { account: AccountId, cutoffs: Cutoffs },
-    Leave,
+    /// With the author's own devices.
+    Leave { cutoffs: Cutoffs },
     /// `SetRole(X, admin)`, a promotion.
     Promote { account: AccountId },
     /// `SetRole(X, member)`.
-    Demote { account: AccountId },
+    Demote { account: AccountId, cutoffs: Cutoffs },
     Mute { account: AccountId, cutoffs: Cutoffs },
     /// The cut-offs say from which counter each device is heard again.
     Unmute { account: AccountId, cutoffs: Cutoffs },
@@ -65,7 +66,7 @@ pub enum Body {
 impl Body {
     /// Rule 2: these always stand.
     pub(super) fn always(&self) -> bool {
-        matches!(self, Body::Create { .. } | Body::Devices { .. } | Body::Leave | Body::TransferOwner { .. } | Body::Accept { .. })
+        matches!(self, Body::Create { .. } | Body::Devices { .. } | Body::Leave { .. } | Body::TransferOwner { .. } | Body::Accept { .. })
     }
 
     /// An `Add` or a promotion.
@@ -79,7 +80,7 @@ impl Body {
             Body::Add { accounts } => accounts,
             Body::Remove { account, .. }
             | Body::Promote { account }
-            | Body::Demote { account }
+            | Body::Demote { account, .. }
             | Body::Mute { account, .. }
             | Body::Unmute { account, .. } => core::slice::from_ref(account),
             _ => &[],

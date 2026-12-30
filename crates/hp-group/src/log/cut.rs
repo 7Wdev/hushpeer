@@ -4,9 +4,9 @@
 use super::op::{AccountId, Body, DeviceId, Role, Who};
 use super::rules::Judged;
 
-/// The highest `seq` of each device concerned, as the author of an operation had seen it. In an
-/// `Unmute`, and in a `SetPolicy` that opens the group again, the one after which a device is
-/// heard again.
+/// The highest `seq` of each device concerned, as the author of an operation had seen it. It closes:
+/// nothing above it is heard. In an `Unmute`, and in a `SetPolicy` that opens the group again, it
+/// opens: only what is above it is heard again.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct Cutoffs {
     pub salt: [u8; 8],
@@ -52,25 +52,26 @@ impl Judged<'_> {
             return if revoked { Hearing::Late } else { Hearing::Heard };
         }
         let mut late = revoked;
-
-        // a Remove that nothing after it has taken back, and a Mute, until something ends it
         let about = self.remaining_about(x);
         let body = |o: usize| &self.log.nodes[o].op.body;
-        let mut removed = false;
+        let taken_back = |r: usize| about.iter().any(|&q| body(q).gives() && sees(q, r));
+
+        // A Remove or Leave closes until somebody lets them in again. A Mute closes until it ends,
+        // and what was written up to there stays unheard.
+        let mut gone = false;
         for &r in &about {
             match body(r) {
-                Body::Remove { cutoffs, .. } if !about.iter().any(|&q| body(q).gives() && sees(q, r)) => {
+                Body::Remove { cutoffs, .. } | Body::Leave { cutoffs } if !taken_back(r) => {
                     if above(cutoffs) {
                         return Hearing::Cut;
                     }
-                    removed = true;
+                    gone = true;
                 }
                 Body::Mute { cutoffs, .. } if above(cutoffs) => {
                     let ended = about.iter().any(|&u| {
                         sees(u, r)
                             && match body(u) {
-                                Body::Unmute { cutoffs, .. } | Body::Remove { cutoffs, .. } => above(cutoffs),
-                                Body::Leave => true, // it has no counters
+                                Body::Unmute { cutoffs, .. } | Body::Remove { cutoffs, .. } | Body::Leave { cutoffs } => above(cutoffs),
                                 _ => false,
                             }
                     });
@@ -94,18 +95,33 @@ impl Judged<'_> {
                 })
                 .collect();
             for &(r, who, cutoffs) in &policies {
-                if who == Who::All || !above(cutoffs) || policies.iter().any(|&(u, w, c)| w == Who::All && sees(u, r) && above(c)) {
+                if who == Who::All || policies.iter().any(|&(u, w, c)| w == Who::All && sees(u, r) && above(c)) {
                     continue;
                 }
-                // whoever was an admin then isn't on the list, and that says nothing about them
-                if self.role_seen_by(x, r).is_some_and(|p| p >= Role::Admin) {
-                    late = true;
-                } else {
+                if self.role_seen_by(x, r).is_none_or(|p| p < Role::Admin) {
+                    if above(cutoffs) {
+                        return Hearing::Cut;
+                    }
+                    continue;
+                }
+                // It says nothing about somebody who was an admin then. What took the role from
+                // them since does: the loss of the role, a Remove or a Leave.
+                let promoted = |d: usize| about.iter().any(|&q| matches!(body(q), Body::Promote { .. }) && sees(q, d));
+                let since: Vec<&Cutoffs> = about
+                    .iter()
+                    .filter(|&&d| !promoted(d))
+                    .filter_map(|&d| match body(d) {
+                        Body::Demote { cutoffs, .. } | Body::Remove { cutoffs, .. } | Body::Leave { cutoffs } => Some(cutoffs),
+                        _ => None,
+                    })
+                    .collect();
+                if since.iter().any(|c| above(c)) {
                     return Hearing::Cut;
                 }
+                late |= since.is_empty();
             }
         }
-        if late || (role.is_none() && !removed) {
+        if late || (role.is_none() && !gone) {
             Hearing::Late
         } else {
             Hearing::Heard

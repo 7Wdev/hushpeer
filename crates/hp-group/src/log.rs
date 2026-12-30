@@ -8,9 +8,9 @@
 //!   everything else came makes no difference.
 //! - [`Judged::hears`] applies the cut-offs of §6.5 to one message.
 //!
-//! Built from the seventh draft (6be4e738). What the eighth adds to §6.3 for keys (rule 5(f), and
-//! the keys in rules 1, 5(a), 5(b) and 6(c)) isn't here yet: until the reference has tried it, the
-//! caller says for each operation whether its key is known, and at which level.
+//! Built from the eighth draft, but for its key rule: what it adds to §6.3 for keys (rule 5(f), and
+//! the keys in rules 1, 5(a), 5(b) and 6(c)) isn't here yet. Until the reference has tried it, the caller
+//! says for each operation whether its key is known, and at which level.
 //!
 //! **Not here:** signatures (the caller drops an operation whose signature doesn't hold), whose key
 //! signed an operation (the caller's [`Keys`]), the tags of the layouts' §4.4, and `RotateSecret`,

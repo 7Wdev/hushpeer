@@ -205,7 +205,7 @@ impl Log {
             }
         }
         match &op.body {
-            Body::Leave => self.about[author].push(n),
+            Body::Leave { .. } => self.about[author].push(n),
             Body::Devices { revoked } => {
                 for d in revoked {
                     self.revokes.entry((author, *d)).or_default().push(n);

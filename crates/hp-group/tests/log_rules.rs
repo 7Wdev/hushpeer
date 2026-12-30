@@ -62,6 +62,14 @@ fn remove(x: char, c: &[(char, u8, u64)]) -> Body {
     Body::Remove { account: id(x), cutoffs: cut(c) }
 }
 
+fn leave(c: &[(char, u8, u64)]) -> Body {
+    Body::Leave { cutoffs: cut(c) }
+}
+
+fn demote(x: char, c: &[(char, u8, u64)]) -> Body {
+    Body::Demote { account: id(x), cutoffs: cut(c) }
+}
+
 fn mute(x: char, c: &[(char, u8, u64)]) -> Body {
     Body::Mute { account: id(x), cutoffs: cut(c) }
 }
@@ -160,13 +168,34 @@ fn a_mute_ends_with_a_removal_but_its_gap_stays() {
     assert_eq!(hears(&m.log(), 'M', 1, &[5, 6, 8, 9]), [Heard, Cut, Cut, Heard]);
 }
 
+/// The one who leaves lists their own devices, so a goodbye that comes after the `Leave` is shown.
 #[test]
-fn who_left_or_lost_the_device_is_late_and_not_cut_off() {
+fn who_left_is_heard_up_to_what_they_said() {
     let (mut m, c) = Made::new(Who::All, Who::Admins);
-    let a = m.add('O', 1, &[c], "MN");
-    m.op('M', 1, &[a], Body::Leave);
+    let a = m.add('O', 1, &[c], "M");
+    let l = m.op('M', 1, &[a], leave(&[('M', 1, 7)]));
+    assert_eq!(hears(&m.log(), 'M', 1, &[7, 8]), [Heard, Cut]);
+    assert_eq!(hears(&m.log(), 'M', 2, &[1]), [Cut]);
+    // whoever names too high a counter is ended by a Remove: the lower of two lists counts
+    m.op('O', 1, &[l], remove('M', &[('M', 1, 5)]));
+    assert_eq!(hears(&m.log(), 'M', 1, &[5, 6]), [Heard, Cut]);
+}
+
+#[test]
+fn a_leave_ends_a_mute_too() {
+    let (mut m, c) = Made::new(Who::All, Who::Admins);
+    let a = m.add('O', 1, &[c], "M");
+    let mu = m.op('O', 1, &[a], mute('M', &[('M', 1, 5)]));
+    let l = m.op('M', 1, &[mu], leave(&[('M', 1, 8)]));
+    m.add('O', 1, &[l], "M");
+    assert_eq!(hears(&m.log(), 'M', 1, &[5, 6, 8, 9]), [Heard, Cut, Cut, Heard]);
+}
+
+#[test]
+fn a_revoked_device_is_late_and_not_cut_off() {
+    let (mut m, c) = Made::new(Who::All, Who::Admins);
+    let a = m.add('O', 1, &[c], "N");
     m.op('N', 2, &[a], Body::Devices { revoked: vec![dev('N', 1)] });
-    assert_eq!(hears(&m.log(), 'M', 1, &[1]), [Late]);
     assert_eq!(hears(&m.log(), 'N', 1, &[1]), [Late]);
     assert_eq!(hears(&m.log(), 'N', 2, &[1]), [Heard]);
 }
@@ -192,16 +221,82 @@ fn a_read_only_group() {
     let _ = open;
 }
 
-/// The list of a `SetPolicy` leaves the admins out, so it doesn't say where an admin who loses the
-/// role was. What they wrote before mustn't go.
+/// The list of a `SetPolicy` leaves the admins out, so it says nothing about an admin who loses the
+/// role later. The operation that takes the role does.
 #[test]
-fn an_admin_who_loses_the_role_in_a_read_only_group_keeps_what_was_shown() {
+fn an_admin_who_loses_the_role_in_a_read_only_group() {
     let (mut m, c) = Made::new(Who::All, Who::Admins);
     let a = m.add('O', 1, &[c], "A");
     let p = m.op('O', 1, &[a], promote('A'));
     let ro = m.op('O', 1, &[p], write(Who::Admins, &[]));
-    m.op('O', 1, &[ro], Body::Demote { account: id('A') });
-    assert_eq!(hears(&m.log(), 'A', 1, &[1, 99]), [Late, Late]);
+    let d = m.op('O', 1, &[ro], demote('A', &[('A', 1, 5)]));
+    assert_eq!(hears(&m.log(), 'A', 1, &[1, 5, 6]), [Heard, Heard, Cut]);
+    // open again, and what was written in between stays unheard
+    m.op('O', 1, &[d], write(Who::All, &[('A', 1, 8)]));
+    assert_eq!(hears(&m.log(), 'A', 1, &[5, 6, 8, 9]), [Heard, Cut, Cut, Heard]);
+}
+
+/// Neither has seen the other: the `SetPolicy` took A for an admin, the other one the group for open.
+#[test]
+fn the_role_goes_while_the_group_becomes_read_only() {
+    let (mut m, c) = Made::new(Who::All, Who::Admins);
+    let a = m.add('O', 1, &[c], "A");
+    let p = m.op('O', 1, &[a], promote('A'));
+    m.op('O', 1, &[p], write(Who::Admins, &[]));
+    m.op('O', 2, &[p], demote('A', &[('A', 1, 5)]));
+    assert_eq!(hears(&m.log(), 'A', 1, &[5, 6]), [Heard, Cut]);
+}
+
+/// In a group that is open the loss of the role closes nothing, not even once the group is read-only.
+#[test]
+fn the_loss_of_the_role_alone_closes_nothing() {
+    let (mut m, c) = Made::new(Who::All, Who::Admins);
+    let a = m.add('O', 1, &[c], "A");
+    let p = m.op('O', 1, &[a], promote('A'));
+    let d = m.op('O', 1, &[p], demote('A', &[('A', 1, 5)]));
+    assert_eq!(hears(&m.log(), 'A', 1, &[6]), [Heard]);
+    m.op('O', 1, &[d], write(Who::Admins, &[('A', 1, 10)]));
+    assert_eq!(hears(&m.log(), 'A', 1, &[6, 10, 11]), [Heard, Heard, Cut]);
+}
+
+#[test]
+fn only_the_last_loss_of_the_role_counts() {
+    let (mut m, c) = Made::new(Who::All, Who::Admins);
+    let a = m.add('O', 1, &[c], "A");
+    let p = m.op('O', 1, &[a], promote('A'));
+    let ro = m.op('O', 1, &[p], write(Who::Admins, &[]));
+    let d = m.op('O', 1, &[ro], demote('A', &[('A', 1, 5)]));
+    let p2 = m.op('O', 1, &[d], promote('A'));
+    assert_eq!(hears(&m.log(), 'A', 1, &[6]), [Heard]);
+    m.op('O', 1, &[p2], demote('A', &[('A', 1, 9)]));
+    assert_eq!(hears(&m.log(), 'A', 1, &[6, 9, 10]), [Heard, Heard, Cut]);
+}
+
+/// The `SetPolicy` took X for an admin, and the promotion is lost beside a word of the owner's. So
+/// no list says anything about X, who may not write: nothing new is taken, and what is there stays.
+#[test]
+fn whoever_was_an_admin_by_a_promotion_that_is_lost_is_late() {
+    let (mut m, c) = Made::new(Who::All, Who::Admins);
+    let a = m.add('O', 1, &[c], "BX");
+    let b = m.op('O', 1, &[a], promote('B'));
+    let p = m.op('B', 1, &[b], promote('X'));
+    m.op('O', 1, &[p], write(Who::Admins, &[]));
+    m.op('O', 2, &[b], unmute('X', &[]));
+    assert_eq!(role(&m.log(), 'X'), Some(Role::Member));
+    assert_eq!(hears(&m.log(), 'X', 1, &[1]), [Late]);
+}
+
+/// An admin of a read-only group who is removed and added again is a member, and may not write.
+/// Nothing but the `Remove` says from where on.
+#[test]
+fn an_admin_who_was_removed_and_is_in_again_may_not_write_in_a_read_only_group() {
+    let (mut m, c) = Made::new(Who::All, Who::Admins);
+    let a = m.add('O', 1, &[c], "A");
+    let p = m.op('O', 1, &[a], promote('A'));
+    let ro = m.op('O', 1, &[p], write(Who::Admins, &[]));
+    let r = m.op('O', 1, &[ro], remove('A', &[('A', 1, 5)]));
+    m.add('O', 1, &[r], "A");
+    assert_eq!(hears(&m.log(), 'A', 1, &[5, 6]), [Heard, Cut]);
 }
 
 #[test]
@@ -264,7 +359,7 @@ fn an_unknown_revocation_revokes_nothing_and_an_unknown_leave_leaves_nothing() {
     let (mut m, c) = Made::new(Who::All, Who::Admins);
     let a = m.add('O', 1, &[c], "M");
     let d = m.op('O', 2, &[c], Body::Devices { revoked: vec![dev('O', 1)] });
-    let l = m.op('M', 1, &[a], Body::Leave);
+    let l = m.op('M', 1, &[a], leave(&[]));
     let log = m.log();
     assert_eq!(log.judge(&AllKnown).verdict(&a), Some(Verdict::Void(Reason::Revoked)));
     let j = log.judge(&Unknown(vec![(d, None), (l, None)]));
@@ -368,13 +463,13 @@ fn what_cannot_be_in_a_log() {
     let a = m.add('O', 1, &[c], "M");
     let mut log = m.log();
     let op = |parents: &[OpHash], body| Op { hash: [9; 32], account: id('O'), device: dev('O', 1), parents: parents.to_vec(), body };
-    assert_eq!(log.insert(op(&[], Body::Leave), 1), Err(Refused::Parents));
-    assert_eq!(log.insert(op(&[a, a], Body::Leave), 1), Err(Refused::Parents));
+    assert_eq!(log.insert(op(&[], leave(&[])), 1), Err(Refused::Parents));
+    assert_eq!(log.insert(op(&[a, a], leave(&[])), 1), Err(Refused::Parents));
     let nine: Vec<OpHash> = (0..9).map(|i| [i; 32]).collect();
-    assert_eq!(log.insert(op(&nine, Body::Leave), 1), Err(Refused::Parents));
-    assert_eq!(log.insert(op(&[[1; 32]], Body::Leave), WAITING_BYTES_MAX + 1), Err(Refused::TooLong));
+    assert_eq!(log.insert(op(&nine, leave(&[])), 1), Err(Refused::Parents));
+    assert_eq!(log.insert(op(&[[1; 32]], leave(&[])), WAITING_BYTES_MAX + 1), Err(Refused::TooLong));
     assert_eq!(log.insert(op(&[], m.ops[0].body.clone()), 1), Err(Refused::Create));
-    assert!(Log::new(op(&[], Body::Leave)).is_err());
+    assert!(Log::new(op(&[], leave(&[]))).is_err());
     assert!(Log::new(op(&[a], m.ops[0].body.clone())).is_err());
     assert_eq!(log.len(), 2);
 }
@@ -387,7 +482,7 @@ fn a_flood_of_operations_that_wait_pushes_out_its_own() {
     let op = |n: u32, by: char| {
         let mut hash = [7; 32];
         hash[..4].copy_from_slice(&n.to_be_bytes());
-        Op { hash, account: id(by), device: dev(by, 1), parents: vec![[n as u8 | 1; 32]], body: Body::Leave }
+        Op { hash, account: id(by), device: dev(by, 1), parents: vec![[n as u8 | 1; 32]], body: leave(&[]) }
     };
     log.insert(op(0, 'H'), 5000).unwrap();
     for n in 1..2000 {
@@ -431,10 +526,10 @@ fn wild(g: &mut Dice, n: usize) -> Made {
             0..3 => (Body::Add { accounts: vec![id(x)] }, by),
             3 | 4 => (remove(x, &[]), by),
             5 | 6 => (promote(x), by),
-            7 => (Body::Demote { account: id(x) }, by),
+            7 => (demote(x, &[]), by),
             8 => (mute(x, &[]), by),
             9 => (unmute(x, &[]), by),
-            10 => (Body::Leave, by),
+            10 => (leave(&[]), by),
             11 => (Body::Devices { revoked: vec![dev(by, 3 - d)] }, by),
             12 => (Body::SetPolicy { write: Some(g.of(&[Who::All, Who::Admins])), add: Some(g.of(&[Who::All, Who::Admins])), cutoffs: cut(&[]) }, by),
             13 | 14 if !offers.is_empty() => {
@@ -536,7 +631,7 @@ fn what_holds_in_any_history() {
                 1 => remove(x, &[]),
                 2 => promote(x),
                 3 => mute(x, &[]),
-                4 => Body::Leave,
+                4 => leave(&[]),
                 5 => Body::Devices { revoked: vec![dev(by, 1)] },
                 _ => Body::TransferOwner { to: id(x) },
             };

@@ -243,7 +243,7 @@ impl<'a> Judged<'a> {
             let level = match node.op.body {
                 Body::Create { .. } => None,
                 Body::TransferOwner { .. } | Body::Accept { .. } => Some(Level::Owner),
-                Body::Devices { .. } | Body::Leave => Some(Level::Member),
+                Body::Devices { .. } | Body::Leave { .. } => Some(Level::Member),
                 Body::RotateSecret => {
                     self.verdicts[o] = Verdict::NotJudged;
                     continue;
@@ -332,7 +332,7 @@ impl<'a> Judged<'a> {
             let ops: Vec<usize> = all
                 .iter()
                 .copied()
-                .filter(|&o| !matches!(self.body(o), Body::Leave) || (self.stands[o] && !self.by_owner(o)))
+                .filter(|&o| !matches!(self.body(o), Body::Leave { .. }) || (self.stands[o] && !self.by_owner(o)))
                 .collect();
             let m = ops.len();
             let new = || Mask::new(m);
@@ -366,7 +366,7 @@ impl<'a> Judged<'a> {
                     Body::Mute { .. } => a.mutes.set(p),
                     Body::Unmute { .. } => a.unmutes.set(p),
                     // rule 2: it stands; one whose key isn't known was left out above
-                    Body::Leave => {
+                    Body::Leave { .. } => {
                         a.leaves.set(p);
                         a.stand.set(p);
                     }
