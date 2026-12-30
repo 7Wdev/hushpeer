@@ -161,7 +161,9 @@ The base rate is the share of the bundles a mailbox receives that came first-han
 
 ## M10: how fast a restore is
 
-**On the PC with nobody online clock 1 is met, one run for each engine.** The phones' rates and the runs with half and all online are still to come, and three runs of each.
+**Not met yet (orch, 8206826552, 30 December).** The runs in the table had a simulated DHT that answers at once and never misses. With the real network's times and misses, train 4's engine and nobody online, one run: on the PC 109 of 1 251 contacts had no keys after 20 minutes, 2 of the first 32 among them. At the estimated rate of a slow phone of 2018, though with the DHT that answers at once, 729 had none after 40 minutes, 16 of the first 32 among them. The cures go into train 5, and this section's numbers follow them, by orch's implementor.
+
+**With the DHT that answers at once,** on the PC with nobody online, one run for each engine. The phones' rates and the runs with half and all online are still to come, and three runs of each.
 
 | Run of 2026-12-29 | Engine | Backup there | Keys of the first 32 (≤ 2 min ⚑) | Keys of all 1 251 (≤ 10 min ⚑) | Last of 1 250 notices stamped (no target) |
 |---|---|---|---|---|---|
