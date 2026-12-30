@@ -53,6 +53,7 @@ async fn a_client_hears_what_came_of_each_tag() {
     take(&mut a, 1, &[gone, off, there]);
     a.on_net_msg(2, NetMsg::TakeThere { answer: false, tags: vec![gone] });
     assert_eq!(words(&mut a, 0), [], "the lookups run");
+    let ended = now_ms();
     end(&mut a, gone, &[]);
     end(&mut a, off, &[SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 1)]);
     end(&mut a, there, &[SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 8), 1)]);
@@ -63,7 +64,10 @@ async fn a_client_hears_what_came_of_each_tag() {
     a.on_net_msg(3, hello(3));
     a.handed_over(3, &[[8; 8], there]);
     assert_eq!(words(&mut a, 0), [(1, there, Brought)]);
-    assert_eq!(words(&mut a, BROUGHT_WAIT_MS - 1_000), []);
+    // (from when the lookups ended: checking a hello takes its time on a busy machine)
+    a.said.clear();
+    a.tick_there(ended + BROUGHT_WAIT_MS - 1);
+    assert!(a.said.is_empty(), "it isn't given up before its time");
     assert_eq!(words(&mut a, BROUGHT_WAIT_MS), [(1, off, NotNow)]);
     // asked again while the tag isn't looked up again yet: what is known of it
     take(&mut a, 1, &[gone, there]);
