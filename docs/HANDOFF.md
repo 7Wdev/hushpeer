@@ -683,6 +683,14 @@ The mobile renderer passes the surface configuration required by the locked vers
 - **And the last two:** anchors are drawn from different networks; what the user wrote goes before old manifests and prekey records. Each has its own entry here.
 - **Train 5:** relays that do something in a client's name, on one common piece: the joiner's own anchor fetches the bundle, "take it there", and a backup held by a mailbox behind a NAT (M6).
 
+**An anchor's errands: word of what came of a tag, and a piece fetched from a named relay (Cloud helper, 2026-12-30, branch `claude/m5b-there` on `claude/m5a-take-there` 0d29a25b, for review, not gated).** For groups (M5b layouts §5.5), and nothing calls it yet. Spec M4 §5, §6.1 (*Errands*). `hp-net` `node/there.rs` (new), `node/taking.rs`, `node/beacon.rs`; `hp-node` `engine.rs`; `hp-route` `Router::tags_of`. **Wire change:** `FetchThere` 0x17, `There` 0x18, and a flags byte in `TakeThere` 0x16, all in `NET_VERSION` 3. No schema change.
+- **For groups:** `NetCmd::TakeThere { by, tags }` has one own anchor, and no other, take bundles there, and `NetEvent::There` says *brought*, *nobody there* or *not now* for each tag. `NetCmd::AskThrough { by, at, tags }` has it fetch pieces from the relay `at`: `ObjectPiece`, or `There` if that relay couldn't be asked. When to ask again is the caller's to say: a tag is looked up again after 5, 15 and 35 s.
+- **"Brought" isn't an ack.** Whoever is announced may take a bundle and say nothing.
+- **A chat asks for no word,** so nothing changes for it but the one byte.
+- **In the engine** only this: a relay tells `hp-net` of each hand-over by case D (`NetCmd::HandedOver`).
+- **Open:** a joiner's own anchor could fetch the invite's bundle the same way, but the joiner doesn't know the inviter's anchor, only the tag.
+@@RAN2@@
+
 **The mark *held*: nobody sees by a tag whether its client is on (Cloud helper, 2026-12-30, branch `claude/m5a-take-there` on `orch/train-5` 738cd84f, for review, not gated).** For train 5, and M5c needs it (issue #1, 8194387083, 8194426160). Spec M4 §5, §6.1 rule 8. **Wire change:** bit 2 of `Register`'s flags (`REG_HELD`), in `NET_VERSION` 3; vector `net_register_held`. No schema change.
 - **What it closes:** an anchor announces a tag of a linked client under `IH_tag` and of one that is away under `IH_held`. So whoever knows a tag sees in the DHT when its client is on: somebody who was blocked, by an old set's tags; whoever has an invite's link; a join's inviter.
 - **What it does:** a tag with the mark is announced as `IH_held` all the time, and served as before. The engine marks every tag that isn't of the own set, and all of them while somebody who was blocked knows that set (`NetCmd::SetMyTags { tags, held }`). A relay marks its invites' tags.

@@ -863,6 +863,10 @@ impl Router {
     pub fn holds(&self, id: &[u8; 16]) -> bool {
         self.stores.contains(id) || self.pending_session.contains_key(id)
     }
+    /// The tags of a bundle that this router holds, without the one for its ack.
+    pub fn tags_of(&self, id: &[u8; 16]) -> Option<[[u8; 8]; 4]> {
+        self.stores.held.get(id).map(|h| std::array::from_fn(|i| h.bundle.tags()[i]))
+    }
     /// M5a §5.3: whether an own bundle past its 72 h is kept for its recipient (case D) alone.
     pub fn keeps_for_recipient(&self, id: &[u8; 16]) -> bool {
         self.stores.aside.contains_key(id)

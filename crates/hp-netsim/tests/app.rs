@@ -2453,6 +2453,113 @@ fn a_message_is_taken_to_the_recipients_anchor_past_one_who_only_says_so() {
     y.shutdown();
 }
 
+/// Whoever wants word of a tag hears "brought" once a message for it is at the recipient's anchor, and
+/// "nobody" for one that nobody announces. And a piece that lies at somebody else's anchor comes over the
+/// own one, so that relay never sees the address of who wants it (M5b layouts §5.5).
+#[test]
+fn an_anchor_says_what_came_of_an_errand_and_fetches_a_piece() {
+    use hp_net::node::{NetCmd, NetEvent};
+    use hp_net::tagdir::{Sealed, Tags};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut p = apart("errand", true);
+    p.a.wait(60, "A's account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    p.b.wait(60, "B's account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    for (n, who) in [(&mut p.a, "A at its anchor"), (&mut p.b, "B at its anchor")] {
+        n.wait(120, who, |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:") && !stage.starts_with("Registered { ok: 0")).then_some(()));
+    }
+    let to_b = p.b.peek(|s| {
+        let me = hp_identity::account::Account::load(s).unwrap();
+        let k = hp_crypto::SecretBytes::from_array(*hp_identity::account::own_aks(s, &me).unwrap().tag_key.expose_secret());
+        hp_crypto::tag(&k, hp_crypto::TagKind::Device(&me.device.device_id), SystemClock.now_ms() / hp_wire::consts::TAG_EPOCH.as_millis() as u64)
+    });
+    // Z is at A's relay and can't reach B's; W is at B's, with a piece of its own there
+    const Z_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 77);
+    let (hz, hw) = (p.world.add_host(Z_IP, None), p.world.add_host(Ipv4Addr::new(192, 0, 2, 78), None));
+    p.world.block(hz, p.relays[1].host);
+    p.world.block(hw, p.relays[0].host);
+    p.world.block(hz, hw);
+    p.world.tap(p.relays[1].host);
+    let node = |h, seed| {
+        let mut cfg = hp_net::node::NetConfig::new(false);
+        cfg.pow_bits = 4;
+        hp_netsim::SimNode::start(&p.world, &p.store, h, cfg, seed)
+    };
+    let (mut z, mut w) = (node(hz, 77), node(hw, 78));
+    fn wait<T>(n: &mut hp_netsim::SimNode, what: &str, mut f: impl FnMut(NetEvent) -> Option<T>) -> T {
+        let end = Instant::now() + Duration::from_secs(120);
+        loop {
+            match n.events.try_recv() {
+                Ok(e) => {
+                    if let Some(t) = f(e) {
+                        return t;
+                    }
+                }
+                Err(_) => {
+                    assert!(Instant::now() < end, "{what}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    let (piece, none, nowhere) = ([0xA1; 8], [0xA2; 8], [0xA3; 8]);
+    w.net.send(NetCmd::SetObject(vec![(piece, Sealed(vec![7; 5_000]))]));
+    // an anchor serves whoever has a tag there
+    for (n, t) in [(&z, [0xB1; 8]), (&w, [0xB2; 8])] {
+        n.net.send(NetCmd::SetMyTags { tags: Tags(vec![t]), held: Default::default() });
+    }
+    let at = wait(&mut w, "W has an anchor", |e| if let NetEvent::Anchors(a) = e { a.0.first().copied() } else { None });
+    let (mut by, mut on) = (None, false);
+    wait(&mut z, "Z has an anchor", |e| {
+        match e {
+            NetEvent::AnchorLinks(v) => by = v.first().copied(),
+            NetEvent::Registered { ok: 1.., .. } => on = true,
+            _ => {}
+        }
+        by.filter(|_| on)
+    });
+    let by = by.unwrap();
+    std::thread::sleep(Duration::from_secs(5));
+
+    let t = Instant::now();
+    z.net.send(NetCmd::TakeThere { by, tags: Tags(vec![to_b, nowhere]) });
+    p.a.tx.send(Command::SendText { conv: p.conv.0, text: "an errand".into(), reply_to: None, preview: None });
+    let mut heard = std::collections::BTreeMap::new();
+    wait(&mut z, "word of both tags", |e| {
+        if let NetEvent::There(v) = e {
+            for (tag, what) in v {
+                eprintln!("[errand] {what:?} after {:?}", t.elapsed());
+                heard.insert(tag.0, what);
+            }
+        }
+        (heard.len() == 2).then_some(())
+    });
+    use hp_wire::net::ThereStatus::{Brought, Nobody};
+    assert_eq!((heard[&to_b], heard[&nowhere]), (Brought, Nobody));
+    p.b.wait(60, "the message", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == "an errand").then_some(()));
+
+    let t = Instant::now();
+    z.net.send(NetCmd::AskThrough { by, at, tags: Tags(vec![piece, none]) });
+    let mut got = std::collections::BTreeMap::new();
+    wait(&mut z, "both answers", |e| {
+        match e {
+            NetEvent::ObjectPiece { by, tag, piece } => {
+                assert!(by.0 == at.node_key);
+                got.insert(tag.0, piece.map(|p| p.0.len()));
+            }
+            NetEvent::There(v) => panic!("{v:?}"),
+            _ => {}
+        }
+        (got.len() == 2).then_some(())
+    });
+    eprintln!("[errand] the piece after {:?}", t.elapsed());
+    assert_eq!((got[&piece], got[&none]), (Some(5_000), None));
+    assert!(!p.world.tapped().is_empty(), "control: somebody came to B's anchor");
+    assert!(p.world.tapped().iter().all(|s| *s.ip() != Z_IP), "B's anchor saw Z's address");
+    z.shutdown();
+    w.shutdown();
+}
+
 /// What a message takes between two contacts whose punch fails, both on, 30 each way: over what the
 /// two have found for it (`HP_SIM_SPLIT` unset: a relayed link, or a link to the other one's anchor),
 /// or from anchor to anchor alone (`HP_SIM_SPLIT=1`: neither reaches the other's relay).

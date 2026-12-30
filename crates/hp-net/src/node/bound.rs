@@ -28,10 +28,10 @@ impl<D: DhtApi> Actor<D> {
     /// Whether `m`, which came on `link`, is handled now.
     pub(super) fn takes(&self, link: LinkId, m: &NetMsg) -> bool {
         match m {
-            NetMsg::FetchBundle { .. } | NetMsg::FetchPiece { .. } | NetMsg::AskClient { .. } => {
+            NetMsg::FetchBundle { .. } | NetMsg::FetchPiece { .. } | NetMsg::AskClient { .. } | NetMsg::FetchThere { .. } => {
                 // the pieces the engine was asked for wait as well, in its store or on their way, and
-                // what a client was asked for (`passing`)
-                let pieces = self.pieces_out.get(&link).copied().unwrap_or(0) + self.passing.open(link);
+                // what a client (`passing`) or another relay (`there`) was asked for
+                let pieces = self.pieces_out.get(&link).copied().unwrap_or(0) + self.passing.open(link) + self.netlinks.get(&link).map_or(0, |n| self.there.open(&n.peer));
                 self.links.urgent_waiting(link).saturating_add(pieces.saturating_mul(PIECE_FRAMES)) < ANSWERS_WAIT_MAX
             }
             // answered on the same link

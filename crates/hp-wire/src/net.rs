@@ -44,6 +44,8 @@ pub mod msg_type {
     pub const CLIENT_REPLY: u8 = 0x14;
     pub const FETCH_PIECE: u8 = 0x15;
     pub const TAKE_THERE: u8 = 0x16;
+    pub const FETCH_THERE: u8 = 0x17;
+    pub const THERE: u8 = 0x18;
 }
 
 /// `RelayHello` caps (bit 0 metered, bit 1 data relay, bit 2 holding).
@@ -90,6 +92,18 @@ pub struct RegisteredItem {
     pub hold_until_min: u32,
 }
 
+/// M4 §6.1, *Senders*: what came of a client's errand. It says where the anchor got to and never that
+/// anything arrived: whoever is announced under a tag may take a bundle and say nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThereStatus {
+    /// Handed to a relay that takes bundles for the tag, or this anchor serves the tag itself.
+    Brought = 0,
+    /// The lookups are over, and nobody is announced under the tag.
+    Nobody = 1,
+    /// Somebody is announced or named, but wasn't reached; or the anchor has no room for it now.
+    NotNow = 2,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseReason {
     Done = 0,
@@ -131,8 +145,14 @@ pub enum NetMsg {
     /// `first`; answered as a `FetchBundle` is.
     FetchPiece { first: [u8; 8], tag: [u8; 8] },
     /// M4 §6.1: a sender has its own anchor look up the anchors of these recipient tags, go there
-    /// and hand over what it holds for them. The sender itself goes to nobody it doesn't know. No answer.
-    TakeThere(Vec<[u8; 8]>),
+    /// and hand over what it holds for them. The sender itself goes to nobody it doesn't know.
+    /// `answer`: it wants to hear what came of each (`There`); otherwise there is no answer.
+    TakeThere { answer: bool, tags: Vec<[u8; 8]> },
+    /// M4 §6.1: a client has its own anchor fetch the piece under `tag` from the relay at `relay` whose
+    /// link key is `node_key`. The answer is that relay's (`BundleReply`), or `There` if it wasn't asked.
+    FetchThere { relay: Endpoint, node_key: [u8; 32], tag: [u8; 8] },
+    /// M4 §6.1: what came of a client's `TakeThere` and `FetchThere`.
+    There(Vec<([u8; 8], ThereStatus)>),
 }
 
 fn put_endpoint(v: &mut Vec<u8>, e: &Endpoint) {
@@ -202,7 +222,9 @@ impl NetMsg {
             Self::ProbeRequest { .. } => PROBE_REQUEST,
             Self::ProbeAsk { .. } => PROBE_ASK,
             Self::ProbeDone { .. } => PROBE_DONE,
-            Self::TakeThere(_) => TAKE_THERE,
+            Self::TakeThere { .. } => TAKE_THERE,
+            Self::FetchThere { .. } => FETCH_THERE,
+            Self::There(_) => THERE,
         }
     }
 
@@ -241,10 +263,29 @@ impl NetMsg {
                     v.extend_from_slice(&i.hold_until_min.to_be_bytes());
                 }
             }
-            Self::Unregister(tags) | Self::TakeThere(tags) => {
+            Self::Unregister(tags) => {
                 v.push(count(tags.len())?);
                 for t in tags {
                     v.extend_from_slice(t);
+                }
+            }
+            Self::TakeThere { answer, tags } => {
+                v.push(count(tags.len())?);
+                v.push(u8::from(*answer));
+                for t in tags {
+                    v.extend_from_slice(t);
+                }
+            }
+            Self::FetchThere { relay, node_key, tag } => {
+                put_endpoint(&mut v, relay);
+                v.extend_from_slice(node_key);
+                v.extend_from_slice(tag);
+            }
+            Self::There(items) => {
+                v.push(count(items.len())?);
+                for (t, s) in items {
+                    v.extend_from_slice(t);
+                    v.push(*s as u8);
                 }
             }
             Self::CacheBundle { invite_tag, bundle } => {
@@ -316,7 +357,7 @@ impl NetMsg {
     /// ignored (§5). Errors: unknown `NET_VERSION`, out-of-range fields, trailing bytes.
     pub fn decode(msg_type: u8, data: &[u8]) -> Result<Option<Self>> {
         use msg_type::*;
-        if !(RELAY_HELLO..=TAKE_THERE).contains(&msg_type) {
+        if !(RELAY_HELLO..=THERE).contains(&msg_type) {
             return Ok(None);
         }
         let mut r = Reader::new(data);
@@ -379,11 +420,36 @@ impl NetMsg {
             }
             UNREGISTER | TAKE_THERE => {
                 let n = count(&mut r)?;
+                let at = r.offset();
+                let flags = if msg_type == TAKE_THERE { r.u8()? } else { 0 };
+                if flags > 1 {
+                    return Err(WireError::new(ErrorKind::ReservedNonZero, at));
+                }
                 let mut tags = Vec::with_capacity(n);
                 for _ in 0..n {
                     tags.push(*r.array::<8>()?);
                 }
-                if msg_type == TAKE_THERE { Self::TakeThere(tags) } else { Self::Unregister(tags) }
+                if msg_type == TAKE_THERE { Self::TakeThere { answer: flags == 1, tags } } else { Self::Unregister(tags) }
+            }
+            FETCH_THERE => {
+                let relay = get_endpoint(&mut r)?;
+                Self::FetchThere { relay, node_key: *r.array::<32>()?, tag: *r.array::<8>()? }
+            }
+            THERE => {
+                let n = count(&mut r)?;
+                let mut items = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let tag = *r.array::<8>()?;
+                    let at = r.offset();
+                    let status = match r.u8()? {
+                        0 => ThereStatus::Brought,
+                        1 => ThereStatus::Nobody,
+                        2 => ThereStatus::NotNow,
+                        _ => return Err(oor(Field::NetStatus, at)),
+                    };
+                    items.push((tag, status));
+                }
+                Self::There(items)
             }
             CACHE_BUNDLE => {
                 let invite_tag = *r.array::<8>()?;

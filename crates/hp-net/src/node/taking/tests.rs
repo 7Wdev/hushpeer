@@ -106,7 +106,7 @@ fn a_client_has_its_own_room_for_lookups() {
 #[tokio::test]
 async fn an_anchor_works_for_its_clients_only() {
     let (mut a, _keep) = actor(Quiet::default());
-    let ask = NetMsg::TakeThere(vec![[7; 8]]);
+    let ask = NetMsg::TakeThere { answer: false, tags: vec![[7; 8]] };
     a.on_net_msg(1, ask.clone());
     assert!(a.taking.tags.is_empty(), "no relay");
     a.cfg.pow_bits = 1;
