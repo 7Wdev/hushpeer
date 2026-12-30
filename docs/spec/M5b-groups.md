@@ -1,8 +1,14 @@
 # M5b spec: groups (`hp-group`)
 
-**Status: fifth draft, 2026-12-30, for review. Nothing is approved and no code is written.** Drafted by a Cloud helper from `docs/briefs/M5b-groups.md` (orch), on `main` a9c430e2.
+**Status: sixth draft, 2026-12-30, for review. Nothing is approved and no code is written.** Drafted by a Cloud helper from `docs/briefs/M5b-groups.md` (orch), on `main` a9c430e2.
 
-**What is new since the fourth draft (5d0b3541)**
+**What is new since the fifth draft (a7652e31)**
+- **The exact layouts are written:** `docs/spec/M5b-layouts.md`. They are approved together with this document.
+- An open offer can't split an honest group any more (§6.6), from orch (8204710261, point 2).
+- **Whose key an operation has** can be told without a session with everybody (§6.1). The layouts showed that this was missing.
+- **How it's built,** by several helpers beside each other (§12).
+
+**Since the fourth draft (5d0b3541)**
 - **Questions 2 to 12 are decided:** yes to all, by orch (8203037904) and the Stand-in (8203159537). Their remarks are worked in (§13).
 - **§6.3 is sharper and closes the reference's five gaps** (orch, 8203560839; `docs/reports/M5b-draft2-log-rules.md` on `orch/ref-sessions`). Two of the cures differ from the ones proposed, and §6.4 says why.
 - **Group links use the keys of the blocking design** (§9), and a member can write to another one alone (§9.3).
@@ -22,7 +28,7 @@
 
 **What the numbers are.**
 - *Measured* are only the parts the project had before: stamps, signatures and setups (M4c A6, A8; M5a §6.3) and DHT lookups (`docs/spikes/dht-punch.md`).
-- *Modelled* are the times of §1, orch's numbers in §1.6 and the rules of §6.4, in small Python programs (`docs/reports/group-models/`). **They aren't `hp-sim`, which the brief asks for:** its internet is an oracle without anchors, so it can't tell the ways apart today. Step 1 of §12 changes that.
+- *Modelled* are the times of §1, orch's numbers in §1.6 and the rules of §6.4, in small Python programs (`docs/reports/group-models/`). **They aren't `hp-sim`, which the brief asks for:** its internet is an oracle without anchors, so it can't tell the ways apart today. Piece S of §12 changes that.
 - *Calculated* is all the rest.
 - **Stamps** are given for the S24 (0.07 s each on 4 cores, 0.005 s with its GPU) and for 2018 chips (0.185 s at the fast end, 0.385 s at the slow end, both without a GPU).
 - A "member" has two devices unless it says otherwise, as in the brief.
@@ -267,7 +273,7 @@ cover             = as M1b §6.7, a new kind 6, with secret = inbox_key and ctx 
 
 ### 5.1 Up to 24 devices: the sessions of 1:1 chats
 
-A group message is an ordinary ratchet message to each device: new `dtype 0x06`, `group_ref (8) ‖ seq (8) ‖ state_tag (8) ‖ secret_id (4) ‖ content object`. That leaves 214 B of text with one parent in one bundle; longer ones go as M1b §7.2 has it.
+A group message is an ordinary ratchet message to each device: new `dtype 0x06`, with the group, the counter, the state's tag and the secret's id before the content (layouts §2.1). That leaves 212 B of text with one parent in one bundle; longer ones go in up to 8 parts, and beyond that as an object at the writer's anchors.
 
 - Own devices are members like any other, so there is no `self_sync` copy.
 - Everything built for 1:1 holds: acks, sending again, the copies for a new device, 30 days at mailboxes.
@@ -276,18 +282,11 @@ A group message is an ordinary ratchet message to each device: new `dtype 0x06`,
 
 ### 5.2 More than 24 devices: sender keys
 
-As HLD §10.2: a chain for each device and group, a step for each message, new after 7 days or 1 000 messages. The envelope is one more type, `0x17`, 400 B, under the cover like all others:
+As HLD §10.2: a chain for each device and group, a step for each message, new after 7 days or 1 000 messages. The envelope is one more type, `0x17`, 400 B, under the cover like all others: the arc of §1.5, a hint, and sealed with the message key the signature, the counter, the state's tag and the content (layouts §2.2). The arc isn't signed, since each helper sets it.
 
-| Offset | Len | Field |
-|---|---|---|
-| 0 | 1 | type `0x17` |
-| 1 | 4 | the arc of §1.5 (from, to). Not signed, since each helper sets it |
-| 5 | 8 | hint: `derive(GROUP_HINT, hint_key ‖ n)`, as in M1b §6.3 |
-| 13 | 387 | AEAD under the message key, with the group and `n` bound: signature (64) ‖ length (2) ‖ `seq (8) ‖ state_tag (8) ‖ secret_id (4) ‖` content object ‖ zeros; tag (16) |
+262 B of text with one parent; longer ones go in several envelopes. The Ed25519 key that signs is told in sessions only, so the signature proves nothing to outsiders.
 
-264 B of text with one parent; longer ones go in several envelopes. The Ed25519 key that signs is told in sessions only, so the signature proves nothing to outsiders.
-
-- **`SenderKey`** (inline, 112 B): `group_ref ‖ gen ‖ n ‖ chain key ‖ hint key ‖ signing key`.
+- **`SenderKey`** (112 B) tells one device the chain, the hint key and the signing key (layouts §3).
 - **A new chain is made before the next message whenever somebody has the old one who shouldn't.** Each device keeps the list of those it gave its chain to. If one of them is no longer a device of a member, for whatever reason (removed, revoked, left, an `Add` that turned out void), the chain is dropped. This one rule covers all cases.
   - *After a `Leave` alone,* at most once an hour. Otherwise somebody who joins and leaves in turn makes every writer send 498 keys each time.
 - **What a removed member can still read:** what is written by devices that don't know of the removal yet. Nothing after that.
@@ -327,11 +326,12 @@ A message is taken if its device belonged to a member in the receiver's state, w
 
 ### 6.1 An operation
 
-`suite (1) ‖ fmt (1) ‖ group_id (32) ‖ account (32) ‖ device (16) ‖ manifest_version (8) ‖ at_ms (8) ‖ parents (1 + 32 each, up to 8) ‖ kind (1) ‖ len (2) ‖ body ‖ key (1 984) ‖ signature (3 373)`
+Its fields are in the layouts, §4.1: who, when, up to 8 parents, what, a key and a signature.
 
-- About 5.5 KB. `group_id` is the hash of the first one (`Create`), so nobody can make another log for the same group.
-- **The key is made for this group by each device** (Ed25519 + ML-DSA-65, as the DSK). Which account it belongs to is said in sessions only. So members are sure of each other, by post-quantum means, and what a member shows an outsider could have been made up by anybody (point 13).
-  - The adder tells a newcomer all of these keys as hashes. Each member's device then says its own in its own session. If the two differ, the app says that the one who added you gave you a false list.
+- About 5.6 KB. `group_id` is the hash of the first one (`Create`), so nobody can make another log for the same group.
+- **The key is made for this group by each device** (Ed25519 + ML-DSA-65, as the DSK). Nothing in the log ties it to the account's own keys. So members are sure of each other, by post-quantum means, and what a member shows an outsider could have been made up by anybody (point 13).
+  - **How the others know whose it is** *(new; layouts §4.3)*: the adder makes a pair of keys for each account that they add, puts its hash into the `Add` and its seed into the welcome. The newcomer's first `Devices` is signed with it, too, and lists the keys of all its devices. *Before, only a session told it, so 249 members would each have needed one with every newcomer: 20 stamps each, for everybody who joins.*
+  - Each device then says its own key once more in every session that it has. If that differs from the log, the app says so, and if an account has been added twice only the session counts. *Else an admin could add the owner once more and speak for them.*
 - **How it travels:** one bundle with the hash and an object key, over the way of §1, for one stamp. The operation itself is fetched by the user's own anchor (§1.5, rule 7), as one piece (two with long cut-offs), from its author's anchors (as M5a §6.3), without a stamp, or from any member who has it. Whoever has a direct link gets it there.
 - **The hash** covers everything but the key and the signature, and the signature covers the hash. So a newcomer can check the whole graph without them (§7.1).
 
@@ -339,7 +339,7 @@ A message is taken if its device belonged to a member in the receiver's state, w
 
 | Operation | Who | What for |
 |---|---|---|
-| `Devices { manifest_version, manifest hash, ObjectRef, removed }` | every account, for itself | a device was linked, revoked or restored. The manifest carries the account key's signature |
+| `Devices { manifest_version, manifest hash, ObjectRef, its devices' keys for this group, removed }` | every account, for itself | a device was linked, revoked or restored. The manifest carries the account key's signature |
 | `RotateSecret { hash }` | owner, admins; the account in the case of §4; anybody after 24 h | §4 |
 | `Accept` | the new owner | §6.6 |
 | `SetTimer` | owner, admins | §5.4 |
@@ -356,7 +356,7 @@ It takes orch's text (`docs/reports/M5b-levels.md` §3 on `orch/ref-sessions` 92
 - An *act against* X: `Remove(X)`, `Mute(X)`, `SetRole(X, member)`. A *promotion* of X: `SetRole(X, admin)`. An operation *gives* if it's an `Add` or a promotion.
 - The *last* ones of some operations: those that none of the others has seen.
 
-An operation waits until all its parents are here, its signature holds and its key is the author's.
+An operation waits until all its parents are here, its signature holds and its key is known to be the author's (layouts §4.3).
 
 **1. Reigns.** The first reign starts with `Create`, and its owner is the author of that.
 - An `Accept` is *good* for a reign if its offer (`TransferOwner`) is by the reign's owner, has seen a start of the reign, and names the author of the `Accept`, which has seen the offer. **An offer or `Accept` that has seen a `Devices` revoking its own device has no effect.**
@@ -463,7 +463,7 @@ An operation waits until all its parents are here, its signature holds and its k
 **What still works for somebody with a changed app**
 - **An admin who has *left*, and wasn't removed,** can go on removing and muting members with old parents, and can take back what they did. It ends when the owner removes them. *So the owner's app writes that `Remove` by itself* when it sees an admin's `Leave`, and shows what came late. The log shows it as "*A* has left" and not as "*O* has removed *A*", since the owner tapped nothing (orch, 8202375192).
 - An admin can add and remove as many as they like until the owner acts.
-- **An open offer can be accepted until it is withdrawn,** by its target alone. The owner's app withdraws it before it does anything else, and after 7 days (§6.6). *The random search left late accepts of an open offer out; two of the 41 cases have them.*
+- **An open offer can be accepted until it is withdrawn,** by its target alone. The owner's app withdraws it before it does anything else, and after 7 days (§6.6). No rule on the operations can use the time that an offer names, or an owner of before could choose which offers count. *The random search left late accepts of an open offer out; two of the 41 cases have them.*
 - **Two offers of one reign that are both accepted:** apps that got different ones first stay apart for good (§6.6).
 
 *Not in the model:* signatures, manifests as such, `RotateSecret`, group links, cut-offs. The limit of 250 has three cases and no random search.
@@ -480,9 +480,10 @@ An operation waits until all its parents are here, its signature holds and its k
 
 - `TransferOwner` is signed with an owner's key of this group. It is kept in the account slot, so it takes the passphrase, as revoking a device does. So a thief with an unlocked phone can't make an offer. It has no effect before the new owner's `Accept`.
 - **Before it the app says: "You can't take this back."** *(orch)* The passphrase protects from a thief, not from a mistake.
-- **An open offer lasts 7 days at most, and only while the owner does nothing else.** With the offer the device signs a second one, to the owner themself, and keeps it sealed with all own devices. To withdraw, any of them sends that one with an `Accept`: no passphrase. The owner's app does so before it writes anything else as the owner, and after 7 days by itself. What another own device did meanwhile without knowing of the offer is written again. *All own devices send the same one:* with two different ones, accepted on two devices, apps can end in different states (6 of 7 099 orders in the model).
+- **An open offer lasts 5 days, and the owner does nothing else meanwhile.** The offer says until when it's good, and D's app accepts it only until then. After 7 days the owner's app withdraws it by itself. *The two days between are for a yes that is still on its way (orch, 8204710261): else D's yes and the withdrawal could pass each other, some apps would get the one first and some the other, and an honest group would be split for good.* With the offer the device signs a second one, to the owner themself, and keeps it sealed with all own devices. To withdraw, any of them sends that one with an `Accept`: no passphrase. **If the owner wants to do something before that, the app asks: "You've offered the group to *D*. Take that back first?"** It then waits until the withdrawal has reached some members, D among them if D is on, and does the other thing after that. What another own device did meanwhile without knowing of the offer is written again. *All own devices send the same one:* with two different ones, accepted on two devices, apps can end in different states (6 of 7 099 orders in the model).
   - *A thief who has the phone* can withdraw an offer with it, and nothing more: it ends a reign in which nothing was done since.
   - The app of the one who is offered the group takes no second offer once they own it.
+  - *What stays:* D says yes while offline, and that yes travels for more than two days. Then apps can differ, and say so.
 - **Two offers in one reign,** by an owner of before with a changed app, or by an honest one who taps on two devices: each app takes the `Accept` that it got first, and keeps to it. No rule on the operations alone can tell which was first (orch, 8199563602). The other choice, a fixed rule such as the lower hash, has everybody agree but lets an owner of before try hashes until they win. *That's question 12 in §13.*
   - If two apps took different ones, their `state_tag`s differ. The app then says: *"This group has two owners. Members see different ones."* A new group is the way out.
   - **A device that was off and gets both at once** has no first one of its own. It asks its other devices, then takes what most of the members say that were in before both offers (each says it with its heads, §5.5). Only those count, or an owner of before could make up members. With a tie the app asks its user, with both names. *Not tried.*
@@ -500,7 +501,7 @@ An operation waits until all its parents are here, its signature holds and its k
 `Add` by somebody who may, for one of their contacts. The setting "who can add me" stays as HLD §10.5 has it.
 
 - **Somebody whom the owner has removed may be added again by an admin** (question 11). The owner then gets a notice of its own, not a line among many: "*Ann* has added *Tom* again, whom you removed", with "Remove *Tom*" and "Remove both" beside it.
-- **The welcome** is the state: for each account its id, role, manifest version and hash, its devices with the hashes of their keys, and an `ObjectRef` with anchors. About 385 B each, **96 KB for 250 members in place of 8.4 MB.** Over a direct link, else as chunks (270 stamps).
+- **The welcome** is the state: for each account its id, role, manifest version and hash, its devices with the hashes of their keys, and an `ObjectRef` with anchors. 337 B each, **84 KB for 250 members in place of 8.4 MB.** It goes over a direct link, or lies at the adder's anchors, where the newcomer's own anchor fetches it: one stamp for the notice.
 - **And the log without its keys and signatures,** since the newcomer has to judge operations that come late: about 200 B each, 100 KB for 500. With it goes which `Accept` came first in each reign. Keys and signatures (5.4 KB each) follow in the background, by way of the own anchor.
 - **Manifests** (33.5 KB with prekeys for two devices) come from their owner's anchors, and only of those the newcomer gets a session with.
 - **What a lying adder can do:** show a false state, until the signatures are here. The newcomer also checks it against the `state_tag` in every message of others. A difference is shown.
@@ -580,9 +581,9 @@ M5c has "a common group" as a way to reach somebody, and needs to know **that a 
 ## 10. Storage, wire and constants
 
 - **`hp-group`:** pure, `step(state, input) -> (state, outputs)`: the log, the rules of §6.3, the arcs of §1.5, chains, cut-offs. No clock, network or files.
-- **Main database, migration 9:** groups, operations, members and their devices, own and others' chains (sealed), who has which chain, secrets and door keys (sealed), kept envelopes, cut-offs, who took each reign first. `conversation.kind = 2`; reading, the graph, edits and reactions use the tables of 1:1 chats.
-- **Wire:** envelope `0x17`, cover kind 6, `dtype 0x06`, content types for the notice, `SenderKey`, asking for a key, for a secret or for messages, heads, the welcome, the mailbox's group key; new records for a device link; one backup section (10). Each with a version byte, golden vectors, a fuzz target and the Python reference. *The exact layouts come after §1 is decided, since it changes several of them.*
-- **New constants, none in HLD §17 but the first two, if the owner wants them there:** `GROUPS_MAX` 20, and 50 once it's shown that relays carry it (§3.2), `GROUP_PAIRWISE_MAX` 24 (back at 16), `GROUP_PARTS` 24 or 8, `GROUP_HAND_WAIT` 4.5 s, `GROUP_SHARE_WAIT` 1 s, `GROUP_SERVED_WAIT` 15 s, `GROUP_SETUP_WAIT` 10 min, `GROUP_SETUPS_DAY` 30, `GROUP_RATE` 60 in 10 min and 1 000 a day, `GROUP_KEEP` 30 days and 16 MiB, `GROUP_DOORS` 3 and 90 days, `GROUP_OFFER_FOR` 7 days, `ANCHOR_CLIENT_TAGS_MAX` 128 (was 64).
+- **Main database, migration 10** (layouts §6; 9 is M5c's): groups, operations, members and their devices, own and others' chains (sealed), who has which chain, secrets and door keys (sealed), kept envelopes, cut-offs, who took each reign first. `conversation.kind = 2`; reading, the graph, edits and reactions use the tables of 1:1 chats.
+- **Wire: `docs/spec/M5b-layouts.md`,** with the numbers from orch's table (`docs/wire-numbers.md`): envelope `0x17`, cover kinds 6 and 7, `dtype 0x06`, content types `0x0D`, `0x0E` and `0x28` to `0x2F`, 17 kinds of operations, objects, channel `0x06` between linked members, sync ops, records for a device link, one backup section. Each with golden vectors, a fuzz target and the Python reference.
+- **New constants, none in HLD §17 but the first two, if the owner wants them there:** `GROUPS_MAX` 20, and 50 once it's shown that relays carry it (§3.2), `GROUP_PAIRWISE_MAX` 24 (back at 16), `GROUP_PARTS` 24 or 8, `GROUP_HAND_WAIT` 4.5 s, `GROUP_SHARE_WAIT` 1 s, `GROUP_SERVED_WAIT` 15 s, `GROUP_SETUP_WAIT` 10 min, `GROUP_SETUPS_DAY` 30, `GROUP_RATE` 60 in 10 min and 1 000 a day, `GROUP_KEEP` 30 days and 16 MiB, `GROUP_DOORS` 3 and 90 days, `GROUP_OFFER_FOR` 5 days and `GROUP_OFFER_BACK` 7 days, `GROUP_PARTS_MAX` 8, `GROUP_SKIP_MAX` 1 000, `GROUP_OP_MAX` 40 KB, `GROUP_OBJECT_HOLD` 3 days, `ANCHOR_CLIENT_TAGS_MAX` 128 (was 64).
 - **Crypto:** no new primitive and none left out. Every setup is the one of 1:1 chats, with HQC.
 
 **Ways to save time that were left out, because they lower security**
@@ -610,6 +611,8 @@ All with 2 devices for each member, except where it says 250 members with 1 to 3
 | G8 | HLD §10.4's table, each row for each role and with a second device | as in the table |
 | G9 | 5 000 operations with 500 branches | 1 s ⚑ on the S24, 5 s ⚑ at the slow end of 2018 |
 | G9b | The reference's findings: a revoked phone offers; two offers to one account, in each order; a full group and a member's old `Add`; an offer accepted after its withdrawal | as §6.3 and §6.4 say |
+| G9c | An admin or member adds somebody who is in already, the owner too, also dated back, and signs with that join key for a device that nobody has heard of | no operation of theirs counts as that person's, at any member, in any order |
+| G9d | An offer accepted in its last minute, over 2 days of partition; withdrawn after 7 days, and because the owner does something else | one owner everywhere |
 | G10 | An owner of before, and somebody whom the owner removed, write all kinds of operations, dated back | nothing changes |
 | **Reading** | | |
 | G11 | A member removed, a device revoked, an `Add` that turns out void | reads nothing from a device that knows of it |
@@ -632,21 +635,44 @@ M5b-2 has HLD §16's tests of group links beside these, and:
 
 ---
 
-## 12. Steps
+## 12. Building it, by several helpers at once
 
-| Step | What | Who (proposal) |
+**Before anything is built: the owner approves this document and the layouts.** Only pieces S and R below touch no product code, so they can begin now.
+
+| | Piece | Where | Needs first | Reviewed by |
+|---|---|---|---|---|
+| **S** | **`hp-sim` with anchors,** a DHT and stamps: G1 to G3 for (e) and (f), the relays (G18) | `hp-sim` alone | nothing | orch |
+| **R** | **The reference** from the texts alone: §6.3 of this draft, then the layouts with vectors | `orch/ref-sessions` | nothing | – (orch's implementor) |
+| **1** | **The wire:** all of the layouts, labels, constants, vectors, fuzz targets | `hp-wire` (new files), `hp-crypto` labels | the approval | orch |
+| **2** | **The log:** §6.3, states and tags, whose key it is, cut-offs. Pure | new crate `hp-group`, `log/` | the approval. It begins with its own types and takes piece 1's when they stand | orch, against R |
+| **3** | **Passing on:** arcs, sharing, "took" and "served", rounds, rates. Pure, with a small driver for tests | `hp-group`, `pass/` | the approval; the numbers of S for its constants | orch |
+| **4** | **Chains:** sender keys, hints, skipped keys, who has which, when a new one is due | `hp-group`, `chain/` | 1 | orch |
+| **5** | **The store:** migration 10, one transaction for an operation and what follows; the state made anew | `hp-store` | 1, 2; M5c's migration 9 | the lead |
+| **6** | **Sessions with members:** `0x06`, `Hello`, member sessions and what they refuse, setups by the reader with their limits, cover kinds 6 and 7, acks of `0x17` | `hp-session`, `hp-identity` | 1 | orch |
+| **7** | **The way:** group tags at anchors and out of the filter, one anchor for each group, all relays of a tag, objects, mailbox keys and the groups' share, channel `0x06` | `hp-net`, `hp-route` | 1; train 5's "take it there" and the announcing | orch |
+| **8** | **Groups up to 24 devices, end to end:** create, add, write, leave, remove, roles, mute, transfer, secret changes, `hp-cli` | `hp-node` `engine/group/`, `hp-api`, `hp-cli` | 2, 5, 6, 7 | orch, the lead |
+| **9** | **Bigger groups:** the notice of a writer, arcs in the engine, asking for what is missing, doors, coming back after 40 days | `engine/group/big.rs`, `door.rs` | 3, 4, 8 | orch |
+| **10** | **Own devices:** linking, revoking, moving, sync ops, backup, restore, for groups | `hp-identity`, `engine/group/own.rs` | 5, 8; M5c's piece 2 (the same files) | the lead |
+| **11** | **Links and requests (§9)** | `hp-group` `link/`, `engine/group/link.rs` | 8; M5c's pieces 1, 2 and 4 | the Stand-in, orch |
+| **12** | **Attacks and networks:** changed apps in `hp-netsim`, G2 to G5, G10 to G16, crash points | `hp-netsim`, tests | grows with 8 to 11 | orch |
+| **13** | **The end:** the Linux and Windows gates, the phone (G17), the report, HLD (§0), HANDOFF, README | – | all | orch, the Stand-in for the phone |
+
+**Which go beside each other**
+
+| Round | At once | Helpers |
 |---|---|---|
-| 1 | Point 1 in `hp-sim`: anchors, a DHT and stamps, the six ways of §1.1; what relays carry (G18) | a Cloud helper, beside M5a |
-| 2 | **Done:** the owner has decided §1, orch and the reference have attacked §6.3. *Left:* the reference runs this draft's §6.3 | orch |
-| — | *Before step 5:* "take it there" (§1.5, rule 7), for 1:1 chats in train 5 | the lead of the Cloud helpers |
-| 3 | The exact layouts; the owner approves the spec | a Cloud helper, owner |
-| 4 | `hp-group`: the log, against the reference | a Cloud helper, orch's implementor |
-| 5 | Groups up to 24 devices, end to end | shared |
-| 6 | Bigger ones: sender keys, §1.5, doors | shared |
-| 7 | M5b-2 (§9), after pieces 1, 2 and 4 of M5c | shared |
-| 8 | Phones, the gate, the report | Stand-in, all |
+| now | S and R | 1, and orch's implementor |
+| 1 | 1, 2, 3 | 3 |
+| 2 | 4, 5, 6, 7 | 4 |
+| 3 | 8 | 2: one for the engine, one for `hp-api` and `hp-cli` |
+| 4 | 9, 10, 11, 12 | 4 |
+| 5 | 13 | 1 |
 
-Step 5 comes before 6 on purpose: most groups are small, and it uses what M5a has built.
+- **One branch for each piece,** on `claude/m5b`, which the groups helper keeps and joins. It begins on `orch/train-5` and takes `main` in as trains land.
+- **No two pieces of a round touch the same file,** but for `lib.rs` lists and `Cargo.toml`. The engine gets a module for each piece and one line in `engine.rs`.
+- **Piece 8 comes before 9 on purpose:** most groups are small, and it uses what M5a has built. After it, groups of up to 12 people work, and can be tried by people.
+- **What can hold it up:** "take it there" of train 5 (pieces 7 and 8), and M5c's piece 2, whose store and versions come first (5 and 10). If M5c is late, M5b takes the lower numbers and M5c moves up.
+- Every piece brings its own tests from §11 and says what it didn't run. `tools/privacy-check.py` runs before each push.
 
 ---
 
@@ -684,9 +710,11 @@ Step 5 comes before 6 on purpose: most groups are small, and it uses what M5a ha
 
 *Answered in 8203037904 and 8203560839:* questions 2 to 12, and §6.3 with five sentences and five gaps, all worked in.
 
+*Answered in 8204710261:* the starts of a reign as they are now; the withdrawal, with 5 and 7 days (§6.6); 20 groups to begin with; the announcing goes into train 5.
+
 **Open:**
-1. **Two offers to one account (rule 1).** Your cure lets two owners of before change today's group; the sentence about the ending offers closes that. Please have the reference attack it.
-2. **The withdrawal that is signed with the offer (§6.6).** Do you see anything that a thief or an owner of before gets from it?
-3. **Relays (§3.2):** is 20 groups right to begin with, and does "16 at once" belong into train 5?
+1. **The layouts,** first of all the join key (layouts §4.3), the trial of `ack_key`s (§2.2 there), and that a helper passes on what it can't open.
+2. **`docs/wire-numbers.md`** lacks cover kinds (6 and 7) and AD types (0x12).
+3. **The reference** on this draft's §6.3.
 
 **For the Stand-in:** is §9.3 what the blocking design needs from groups? The price is in its last line.
