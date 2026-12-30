@@ -1,4 +1,4 @@
-"""Whose key has an operation? docs/spec/M5b-layouts.md 4.3, as a small model.   python whose_key.py [N]
+"""Whose key has an operation? The second draft of docs/spec/M5b-layouts.md 4.3, as a small model. The third is in key_lists.py.   python whose_key.py [N]
 A cheat who is in the group (admin, or a member while members may add) wants an app to take one of their keys for somebody else's device.
 Keys are names: 'phone' is the true key of the device 'phone', 'phone!' one of the cheat's. A session tells the true one, always.
 Not in it: which operations count (reigns.py), signatures as such, time."""

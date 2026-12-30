@@ -23,15 +23,15 @@ is_("the largest of them fits a 0x06 (left over)", small - co(0, max(ctl.values(
 head = lambda p: 1 + 1 + 32 + 32 + 16 + 8 + 8 + 1 + 32 * p + 1 + 2
 is_("an operation without parents and body", head(0) + KEY + SIG, 5459)
 body = {"Create, name of 20 B": 16 + 1 + 1 + 4 + 21 + 2 + 1, "Add, one by hand": 1 + 104 + 1, "Add, 16": 1 + 16 * 104 + 1, "Add, one by a link": 1 + 104 + 1 + 12, "Remove, 2 devices": 32 + 1 + 8 + 1 + 2 * 16,
-        "Leave": 0, "SetRole": 33, "Mute, 2 devices": 32 + 8 + 8 + 1 + 2 * 16, "SetPolicy, 498 devices": 3 + 8 + 2 + 498 * 16, "TransferOwner": 40, "Accept": 32,
+        "Leave": 0, "SetRole to member": 34, "SetRole to admin, 2 devices": 33 + 1 + 96, "SetRole to admin, 8 devices": 33 + 1 + 384, "Mute, 2 devices": 32 + 8 + 8 + 1 + 2 * 16, "SetPolicy, 498 devices": 3 + 8 + 2 + 498 * 16, "TransferOwner, 2 devices": 40 + 1 + 96, "Accept": 32,
         "Devices, 2": 1 + 32 + REF + anchors(2) + 1 + 2 * 48 + 1, "RotateSecret": 64}
-for n, want in zip(body, (46, 106, 1666, 118, 74, 0, 33, 81, 7981, 40, 32, 297, 64)): is_("  body of " + n, body[n], want)
+for n, want in zip(body, (46, 106, 1666, 118, 74, 0, 34, 130, 418, 81, 7981, 137, 32, 297, 64)): is_("  body of " + n, body[n], want)
 is_("a first Devices, with the join key's pair", head(1) + body["Devices, 2"] + 2 * (KEY + SIG), 11145)
 is_("the largest: SetPolicy, 2 000 devices, 8 parents", head(8) + 3 + 8 + 2 + 2000 * 16 + KEY + SIG, 37728)
 # --- the welcome
 person = 32 + 1 + 1 + 8 + 32 + REF + anchors(2) + 1 + 2 * 48
 is_("one member of 2 devices in the state object", person, 337); is_("250 of them", 250 * person, 84250)
-is_("an operation in the log object (Add, one, one parent)", 2 + head(1) + 106, 242)
+is_("an operation in the log object (Add, one, one parent)", 2 + 32 + head(1) + 106, 274)
 is_("one group in the backup", 32 + 32 + 32 + 65 + 8 + 1, 170)
 is_("the door's notice, one fragment", 2 + 24 + 32 + 8 + REF + anchors(3) + TAG, 298)
 # --- a round trip
