@@ -366,7 +366,7 @@ mod tests {
         fn up(&mut self, id: u64) {
             let now = self.now();
             for (i, s) in self.s.iter_mut().enumerate() {
-                s.eng.link(LinkEvent::Up { id, peer: [0x40 + i as u8; 32], link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind: LinkKind::Lan, dialed: i == 0 }, now);
+                s.eng.link(LinkEvent::Up { id, peer: [0x40 + i as u8; 32], link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind: LinkKind::Lan, dialed: i == 0, whose: Vec::new() }, now);
                 s.eng.commit_and_release();
             }
         }
@@ -754,7 +754,7 @@ mod tests {
         let now = w.now();
         for (i, s) in w.s.iter_mut().enumerate() {
             // X accepted E's link, and dialed N
-            s.eng.link(LinkEvent::Up { id: 7, peer: [9; 32], link_secret: [i as u8 + 1; 32], rtt_ms: 1, metered: false, kind: LinkKind::Lan, dialed: i == 0 }, now);
+            s.eng.link(LinkEvent::Up { id: 7, peer: [9; 32], link_secret: [i as u8 + 1; 32], rtt_ms: 1, metered: false, kind: LinkKind::Lan, dialed: i == 0, whose: Vec::new() }, now);
             s.eng.commit_and_release();
         }
         assert!(w.carry().iter().flatten().any(|p| is_pair(p)));
@@ -772,7 +772,7 @@ mod tests {
         let clock = Hands(Arc::new(AtomicU64::new(T0)));
         let mut rng = TestRng::seeded(261);
         let mut s = side(&dir, Box::new(hp_platform::InMemoryVault::new(&mut rng)), &clock, 262, false);
-        s.eng.link(LinkEvent::Up { id: 7, peer: [9; 32], link_secret: [7; 32], rtt_ms: 1, metered: false, kind: LinkKind::Lan, dialed: true }, T0);
+        s.eng.link(LinkEvent::Up { id: 7, peer: [9; 32], link_secret: [7; 32], rtt_ms: 1, metered: false, kind: LinkKind::Lan, dialed: true, whose: Vec::new() }, T0);
         assert_eq!(s.eng.pairing.tap.len(), 1);
         assert!(is_pair(&s.eng.pairing.tap[0].1));
         // the other end's, from another device without an account

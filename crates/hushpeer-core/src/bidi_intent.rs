@@ -508,6 +508,10 @@ const LTR_CLAUSE: &[&str] = &[
     "write", "listen", "watch", "look", "meet", "met", "left", "feel", "hope", "wish", "looks", "seems", "wants", "needs", "makes",
     "gets", "goes", "comes", "loves", "likes", "loved", "liked", "live", "lives", "work", "works", "worked", "using", "getting",
     "doing", "making", "looking", "trying", "waiting", "talking",
+    // As they are written in a chat.
+    "doesnt", "didnt", "cant", "wont", "isnt", "arent", "wasnt", "werent", "havent", "hasnt", "couldnt", "wouldnt", "shouldnt",
+    "ive", "youre", "theyre", "whats", "wheres", "heres", "theres", "whos", "hows", "thats", "idk", "dunno", "gotta", "gimme",
+    "lemme", "imma", "tryna",
     "je", "j'ai", "tu", "il", "elle", "nous", "vous", "suis", "est", "sont", "c'est", "ai", "avons", "va",
     "ich", "wir", "ist", "sind", "nicht", "es", "soy", "estoy", "está", "yo", "ben", "sen", "değil", "var", "yok",
 ];
@@ -529,6 +533,10 @@ const RTL_CLAUSE: &[&str] = &[
     "اضف", "احذف", "امسح", "ذكرني", "علمني", "اسمع", "اسمعني", "اشوف", "اروح", "تعال", "تعالي", "روح", "شفت", "شفنا", "رحت",
     "رحنا", "اشتريت", "نزل", "نزلت", "وصل", "وصلت", "طلع", "طلعت", "طلعوا", "جاي", "جايه", "جايين", "رايح", "رايحين", "حبيت",
     "احب", "بحب", "يحب", "جربت", "خلصت", "نسيت", "بعثت", "بعت", "شغال", "يشتغل", "تشتغل",
+    // What someone is doing, has or is called, in the dialects.
+    "شايف", "شايفه", "شايفين", "سامع", "سامعه", "عارف", "عارفه", "فاهم", "فاهمه", "قاعد", "قاعده", "ناوي", "ناويه", "مسوي",
+    "مسويه", "عامل", "عامله", "فاتح", "فاتحه", "حاطط", "جايب", "جايبه", "متابع", "ماسك", "عنده", "عندها", "عندهم", "معاك",
+    "معايا", "معي", "معك", "اسمه", "اسمها", "اسمي", "اسمك", "بتاع", "بتاعي", "بتاعت", "تبع", "قصدي", "اقصد",
     // Persian and Urdu
     "است", "هست", "نیست", "شد", "شده", "کردم", "کرد", "دارم", "داره", "که", "رو", "را", "چرا", "کجا",
     "کن", "کنید", "کنم", "کنی", "کنه", "بده", "بگو", "بزن", "بفرست", "برو", "بیا", "باز", "پیدا", "نشان", "بگیر", "بذار", "بگذار",
@@ -601,7 +609,9 @@ pub(crate) fn reporting(words: &[(&str, bool)]) -> (f32, Range<usize>) {
 /// True for a verb of [`SAYING`].
 pub(crate) fn is_saying(word: &str) -> bool {
     static NORMALISED: OnceLock<HashSet<String>> = OnceLock::new();
-    NORMALISED.get_or_init(|| SAYING.iter().map(|w| normalize_rtl(w)).collect()).contains(&normalize_rtl(&word.to_lowercase()))
+    let n = normalize_rtl(&word.to_lowercase());
+    NORMALISED.get_or_init(|| SAYING.iter().map(|w| normalize_rtl(w)).collect()).contains(&n)
+        || crate::bidi_verbs::is_arabic_saying(&n)
 }
 
 fn is_rtl_clause(word: &str) -> bool {
@@ -613,7 +623,20 @@ fn is_rtl_clause(word: &str) -> bool {
 fn is_ltr_clause(word: &str) -> bool {
     let lower = word.to_lowercase().replace('’', "'");
     static WORDS: OnceLock<HashSet<&str>> = OnceLock::new();
-    WORDS.get_or_init(|| LTR_CLAUSE.iter().copied().collect()).contains(lower.as_str())
+    WORDS.get_or_init(|| LTR_CLAUSE.iter().copied().collect()).contains(lower.as_str()) || is_short_form(&lower)
+}
+
+/// "here's", "u're", "ain't", "n'est", "j'aime": a pronoun or a verb is in it, whatever the rest is.
+/// `word` is lower case. "John's" and "l'amour" are not.
+fn is_short_form(word: &str) -> bool {
+    let Some((before, after)) = word.split_once('\'') else { return false };
+    match after {
+        "re" | "ll" | "ve" | "d" | "m" => !before.is_empty(),
+        "t" => before.len() > 1 && before.ends_with('n'),
+        "s" => matches!(before, "it" | "he" | "she" | "that" | "this" | "what" | "who" | "where" | "when" | "why" | "how" | "here" | "there" | "let" | "everything" | "everyone" | "nothing" | "something" | "someone"),
+        "" => false,
+        _ => matches!(before, "j" | "n" | "c" | "m" | "t" | "qu"),
+    }
 }
 
 pub(crate) fn is_rtl_function(word: &str) -> bool {
@@ -758,7 +781,11 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
     let aside = bracketed_words(text, tokens);
     let quoted = quoted_words(text, tokens);
     let read = if rtl_words == 0 || ltr_words == 0 { [0.0; 2] } else { read_text(text, tokens) };
-    let [reader, reader_so_far] = read.map(|score| (score / READER_SURE).clamp(-1.0, 1.0));
+    // The counts beside the reader grow with a passage that is quoted or asked about, however short
+    // the question is. So in a long message the reader has up to twice the say (from 12 to 24 words).
+    // Not while it is being written: the line would turn over more often.
+    let say = 1.0 + ((words.len() as f32 - 12.0) / 12.0).clamp(0.0, 1.0);
+    let [reader, reader_so_far] = [read[0] * say, read[1]].map(|score| (score / READER_SURE).clamp(-1.0, 1.0));
     let features = weigh(text, tokens, &words, &[], &quoted, prior, words.len(), false);
     // The word being written may be the beginning of another one.
     let last = words.last().filter(|_| text.ends_with(|c: char| c.is_alphanumeric() || is_combining_mark(c)));
@@ -1051,21 +1078,22 @@ impl Model {
 /// phrases, log word ratio, run balance, quotation frame, RTL opening, LTR opening, clause
 /// words, log phrase ratio, governed switches, RTL and LTR first word of a quiet message, prior of a quiet message.
 pub const MODEL: Model = Model {
-    bias: 0.382,
+    bias: 0.316,
     weights: [
-        0.352, 0.039, 0.319, 0.473, 0.572, 0.336, 0.017, 0.001, 0.377, 0.161, 0.255, 0.547, 0.274, 0.389,
-        0.126, -0.330, 0.906, 0.354, 0.669, 0.269, 0.112, 0.021, -0.179, 1.520,
+        0.334, 0.099, 0.022, 0.332, 0.603, -0.212, 0.040, -0.158, 0.165, 0.148, 0.247, 0.199, 0.343, 0.154,
+        0.143, -0.611, 0.827, -0.538, 0.412, 0.465, 0.299, 0.003, -0.174, 3.584,
     ],
 };
 
 /// The same features weighed for a message that is still being written: learnt from the beginnings
 /// of messages (cut at and inside every word), each labelled with the direction of the whole. The
 /// conversation counts as in [`MODEL`]. Printed by the same trainer.
+#[allow(clippy::approx_constant)] // -2.718 was learnt; it has nothing to do with e.
 pub const WRITING: Model = Model {
-    bias: 0.720,
+    bias: 0.666,
     weights: [
-        -1.138, 0.255, 0.695, 0.206, 1.511, 1.545, 0.720, 0.018, 0.575, 0.161, -0.844, 2.073, -0.149, 1.689,
-        1.675, -2.369, 2.223, 0.593, 1.298, 0.877, 0.721, 0.021, -0.734, 4.000,
+        -0.789, 0.306, 0.337, 0.262, 1.705, 0.035, 0.767, -0.412, 0.391, 0.148, -0.616, 1.712, 0.232, 1.114,
+        1.677, -2.718, 2.387, -1.476, 1.073, 1.225, 1.087, 0.003, -0.735, 7.200,
     ],
 };
 
@@ -2087,6 +2115,16 @@ mod tests {
 
     fn kinds(text: &str) -> Vec<(&str, TokenKind)> {
         tokenize(text).into_iter().map(|t| (&text[t.range], t.kind)).collect()
+    }
+
+    #[test]
+    fn a_short_form_is_a_clause_word_whatever_it_is_short_for() {
+        for word in ["here's", "u're", "ain't", "somebody'll", "J'aime", "n'est", "couldn’t", "doesnt"] {
+            assert!(is_ltr_clause(word), "{word}");
+        }
+        for word in ["John's", "l'amour", "o'clock", "rock'n'roll", "d'accord", "t", "'t", "can'", "Qur'an"] {
+            assert!(!is_ltr_clause(word), "{word}");
+        }
     }
 
     #[test]

@@ -337,9 +337,11 @@ const PRIORS: [usize; 2] = [9, 21];
 
 /// Where [`Features::reader`] is.
 const READER: usize = 23;
-/// Its weight: half its score. Chosen on messages neither the reader nor the evidence had learnt
-/// from (`docs/ui/bidi-intent.md`, section 1, round 18).
-const READER_WEIGHT: f32 = 0.5 * crate::bidi_intent::READER_SURE;
+/// How much its score counts in a finished message and in one being written. Chosen on messages
+/// neither the reader nor the evidence had learnt from (`docs/ui/bidi-intent.md`, section 1,
+/// rounds 18 and 19): more in a finished one reads more of them right; more in one being written
+/// only turns the line more often.
+const READER_WEIGHTS: [f32; 2] = [1.4 * crate::bidi_intent::READER_SURE, 0.9 * crate::bidi_intent::READER_SURE];
 
 /// A training message: its evidence, its direction (1 for right to left) and its weight.
 type Sample = ([f32; FEATURES], f32, f64);
@@ -431,7 +433,7 @@ fn train_intent_model() {
     const OTHERS: f64 = 14000.0;
     // The finished reading is made this much less sure of itself, which changes none of its
     // decisions, so that a person's corrections (`bidi_learn.rs`) still reach it.
-    const SURE: f32 = 0.38;
+    const SURE: f32 = 0.32;
     // Penalties on large weights. With a weaker one the finished reading is so sure of itself that
     // a person's corrections no longer reach it; with a stronger one they carry it too far.
     const FINISHED_L2: f64 = 0.0005;
@@ -498,12 +500,12 @@ fn train_intent_model() {
     let both = |tenth: Option<usize>| {
         let mut m = without(&finished, tenth, FINISHED_L2);
         m.bias *= SURE;
-        m.weights[READER] = READER_WEIGHT;
+        m.weights[READER] = READER_WEIGHTS[0];
         m.weights.iter_mut().for_each(|w| *w *= SURE);
         let mut w = without(&writing, tenth, WRITING_L2);
         // The conversation counts for as much as in a finished message.
         PRIORS.iter().for_each(|&i| w.weights[i] = m.weights[i]);
-        w.weights[READER] = READER_WEIGHT;
+        w.weights[READER] = READER_WEIGHTS[1];
         (m, w)
     };
 

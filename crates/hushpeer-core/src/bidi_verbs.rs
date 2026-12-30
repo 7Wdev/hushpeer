@@ -170,6 +170,21 @@ pub(crate) fn is_verb(word: &str) -> bool {
 const ARABIC_BEGINNINGS: &[&str] =
     &["بي", "بت", "بن", "با", "هي", "هت", "هن", "ها", "حي", "حت", "حن", "حا", "سي", "ست", "سن", "سا", "من", "ي", "ت", "ن", "ا", "ب", "ه", "ح"];
 
+/// True for a form of the Arabic verbs of saying: "بيقولك", "قالولي", "نقولكو", "حكتله". `word` is
+/// normalised by `normalize_rtl`.
+pub(crate) fn is_arabic_saying(word: &str) -> bool {
+    // Whom it is said to; in the dialects one "ل" is enough: "قالي", "بيقولك".
+    const TO: &[&str] = &["", "لي", "لك", "له", "لو", "لها", "لهم", "لنا", "لكم", "لكو", "ي", "ك", "ه", "ها", "هم", "نا", "كم", "كو"];
+    let past = |rest: &str| ["قالت", "قالوا", "قالو", "قال", "قلت", "قلنا", "حكت", "حكيت", "حكي"].iter().any(|v| rest.strip_prefix(v).is_some_and(|to| TO.contains(&to)));
+    let present = |rest: &str| {
+        ["قولوا", "قولو", "قول", "حكوا", "حكو", "حكي"].iter().any(|v| rest.strip_prefix(v).is_some_and(|to| TO.contains(&to)))
+    };
+    // "حقول" is "fields" far more often than "I will say".
+    word != "حقول" && ["و", "ف"].iter().filter_map(|and| word.strip_prefix(and)).chain([word]).any(|word| {
+        past(word) || present(word) || ARABIC_BEGINNINGS.iter().any(|b| *b != "من" && word.strip_prefix(b).is_some_and(present))
+    })
+}
+
 fn is_arabic_verb(word: &str) -> bool {
     // "و" and "ف" (and, so) are written with the next word.
     ["و", "ف"].iter().filter_map(|and| word.strip_prefix(and)).chain([word]).any(|word| {
@@ -321,5 +336,15 @@ mod tests {
         }
         let taken = Vec::from_iter(NOT_VERBS.split_whitespace().filter(|w| is_verb(&normalize_rtl(w))));
         assert!(missed.is_empty() && taken.is_empty(), "missed {missed:?}, taken {taken:?}");
+    }
+
+    #[test]
+    fn verbs_of_saying_are_known_by_their_form() {
+        for word in ["بيقولك", "قالولي", "نقولكو", "حكتله", "وقالتلي", "هقولك", "بتحكي", "بقولكم", "قلتلهم", "يقولوا"] {
+            assert!(is_arabic_saying(&normalize_rtl(word)), "{word}");
+        }
+        for word in ["قالب", "مقال", "حقول", "عقول", "قلب", "قلم", "كتبي", "حكومه", "حكم", "قوله تعالى", "منقول"] {
+            assert!(!is_arabic_saying(&normalize_rtl(word)), "{word}");
+        }
     }
 }

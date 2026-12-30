@@ -813,7 +813,7 @@ fn what_others_send_does_not_take_the_room_of_what_waits() {
         let dev = p.m.key().1;
         let (node, now) = ([0x77; 32], p.clock.now_ms());
         let at = |node_key| EngineInput::Net(NetEvent::ContactEndpoint(hp_net::node::ContactEndpoint { account: m, device_id: dev, node_key, addr: "192.0.2.9:4000".parse().unwrap() }));
-        p.e.e.link(LinkEvent::Up { id: 9, peer: [0x99; 32], link_secret: [9; 32], rtt_ms: 1, metered: false, kind: hp_link::LinkKind::Lan, dialed: false }, now);
+        p.e.e.link(LinkEvent::Up { id: 9, peer: [0x99; 32], link_secret: [9; 32], rtt_ms: 1, metered: false, kind: hp_link::LinkKind::Lan, dialed: false, whose: Vec::new() }, now);
         p.e.e.commit_and_release();
         p.e.block();
         for i in 0..JUNK {

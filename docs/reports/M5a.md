@@ -13,14 +13,14 @@
    - It follows from spec §6.3: only a mailbox that strangers can reach (a relay) announces the backup's first piece, and the restored device doesn't know who the mailboxes were. HANDOFF names it for orch ("The restore's search for backups", point 2). No test showed it before.
    - `m6_recovery_from_mailboxes_behind_nats` shows it now. It is ignored as a known gap, and fails until there is a cure.
    - So M6 is met only for an account with at least one mailbox that is a relay.
-2. **A link between two contacts can stay unproven for as long as it is up, and then no backup goes over it.** That is why M6 failed on an overloaded machine, and it isn't the load's fault alone: a busy phone can meet it too. Details under "M6 under load".
-   - `a_link_is_proven_also_if_its_contact_is_named_after_the_offer` (`hp-node`, `engine/exchange/tests.rs`) shows it in simulated time and without load. It is ignored as a known gap, and fails until there is a cure.
+2. *Cured since, on `claude/m5a-link-name` (see "The cure" under "M6 under load"); the rest of this point is as it was on 35b3d84.* **A link between two contacts can stay unproven for as long as it is up, and then no backup goes over it.** That is why M6 failed on an overloaded machine, and it isn't the load's fault alone: a busy phone can meet it too. Details under "M6 under load".
+   - `a_link_is_proven_also_if_its_contact_is_named_after_the_offer` (`hp-node`, `engine/exchange/tests.rs`) showed it in simulated time and without load. With the cure it is `a_link_is_proven_also_if_its_contact_is_found_after_the_offer`, and passes.
    - Everything else that needs a proven link misses it as well (by reading): messages on that link need postage, and typing isn't shown.
 3. **M6's test had never run to its end.** It was ignored as "needs 6d/6e" and couldn't pass as written: all its mailboxes were behind NATs, and it expected a new choice of mailboxes at every start, while the choice comes a day after the last one. It is repaired on this branch; what changed is under "M6".
 
 ### Not measured
 
-1. **No real phone.** Nothing here ran on a phone or on a real network. Open until the Stand-in's runs: D1 to D5 of §9.3. D5 is the mailbox itself on a phone.
+1. **No real phone.** Nothing here ran on a phone or on a real network. Open until the Stand-in's runs: D1 to D5 of §9.3. In D5 the phone is the owner that collects, and its mailbox is on the PC.
 2. **M10,** the restore's speed with 1 300 contacts: orch's, its numbers follow.
 3. **The rows L, S and R of §9.1** weren't run for this draft. The last full gate ran their tests that aren't ignored.
 4. **M1, M2, M6 and M9's week weren't run on Windows** on this code. M1 and M2 passed there on `0a54d05` (orch; `M5a-step8-mailbox.md`).
@@ -95,11 +95,29 @@ A post of the backup goes only over a link that is proven to be the mailbox's (M
 
 **How sure:** two of the three runs had a line in the trace for each frame made and each contact named (added for this, not on the branch), and show this order for each of the five links without a proof. The third run, without those lines, fits: the contacts of its two links were named 1.5 s after. The small test has the same order: named after 0.25 s, the link is proven; named after 1.5 s, it still isn't 5 min later.
 
-**Two ways to cure it** (for orch; nothing is built):
+**Two ways to cure it** (orch took the first, issue #1, 8199126055):
 1. *Name the contact with the link.* The end that dialed knows whom it dialed. If the link's own event said so, there would be no order to get wrong, and no frame more. That closes the case found here.
 2. *The four frames again at fixed times on every link,* proven or not, so that a real one shows nothing. That also covers a frame whose commit came too late, and an end that learns the key only by a lookup. Price: 4 frames of 400 B on every link each time, and message keys.
 
-The two misses of the 30 s are another matter: everything was slow then. In the run with 33.01 s, about half of the time went by before the restored device had its network up.
+#### The cure, on `claude/m5a-link-name`
+
+The link's own event says whose node it is (M4 §15.15). Based on `orch/train-5` 5d4f3895. Same machine, Linux, release, beside 30 busy loops on the 4 cores as before, 8 runs in two rounds of 4:
+
+| | Before, on 35b3d84 | With the cure |
+|---|---|---|
+| A backup at every mailbox | 5 of 8 runs | **8 of 8** |
+| Found after, each run | 6.24, 13.08, 20.00, 29.73, 33.01 s | 4.11, 4.67, 5.14, 5.82, 6.45, 8.04, 8.61, 9.88 s |
+
+The machine was not equally busy in the two, so the seconds don't compare well. The 8 runs had the name in the link's event, but not yet the longer wait below. With both, 4 more runs beside the same load passed too (6.40, 11.38, 12.32, 12.57 s), and one each of the four M6 tests without load (1.17 to 1.94 s). What the cure does is in the links: all 24 links of A to its mailboxes after its restart were proven, within 2.2 to 3.3 s. On 3 of them the later event (`ContactEndpoint`) came 1.06, 1.61 and 1.91 s after the link, too late for the offer: these three would have been lost before.
+
+**Links between contacts that were never proven, with the cure:** 40 of 101 in the 8 runs.
+- *16 at a first contact:* the first link, which comes up before there is a contact or a session. Each time a second one followed within 10 s, and that one was proven.
+- *24 at the restored device,* all of its links to B, C and D. It has no session with them yet when they come up, and to B, which it dials as a relay, no name either. That is what "the link proof after a push" is for (taken out of train 4, to come back in train 5).
+- *None of any other kind.* So there was no case here for the second way, the frames again.
+
+**An engine that is held up for 5 s** (orch's second test, simulated time): `a_link_is_proven_also_if_an_engine_is_held_up`. With the name alone it passed when the end that was dialed was held up, and failed when the one that dialed was. Its offer came after the other end's answer had gone, 3 s after the link came up. The branch lets that answer wait 10 s, in a commit of its own; that is provisional, for orch.
+
+The two misses of the 30 s before the cure are another matter: everything was slow then. In the run with 33.01 s, about half of the time went by before the restored device had its network up.
 
 ### M6 with every mailbox behind a NAT, on `claude/m5a-relay-ask`
 
@@ -113,7 +131,7 @@ The mailbox's anchor announces the backup and passes the questions on (M5a §6.3
 | *for comparison:* one mailbox is a relay | 1.19, 1.23, 2.71 s |
 
 - The larger numbers are from runs beside other tests on the same 4 cores (load up to 26). Without the cure, the first row's test found nothing in 180 s.
-- **3 of 15 finished runs failed before the restore began:** the backup never reached one of the mailboxes in 300 s. One of them had a trace, and it shows the fault above, "a link that is never proven": A made its offers to B and C 0.75 s after the links came up, and heard 0.2 s later that they were contacts. *For the other two the cause is inferred.* It needs no overload: one of the three ran beside a single other test on 4 cores. In all 12 runs in which the backup was there, it was found.
+- **3 of 15 finished runs failed before the restore began** (this branch doesn't have the cure of "M6 under load"): the backup never reached one of the mailboxes in 300 s. One of them had a trace, and it shows the fault above, "a link that is never proven": A made its offers to B and C 0.75 s after the links came up, and heard 0.2 s later that they were contacts. *For the other two the cause is inferred.* It needs no overload: one of the three ran beside a single other test on 4 cores. In all 12 runs in which the backup was there, it was found.
 - The tests wait until each mailbox that is left has registered at an anchor again, before the restore begins. All anchors are restarted at once in M6. A mailbox that looks for one just then looks again after 30 s (`ANCHOR_SEARCH`), and until then nobody finds it. Before the tests waited, two of eight runs, on a busy machine, took 41.9 and 87.9 s; a third one that took 40.1 s was run with a trace, which showed this cause. For the first two it is inferred.
 
 ## M9: what a mailbox can guess about the sender
@@ -140,6 +158,53 @@ The base rate is the share of the bundles a mailbox receives that came first-han
   - *It isn't the exchange that proves links:* the simulator has none, and the rate was there three days before it.
   - *What it buys:* nothing is lost when a hand-over is, and relays keep their bundles in the same way, so the author does nothing that a relay wouldn't. Bundles also arrive sooner: with the rule the median is 90, 69 and 70 min, 25 to 27 min less. The price is this rate, 1.5 to 1.7 times as high.
 - **The gap of Q-6d-1 is closed:** a mailbox's tag was in its filter at every one of 3 826, 3 609 and 3 722 chances to hand it a bundle. On Dec 23 it was missing at 6.7 %.
+
+## M10: how fast a restore is
+
+**On the PC with nobody online clock 1 is met, one run for each engine.** The phones' rates and the runs with half and all online are still to come, and three runs of each.
+
+| Run of 2026-12-29 | Engine | Backup there | Keys of the first 32 (≤ 2 min ⚑) | Keys of all 1 251 (≤ 10 min ⚑) | Last of 1 250 notices stamped (no target) |
+|---|---|---|---|---|---|
+| `pc`, none online, 22:52 to 23:00 | **train 4, 0f2e5d8d** | 2.4 s | **8.0 s** | **62.8 s** | 104.9 s |
+| `pc`, none online, 22:26 to 22:35 | `main`, 2b91d65c | 2.2 s | 8.2 s | 61.2 s | 103.6 s |
+
+- All seven checks of the setup were met in each. 19 to 22 GB of memory were free, and nothing else was built or measured beside them. The CPU was 21 to 22 % busy in the mean of the whole test.
+- With one run each, the difference between the engines says nothing.
+- The ten whole contacts came back one after the other from about 105 s on. On train 4 each one's message was at the restored device 2.2 to 7.0 s after its return, and 15.3 s in one case; the restored device's was at it after 0.7 to 1.6 s. On `main`: 2.3 to 13.5 s, and 1.5 to 1.6 s.
+- Nobody was online in this run, so it says nothing of a contact that writes while the keys are still being fetched.
+
+    cargo test --release -p hp-netsim --test app -- --ignored --test-threads=1 --nocapture m10_restore_speed
+
+**The setup** (`hp-netsim`, `tests/app/restore_speed.rs`)
+- A has a full backup: 1 250 contacts and its mailbox R. 1 300 don't fit into the 512 KiB (spec §6.1).
+- 1 240 of the contacts are data: real manifests, prekey records, key sets, objects and beacons, 1.5 devices each. 155 nodes give their objects and have their tags at relays, but answer nothing. Ten are whole engines at the places 1, 8, 16, 24, 31, 208, 416, 625, 1 000 and 1 249 of the backup's order.
+- **A excludes the ten whole contacts as mailboxes.** So the restore finds its backup at one mailbox that is certain to be there, and that strangers can reach. A restore whose mailboxes are all behind NATs finds none (gap 1).
+- Before the clock starts, seven checks have to be met: the tags at two relays each, the objects' pieces given, the beacons in the DHT, A's contacts, R as the mailbox, the whole backup there in its order, and A at each whole contact.
+
+**What to know when reading the numbers**
+- **Clock 1** is the owner's target of 2026-12-29: every contact *can* write to the restored device and the other way round, within 10 min for all and 2 min for the 32 most active. A miss is a miss.
+- **Writing to all at once** and the first message to one contact without a link have no pass mark. Such a message costs 22 stamps for each of the contact's devices: 19 fragments of the setup, the text, and 2 for the new key set.
+- **"None online" is clock 2's worst case:** every contact needs a notice. With half or all online, a handshake would reach half or all of them. The data contacts answer none, so more notices are stamped in those runs than in reality.
+- **Up to 5 s of every restore** pass before the first beacon is read (`LOOK_MS`).
+- **The simulated network** has no loss, and its DHT answers at once.
+- **A device restored from its words has no past anchors** (`past_anchor`, train 4). Runs on code from before that table are marked.
+
+**The rates: what is measured, what is modelled**
+
+| Profile | Minting, M tries/s | The rest of the engine | Source |
+|---|---|---|---|
+| `pc` | this machine's | this machine's | measured in the run |
+| `s24` | 60.6 on 4 threads, 705 on the GPU | 1.16 times slower | §6.3's table; `docs/spikes/gpu-mint.md`, the lower end; M4 §15.14 |
+| `s24-cpu` | 60.6 on 4 threads | 1.16 times slower | as above |
+| `2018-fast` | 22.4 | 15.9 times slower | `old-phones-2018.tsv`, row `sc9832e` |
+| `2018-slow` | 10.9 | 15.9 times slower | the same row |
+
+- Only `pc` is a measurement. The others are the same run slowed down by these factors (`SimCpu`). The 2018 rows are estimates from published specifications: no such phone was measured.
+
+**The small runs** (44 contacts, 3 of them whole, this PC, 2026-12-29) found two faults:
+- *The order (cured in train 4).* A contact's message took 11.5 s in one traced run and 33.7 s in another. It lay behind the contact's own old manifests and prekey records, on a link that was not bound. Now what the user wrote is built first. That doesn't end it: in a run on train 4 one message took 17.8 s. The link was not bound, so it gives 8 bundles a second, and every second one is carried for others: 76 own bundles were down to 56 five seconds later. And the router puts its own bundles for a link in a new order whenever that link's plan is made again (`build_plan`: class, priority, the stamp's bits, expiry, then drawn). So the message can come to stand anywhere among them, up to some 19 s back. The rate is from the trace, the order from the code; the trace doesn't show the message's own place.
+- *The binding (open, train 5).* Most links of a push stay unbound. A first cure was taken out again: the contact bound its end seconds before the restored device did, and offered what was refused again and again. The restored device refused 1 235 to 19 330 bundles in the first 20 s, against about 20 on `main` and 14 on train 4 without it.
+- A contact that was off had its message at the restored device 27 to 31 s after the phrase, its time off included.
 
 ## Checks on this branch
 

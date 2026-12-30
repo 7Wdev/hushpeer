@@ -2299,7 +2299,7 @@ impl Engine {
         }
         let Some(live) = self.live.as_mut() else { return };
         match e {
-            LinkEvent::Up { id, link_secret, metered, kind, peer, dialed, .. } => {
+            LinkEvent::Up { id, link_secret, metered, kind, peer, dialed, whose, .. } => {
                 if kind != hp_link::LinkKind::Lan
                     && let Some(n) = &self.net
                 {
@@ -2314,7 +2314,7 @@ impl Engine {
                     self.sim_lan.insert(id);
                 }
                 live.link_bind.insert(id, BindValues::of(&link_secret, dialed));
-                live.exchange.up(id, peer, kind == hp_link::LinkKind::Lan, now);
+                live.exchange.up(id, peer, kind == hp_link::LinkKind::Lan, whose, now);
                 if kind != hp_link::LinkKind::Lan {
                     live.link_node.insert(id, peer);
                 }
@@ -9154,7 +9154,7 @@ mod binding_step_tests {
     }
 
     fn up(eng: &mut Engine, id: u64, dialed: bool) {
-        eng.link(LinkEvent::Up { id, peer: NODE, link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind: LinkKind::Internet, dialed }, NOW);
+        eng.link(LinkEvent::Up { id, peer: NODE, link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind: LinkKind::Internet, dialed, whose: Vec::new() }, NOW);
     }
 
     /// E in a first contact with B (provisional), started, with internet link 7 up.
@@ -11278,7 +11278,7 @@ mod linkonly_tests {
     }
 
     fn up(eng: &mut Engine, id: u64, now: u64) {
-        eng.link(LinkEvent::Up { id, peer: NODE_N, link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind: LinkKind::Lan, dialed: true }, now);
+        eng.link(LinkEvent::Up { id, peer: NODE_N, link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind: LinkKind::Lan, dialed: true, whose: Vec::new() }, now);
     }
 
     /// The `SyncList`s among the own `SYNC`s of `got`; the `SYNC`s go to N's repair.
@@ -20068,7 +20068,7 @@ mod given_tests {
             let mut st = c.prepare("SELECT bundle_id, created_ms, expiry_ms, envelope FROM outbox ORDER BY out_id").unwrap();
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(|x| x.unwrap()).collect()
         };
-        let up = |eng: &mut Engine, id: u64, now: u64| eng.link(hp_link::LinkEvent::Up { id, peer: [9; 32], link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind: hp_link::LinkKind::Lan, dialed: true }, now);
+        let up = |eng: &mut Engine, id: u64, now: u64| eng.link(hp_link::LinkEvent::Up { id, peer: [9; 32], link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind: hp_link::LinkKind::Lan, dialed: true, whose: Vec::new() }, now);
 
         // the same day: nothing is built again
         let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), T0 + 1);
@@ -21340,7 +21340,7 @@ mod typing_step_tests {
         let mut b = Router::new(RouteParams::production(), NOW);
         b.step(RIn::SetSources { own: TagSource { tag_key: key(), device_id: BD }, duties: vec![] }, NOW, &mut w.o.rng);
         b.step(RIn::LinkUp { link: 7, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false }, NOW, &mut w.o.rng);
-        eng.link(LinkEvent::Up { id: 7, peer: [7; 32], link_secret: [7; 32], rtt_ms: 1, metered: false, kind: hp_link::LinkKind::Lan, dialed: true }, NOW);
+        eng.link(LinkEvent::Up { id: 7, peer: [7; 32], link_secret: [7; 32], rtt_ms: 1, metered: false, kind: hp_link::LinkKind::Lan, dialed: true, whose: Vec::new() }, NOW);
         // bound to B: typing goes nowhere else (M3 §6.7)
         eng.live.as_mut().unwrap().bound.insert(7, (B, BD));
         // the `Flow` frames E sends until neither end has any more frames

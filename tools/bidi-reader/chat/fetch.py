@@ -1,0 +1,88 @@
+"""Reads public collections of messages and keeps those with words of both directions.
+
+    python fetch.py TEXTS [FILES]
+
+Writes TEXTS/chats/<source>.txt, one message a line, without user names, links, addresses and phone
+numbers, and TEXTS/chats/answered.*.tsv: questions to a chatbot with the direction it answered in. A file is deleted as soon as it is read. FILES limits how many files of each collection
+are read (all: about 60 GB pass through). README.md names the collections and their licences.
+"""
+
+import json
+import os
+import re
+import sys
+
+import pyarrow.parquet as parquet
+import requests
+
+from texts import RTL, clean, key, mixed, sealed, write
+
+T, MOST = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 10**6
+HUB = "https://huggingface.co"
+SOURCES = {
+    "tweets": [("Zenodo-ML/Twitter100m-Tweets", "tweet")],
+    "chatbot": [("allenai/WildChat-1M", None), ("allenai/WildChat-4.8M", None)],
+    "bluesky": [("alpindale/two-million-bluesky-posts", "text")],
+    "hebrew comments": [("HebArabNlpProject/HebrewSentiment", "text")],
+    "persian reviews": [("aictsharif/persian-sentiment-comments", "Text")],
+}
+# What is asked about a language says nothing about the language of the answer.
+ABOUT = re.compile(
+    r"ترجم|translat|بالعربي|بالانجليزي|بالإنجليزي|اللغة|الانجليزية|الإنجليزية|معنى|معني|ما هو|ماهو|ماهي|ما هي|"
+    r"\barabic\b|\benglish\b|persian|farsi|hebrew|urdu|فارسی|انگلیسی|תרגם|תרגום|באנגלית|בעברית|انگریزی|اردو|عربی|"
+    r"عربي|\bmean|\bsay\b|\bword|rewrite|paraphras|صحح|grammar|عد صياغة|أعد كتابة",
+    re.I,
+)
+web = requests.Session()
+web.headers["User-Agent"] = "dataset-fetch/1.0"
+
+
+def files(repository):
+    found = web.get(f"{HUB}/api/datasets/{repository}/tree/main?recursive=true", timeout=60)
+    found.raise_for_status()
+    return sorted(f["path"] for f in found.json() if f["path"].endswith((".parquet", ".jsonl")))
+
+
+def rows(path, column):
+    """The texts of a file; for conversations each question with the share of right-to-left letters
+    in its answer."""
+    if path.endswith(".jsonl"):
+        yield from ((json.loads(line).get(column), None) for line in open(path, encoding="utf8"))
+        return
+    table = parquet.ParquetFile(path)
+    for g in range(table.num_row_groups):
+        if column:
+            yield from ((t, None) for t in table.read_row_group(g, columns=[column]).column(0).to_pylist())
+            continue
+        d = table.read_row_group(g, columns=["conversation", "toxic"])
+        for turns, toxic in zip(d["conversation"].to_pylist(), d["toxic"].to_pylist()):
+            for a, b in zip(turns, turns[1:]) if not toxic else ():
+                question, answer = (a["content"] or "").strip(), b["content"] or ""
+                rtl, latin = len(RTL.findall(answer)), len(re.findall("[A-Za-z]", answer))
+                if (a["role"], b["role"]) == ("user", "assistant") and "\n" not in question and rtl + latin >= 20:
+                    yield question, rtl / (rtl + latin)
+
+
+os.makedirs(f"{T}/chats", exist_ok=True)
+for source, repositories in SOURCES.items():
+    seen, answered = set(), []
+    with open(f"{T}/chats/{source}.txt", "w", encoding="utf8") as out:
+        for repository, column in repositories:
+            for name in files(repository)[:MOST]:
+                path = f"{T}/chats/part{os.path.splitext(name)[1]}"
+                with web.get(f"{HUB}/datasets/{repository}/resolve/main/{name}", stream=True, timeout=120) as r:
+                    r.raise_for_status()
+                    with open(path, "wb") as f:
+                        for piece in r.iter_content(1 << 22):
+                            f.write(piece)
+                for t, answer in rows(path, column):
+                    if t and mixed(t := clean(" ".join(t.split("\n")))) and (k := key(t)) not in seen:
+                        seen.add(k)
+                        out.write(t + "\n")
+                        if answer is not None and not ABOUT.search(t) and not 0.02 < answer < 0.5:
+                            answered.append(("answer", answer >= 0.5, t))
+                os.remove(path)
+                print(source, name, len(seen), flush=True)
+    if answered:
+        for name, half in (("open", False), ("sealed", True)):
+            write(f"{T}/chats/answered.{name}.tsv", [r for r in answered if sealed(r[2]) == half])
