@@ -219,6 +219,11 @@ pub fn log_tag(group_id: &[u8; 32], heads: &[[u8; 32]]) -> [u8; 8] {
     open(&labels::GROUP_LOG_TAG, &parts)
 }
 
+/// `state = DERIVE(GROUP_STATE, S, 8)`, `S` being `hp_wire::group_welcome::StateDigest`'s bytes.
+pub fn state_hash(s: &[u8]) -> [u8; 8] {
+    open(&labels::GROUP_STATE, &[s])
+}
+
 /// `state_tag = DERIVE(GROUP_STATE_TAG, log ‖ state, 8)`.
 pub fn state_tag(log: &[u8; 8], state: &[u8; 8]) -> [u8; 8] {
     open(&labels::GROUP_STATE_TAG, &[log, state])

@@ -539,6 +539,7 @@ fn golden_group() {
     let log = log_tag(&group, &[[1; 32], [2; 32]]);
     l.push(("log_tag".into(), log.to_vec()));
     l.push(("state_tag".into(), state_tag(&log, &[0x61; 8]).to_vec()));
+    l.push(("state_hash".into(), state_hash(b"the bytes of S").to_vec()));
     golden("group", &l);
 }
 

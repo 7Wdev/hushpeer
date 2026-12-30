@@ -513,6 +513,46 @@ fn a_welcomes_state_is_golden_and_strict() {
     assert_eq!(format!("{:?}", state(2, vec![person(1, 1)])), "WelcomeState(3 reigns, 3 refs, 1 people)");
 }
 
+/// `S` travels as a hash alone, so there are its bytes and no decoder.
+#[test]
+fn the_state_that_is_hashed_is_golden() {
+    let one = |first: u8, role, muted, keys| {
+        let p = person(first, 0);
+        DigestPerson { account: p.account, role, muted, manifest_version: 3, keys }
+    };
+    // two promotions beside each other named two keys for the admin's first device
+    let twice = vec![(pat_id(0), [1; 32]), (pat_id(0), [2; 32]), (pat_id(1), [1; 32])];
+    let s = StateDigest {
+        group_id: pat(0xC1),
+        owners: vec![pat(0xC2), pat(0xC3), pat(0xC2)],
+        people: vec![one(1, Role::Owner, false, keys(1)), one(2, Role::Admin, false, twice), one(3, Role::Member, true, vec![])],
+        who_may_write: Who::OwnerAndAdmins,
+        who_may_add: Who::All,
+        timer_s: 86_400,
+        name: pat(0xC4),
+        description: pat(0xC5),
+        picture: Some(pat(0xC6)),
+    };
+    let v = golden("group_state_s", &s.encode().unwrap());
+    assert_eq!(v.len(), 32 + 2 + 96 + 2 + 3 * 43 + 4 * 48 + 6 + 96);
+    let without = StateDigest { picture: None, ..s.clone() };
+    let v = golden("group_state_s_no_picture", &without.encode().unwrap());
+    assert_eq!(v[v.len() - 32..], [0; 32]);
+
+    assert_eq!(kind(StateDigest { owners: vec![], ..s.clone() }.encode()), oor(Field::GroupLen));
+    let mut x = s.clone();
+    x.people.swap(0, 1);
+    assert_eq!(kind(x.encode()), ErrorKind::NotSorted(Field::GroupAccount));
+    let with = |keys| StateDigest { people: vec![one(1, Role::Admin, false, keys)], ..s.clone() }.encode();
+    assert_eq!(kind(with(vec![(pat_id(0), [2; 32]), (pat_id(0), [1; 32])])), ErrorKind::NotSorted(Field::Device), "the smaller first");
+    assert_eq!(kind(with(vec![(pat_id(0), [2; 32]); 2])), ErrorKind::NotSorted(Field::Device), "one key once");
+    assert_eq!(kind(with((0..3).map(|k| (pat_id(0), [k; 32])).collect())), ErrorKind::Duplicate(Field::Device), "three for one device");
+    let many = |n: usize| with((0..n).map(|i| (pat_id(i / 2), [(i % 2) as u8; 32])).collect());
+    assert!(many(16).is_ok());
+    assert_eq!(kind(many(17)), oor(Field::DeviceCount));
+    assert_eq!(format!("{s:?}"), "StateDigest(3 reigns, 3 people)");
+}
+
 /// 250 people of two devices are in one object. With eight each they aren't: the rest goes on in
 /// objects of kind 7.
 #[test]
