@@ -264,7 +264,7 @@ S         = group_id ‖ reigns (2) ‖ owner (32) × reigns ‖ people (2)
 | 1 | one operation as in §4.1 |
 | 2 | the state, §5.2 |
 | 7 | more people of a state: `people (2) ‖ person × people`, §5.2 |
-| 3 | operations without keys and signatures: `(len (2) ‖ op_key_hash (32) ‖ join_key_hash (32, only for Devices with flag bit 0) ‖ fields before key) ×`, **in the order in which they came** to the one who writes it, so parents first |
+| 3 | operations without keys and signatures: `(len (2) ‖ op_key_hash (32) ‖ fields before key ‖ [join_key_hash (32), only for a Devices with flag bit 0]) ×`, `len` being all after itself, **in the order in which they came** to the one who writes it, so parents first |
 | 4 | the payload of long content, §2.3 |
 | 5 | a picture (M7) |
 | 6 | keys and signatures: `count (1) ‖ (op_hash ‖ with_join (1) ‖ key ‖ signature [‖ join key ‖ join signature]) × count` |
