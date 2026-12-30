@@ -4,7 +4,10 @@
 //! hp-sim a1 [--seeds 1,2,3] [--online 0,0.1,0.3] [--easy] [--mode device|link|unlimited|all]
 //!           [--acks production|gossip|both] [--skew-min 0] [--no-tap]
 //! hp-sim m9 [--seeds 1] [--devices 200] [--days 7] [--msgs-per-day 400]   (M5a §9.2 M9)
+//! hp-sim groups g1|g1b|g1c|g2|g3|g18|dht [--runs 200]   (M5b §12, piece S)
 //! ```
+
+mod groups_cmd;
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -60,6 +63,9 @@ fn line(name: &str, ms: &[Metrics], secs: f64) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("a1");
+    if cmd == "groups" {
+        return groups_cmd::run(&args[2..]);
+    }
     if cmd == "baselines" {
         // check-6 diagnosis (a): the spike's epidemic and spray-and-wait (8 copies), ideal acks,
         // 0 % online, on the sized trace and workload hp-route runs on
