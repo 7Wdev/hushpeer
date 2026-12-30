@@ -156,7 +156,7 @@ impl<D: DhtApi> Actor<D> {
         if let Some(had) = tell {
             let _ = self.events.send(NetEvent::AnchorsHad(had));
         }
-        self.dial_holders(due);
+        self.dial_holders(due, None);
     }
 
     /// The hello of `peer` that came before it was known whether it matters.

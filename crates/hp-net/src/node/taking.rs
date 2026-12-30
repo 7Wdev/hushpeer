@@ -239,7 +239,7 @@ impl<D: DhtApi> Actor<D> {
 
     fn go_there(&mut self, go: Vec<SocketAddrV4>) {
         self.taking.dialing.extend(&go);
-        self.dial_holders(go);
+        self.dial_holders(go, None);
     }
 
     /// Anchor: the dial to `addr` has ended.

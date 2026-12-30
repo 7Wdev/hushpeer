@@ -14775,6 +14775,23 @@ mod mailbox_seam_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// M5a §6.1: what is held of somebody's backup goes 90 days after its week, and not only its tag.
+    #[test]
+    fn a_backup_whose_time_is_over_is_deleted() {
+        let (mut eng, rt, dir) = engine("mbox-over");
+        let _g = rt.enter();
+        let live = eng.live.as_mut().unwrap();
+        let end = T0 + 90 * 86_400_000;
+        assert!(live.store.relay().store_set(&[0x61; 32], 1 << 20, hp_identity::backup::week_of(T0), T0, &[1; 16], &[([7; 8], vec![7; 50])], T0, end).unwrap().0);
+        assert!(live.kept_pieces(end - 1).is_some(), "told of it");
+        // whether it is held at all, whatever the time
+        assert_eq!(live.store.relay().recovery_tags(0).unwrap().len(), 1);
+        assert!(live.kept_pieces(end + 86_400_000).is_some(), "told that it's gone");
+        assert_eq!(live.store.relay().recovery_tags(0).unwrap(), vec![]);
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A mailbox with no live bound link gets nothing, and no own device is told of a post. An
     /// answer about no post is not taken.
     #[test]
