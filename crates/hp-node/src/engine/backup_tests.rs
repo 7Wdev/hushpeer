@@ -59,8 +59,12 @@ impl Node {
         (a.account_id, a.device.device_id)
     }
     pub(super) fn up(&mut self, id: u64, peer: [u8; 32], kind: LinkKind) {
+        self.up_of(id, peer, kind, Vec::new());
+    }
+    /// The link's event names `whose` it is.
+    pub(super) fn up_of(&mut self, id: u64, peer: [u8; 32], kind: LinkKind, whose: Vec<DevKey>) {
         let now = self.e.now();
-        self.e.link(LinkEvent::Up { id, peer, link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind, dialed: self.node < peer }, now);
+        self.e.link(LinkEvent::Up { id, peer, link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind, dialed: self.node < peer, whose }, now);
     }
     pub(super) fn down(&mut self, id: u64) {
         let now = self.e.now();

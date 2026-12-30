@@ -19,7 +19,8 @@
 //! this end one message key and nothing more, and each device's next one waits longer
 //! ([`Wait`]). On the internet a link proves its node key, so there it goes by the key that the
 //! contact's device itself has published. Never by the filter there: an anchor's holds the tags of all
-//! that it serves.
+//! that it serves. Whose key it is stands in the link's own event (`LinkEvent::Up`), since a busy
+//! engine may read any later one only after the offer was made, and there is no second offer.
 //!
 //! **A link is bound here once the other end's value has come and this end's has gone,** whatever
 //! came first. Since both go before anything else that needs the binding, the other end has bound the
@@ -59,6 +60,9 @@ struct OnLink {
     /// The peer's node key (on a LAN: the identity it has now).
     peer: [u8; 32],
     lan: bool,
+    /// The devices that the link's own event named (`LinkEvent::Up`): the contacts' that have
+    /// published `peer`, as far as the internet node knew them then. None on a LAN.
+    whose: Vec<DevKey>,
     up_ms: u64,
     offer: Turn,
     answer: Turn,
@@ -117,8 +121,8 @@ struct Wait {
 }
 
 impl Exchange {
-    pub(super) fn up(&mut self, link: u64, peer: [u8; 32], lan: bool, now: u64) {
-        self.links.insert(link, OnLink { peer, lan, up_ms: now, offer: Turn::default(), answer: Turn::default(), came: 0, offer_came_ms: None, theirs: None, ours: None, barred: false, shown_ms: now, again: false, asked_ms: None, quiet: false, stamped: 0, heard_ms: now, postage: false });
+    pub(super) fn up(&mut self, link: u64, peer: [u8; 32], lan: bool, whose: Vec<DevKey>, now: u64) {
+        self.links.insert(link, OnLink { peer, lan, whose, up_ms: now, offer: Turn::default(), answer: Turn::default(), came: 0, offer_came_ms: None, theirs: None, ours: None, barred: false, shown_ms: now, again: false, asked_ms: None, quiet: false, stamped: 0, heard_ms: now, postage: false });
     }
 
     pub(super) fn down(&mut self, link: u64) {
@@ -452,7 +456,9 @@ impl Live {
             let tags: Vec<[u8; 8]> = by_tag.keys().copied().collect();
             self.router.tags_on_link(id, &tags).iter().filter_map(|t| by_tag.get(t).copied()).collect()
         } else {
-            self.contact_node.iter().filter(|(_, n)| **n == l.peer).map(|(k, _)| *k).collect()
+            // those that the link's event named, and those that were found since
+            let found = self.contact_node.iter().filter(|(_, n)| **n == l.peer).map(|(k, _)| *k);
+            l.whose.iter().copied().filter(|k| k.0 != self.account.account_id).chain(found).collect::<BTreeSet<DevKey>>().into_iter().collect()
         };
         let to: Vec<DevKey> = to.into_iter().filter(|k| self.exchange.may_offer(k, l.lan, &l.peer, now) && self.may_be_told(id, k)).collect();
         // drawn also from none or one, so that nothing after it depends on it

@@ -520,6 +520,61 @@ async fn up_kind(rx: &mut UnboundedReceiver<LinkEvent>) -> (u64, hp_link::LinkKi
     }
 }
 
+/// M4 §15.15: the event of an internet link names the devices whose node key is at its other end, as
+/// far as they were named before it came up; only those that are kept; and not on the end that knows
+/// none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_internet_links_event_says_whose_node_it_is() {
+    async fn whose(rx: &mut UnboundedReceiver<LinkEvent>) -> Vec<hp_link::DeviceKey> {
+        loop {
+            if let LinkEvent::Up { whose, .. } = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("Up").expect("closed") {
+                return whose;
+            }
+        }
+    }
+    let _g = SERIAL.lock().await;
+    let (a, mut ae) = LinkManager::start(cfg(), Box::new(TestRng::seeded(31)), 0).unwrap();
+    let mut rng = TestRng::seeded(33);
+    let dev = |i: u8| ([i; 32], [i; 16]);
+    let mut seen = Vec::new();
+    for round in 0..3 {
+        let (b, mut be) = LinkManager::start(cfg(), Box::new(TestRng::seeded(40 + round)), 0).unwrap();
+        // A has the lower key, so no hold for a crossing dial is in the way
+        let (ia, ib) = loop {
+            let mut id = || NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
+            let (x, y) = (id(), id());
+            if x.instance() < y.instance() {
+                break (x, y);
+            }
+        };
+        let na = QuicNode::bind(ia, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let nb = Arc::new(QuicNode::bind(ib, "127.0.0.1:0".parse().unwrap()).unwrap());
+        let (addr_b, ka, kb) = (nb.local_addr().unwrap(), *na.identity.node_id(), *nb.identity.node_id());
+        // two claim that node, a third has another one, and the first moved there from elsewhere
+        a.name_node(dev(1), [9; 32]);
+        for (d, node) in [(1, kb), (2, kb), (3, [8; 32])] {
+            a.name_node(dev(d), node);
+        }
+        match round {
+            0 => {}
+            1 => a.keep_names(vec![dev(2), dev(3)]),
+            _ => a.name_node(dev(1), [7; 32]),
+        }
+        let acc = {
+            let nb = nb.clone();
+            tokio::spawn(async move { nb.accept().await.expect("incoming").expect("handshake") })
+        };
+        let la = na.connect(addr_b).await.unwrap();
+        a.attach(la, hp_link::LinkKind::Internet, ka);
+        b.attach(acc.await.unwrap(), hp_link::LinkKind::Internet, kb);
+        seen.push(whose(&mut ae).await);
+        assert_eq!(whose(&mut be).await, vec![], "nobody was named there");
+        b.shutdown();
+    }
+    assert_eq!(seen, vec![vec![dev(1), dev(2)], vec![dev(2)], vec![dev(2)]]);
+    a.shutdown();
+}
+
 /// M4 §2.3: a connection made outside the manager (an internet endpoint) is attached; both
 /// managers report it as `Internet`, frames flow both ways, and a LAN rotation leaves it alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

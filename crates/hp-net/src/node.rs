@@ -1365,6 +1365,8 @@ impl<D: DhtApi> Actor<D> {
                                 p.race = Race::new();
                             }
                             p.node_key = Some(pl.node_key);
+                            // before the dials below: their links then say whose they are
+                            self.links.name_node(key, pl.node_key);
                             p.anchors = pl.anchors.clone();
                             // a link to that node_key may already be up: it came up before this
                             // contact existed (the invite's link). The race is done; a second
@@ -2737,6 +2739,7 @@ impl<D: DhtApi> Actor<D> {
     fn set_contacts(&mut self, v: Vec<ContactDevice>) {
         let keys: Vec<([u8; 32], [u8; 16])> = v.iter().map(|d| (d.account, d.device_id)).collect();
         self.peers.retain(|k, _| keys.contains(k));
+        self.links.keep_names(keys);
         let mut added = false;
         let mut new = Vec::new();
         for d in v {
@@ -2745,6 +2748,9 @@ impl<D: DhtApi> Actor<D> {
                 // §15.31: the node key of the device's last known endpoint (tier 1, newest first),
                 // authenticated on the link it was recorded from; a lookup replaces a stale one
                 let node_key = self.cfg.last_endpoints.iter().find(|x| x.account == k.0 && x.device_id == k.1).map(|x| x.node_key);
+                if let Some(node) = node_key {
+                    self.links.name_node(k, node);
+                }
                 e.insert(Peer { dev: d, race: Race::new(), node_key, next_lookup_ms: 0, misses: 0, anchors: Vec::new(), rekey_ms: 0, retried: false });
                 added = true;
                 new.push(k);
@@ -3127,6 +3133,7 @@ impl<D: DhtApi> Actor<D> {
             return;
         }
         p.node_key = Some(peer);
+        self.links.name_node(k, peer);
         p.race.mark_linked();
         p.misses = 0;
         self.by_link.insert(link, k);
