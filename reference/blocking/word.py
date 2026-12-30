@@ -1,4 +1,5 @@
-"""The 16-byte words of M5c-blocking.md (claude/m5c 814ce468), from §3.1 and §3.3 alone.
+"""The 16-byte words of M5c-blocking.md, from §3.1 and §3.3 alone: first built from 814ce468,
+the labels, kinds and byte order then set to what 3017f557 says.
 
 Key word (§3.1): 2 bits for the kind and 30 bits drawn at random, under a mask, and a tag of 12 B:
     tag  = keyed_hash(derive_key(KEY_TAG,  key_secret), the 4 bytes)[..12]
@@ -9,9 +10,9 @@ Readings (the text doesn't say; each is a question in the report):
   is made from the tag, so a tag over the masked bytes would go round in a circle.
 - K-2 the 4 bytes are u32 big-endian (M0's rule), the kind in the top 2 bits: plain = kind << 30 | r.
 - K-3 the word is masked 4 bytes ‖ tag 12 bytes, in that order.
-- K-4 kinds: 0 given to somebody, 1 public, 2 the code on V's screen, 3 unnamed. A word of kind 3
-  with a good tag is read as real (the text doesn't make it a made-up one).
-- K-5 the labels: §3.1 names KEY_TAG and KEY_MASK only. Placeholders below, in the form of M5a's.
+- K-4 kinds: 0 given, 1 public; 2 and 3 "are for later and count as made up" (3017f557).
+- K-5 the labels: hushpeer/v1/invite/key-tag and …/key-mask (3017f557; 814ce468 named them only).
+  K-1 to K-3 are what 3017f557 says too.
 - K-6 derive_key = BLAKE3 derive-key mode with the label as context, 32 B (M0 §2.8);
   keyed_hash = BLAKE3 keyed mode.
 
@@ -29,11 +30,11 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "session"))
 import prims  # noqa: E402
 
-LABEL_KEY_TAG = "hushpeer/v1/block/key-tag"        # placeholder (K-5)
-LABEL_KEY_MASK = "hushpeer/v1/block/key-mask"      # placeholder (K-5)
+LABEL_KEY_TAG = "hushpeer/v1/invite/key-tag"
+LABEL_KEY_MASK = "hushpeer/v1/invite/key-mask"
 LABEL_INTRO = "hushpeer/v1/block/intro"            # placeholder (I-2)
 
-KINDS = {0: "given", 1: "public", 2: "screen", 3: "unnamed"}
+KINDS = {0: "given", 1: "public"}           # 2 and 3: for later, made up
 
 
 def derive_key(label, secret):
@@ -65,6 +66,8 @@ def read_word(key_secret, word):
     if not hmac.compare_digest(_tag(key_secret, plain), tag):
         return None
     v = int.from_bytes(plain, "big")
+    if v >> 30 not in KINDS:
+        return None
     return v >> 30, v & ((1 << 30) - 1)
 
 

@@ -6,7 +6,8 @@ gives. Then two refusals for each: one bit changed, and the same word under anot
 Inputs (for the other side to use):
     secret A = 00 01 02 ... 1f          secret B = 20 21 ... 3f       (32 B each)
     cases: (secret, kind, r30) as in CASES below
-Labels: placeholders (word.py, K-5): "hushpeer/v1/block/key-tag", "hushpeer/v1/block/key-mask".
+Labels: "hushpeer/v1/invite/key-tag", "hushpeer/v1/invite/key-mask" (3017f557). Words of kind 2
+and 3 have a good tag but are read as made up.
 """
 import sys
 
@@ -42,12 +43,13 @@ def main():
                   f"{name} tag={tag.hex()}",
                   f"{name} mask={W._mask(sec, tag).hex()}",
                   f"{name} word={w.hex()}"]
-        assert W.read_word(sec, w) == (kind, r)
+        want = (kind, r) if kind in W.KINDS else None
+        assert W.read_word(sec, w) == want
         flipped = bytes([w[0] ^ 0x01]) + w[1:]
         assert W.read_word(sec, flipped) is None
         other = SB if sec == SA else SA
         assert W.read_word(other, w) is None
-        lines += [f"{name} read={kind},{r}",
+        lines += [f"{name} read={kind},{r}" if want else f"{name} read=refused (kind {kind})",
                   f"{name} bit0_flipped={flipped.hex()} read=refused",
                   f"{name} other_secret read=refused"]
     text = "\n".join(lines) + "\n"

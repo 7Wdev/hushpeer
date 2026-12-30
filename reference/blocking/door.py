@@ -67,20 +67,30 @@ TRICKLE_MAX = DAY
 
 @dataclass(frozen=True)
 class Readings:
-    came: str = "last"
+    # Defaults: what "Exactly" in §3.4 of 3017f557 says. My first readings (814ce468) in comments.
+    came: str = "public_before"   # first: "last"
     table: str = "round"
     line: str = "drop_floor"
     halve_then_12: str = "halve_first"
-    door_scope: str = "person"
+    door_scope: str = "used"      # first: "person"
     chain: str = "all"
     open_now: str = "times"
     unblock_given: str = "revives"
-    intro_count: str = "person"
-    # the readings that rule.py takes (docs/reports/blocking-models/, read after this model):
-    came_tie: str = "strict"      # came at the very ms of an earlier word: after it ("ge") or not
-    shift: str = "after"          # halve by whole 30 days after the table ("after") or before
-    trickle: bool = True          # "while the door remembers ... one by one"
-    open_tie: str = "position"    # an Open now at the ms of a word ends it (by op order) or not
+    intro_count: str = "came_after_word"   # first: "person"
+    came_tie: str = "ge"          # came at the very ms of an earlier word: after it; first: "strict"
+    shift: str = "before"         # halve by whole 30 days before the table; first: "after"
+    trickle: bool = False         # "while the door remembers ... one by one": not in "Exactly"
+    open_tie: str = "later_time"  # only an Open now later than the word ends it; first: "position"
+    # words of the same ms: those earlier in the order of the accounts' ids are "before it"
+    # ("order", Exactly), or none is ("skip")
+    same_ms: str = "order"
+    # friends, groups, and which public copies lead to the door: any standing word ("all", as
+    # rule.py), or only a "word" as Exactly defines it, of an account that came by a public copy
+    # at or before it ("public")
+    fg_words: str = "all"
+    # the answer at `now` from the whole set, "whatever the times are" (Exactly, for given keys;
+    # a public copy "from the first word on"), or from the ops up to `now` only ("upto")
+    times: str = "whole"
 
 
 TEXT = Readings()
@@ -145,7 +155,7 @@ def answer(ops, now, cfg=TEXT):
         if o[1] in seen:
             continue
         seen.add(o[1])
-        if o[0] <= now:
+        if o[0] <= now or cfg.times == "whole":
             L.append(o)
     pos = {o[1]: i for i, o in enumerate(L)}
     # blocks that stand: no unblock of their person after them
@@ -188,7 +198,14 @@ def answer(ops, now, cfg=TEXT):
     chain = [w for w in words if (cfg.chain == "all" and cfg.came != "public_before")
              or (cfg.came == "public_before" and pub_before(w[3], w[0]) is not None)
              or (cfg.came != "public_before" and any(k[0] == "public" for k in keys_of(w[3])))]
+    chain.sort(key=lambda w: (w[0], str(w[3]), w[1]))
+    if cfg.fg_words == "public":
+        fg = [w for w in words if pub_before(w[3], w[0]) is not None]
+    else:
+        fg = words
     used_pub = {k for w in words for k in keys_of(w[3]) if k[0] == "public"}
+    if cfg.fg_words == "public":
+        used_pub = {k for w in fg for k in keys_of(w[3]) if k[0] == "public"}
     ws = []                                   # (t, id, w, the public copies it shuts)
     for i, wo in enumerate(chain):
         t, acc = wo[0], wo[3]
@@ -201,7 +218,7 @@ def answer(ops, now, cfg=TEXT):
             c = max(arr) if cfg.came == "last" else min(arr)
         best = 0
         for (tj, _, wj, _) in ws:
-            if tj >= t:
+            if tj > t or (tj == t and cfg.same_ms == "skip"):
                 continue
             after = c is not None and (c >= tj if cfg.came_tie == "ge" else c > tj)
             times = DOOR_FACTOR if after else 1
@@ -230,14 +247,19 @@ def answer(ops, now, cfg=TEXT):
         for (t, wid, w, shut) in ws:
             if k not in shut:
                 continue
+            # "until the first Open now after t, if that comes sooner": one that has come by now
             if cfg.open_tie == "position":
-                ended = any(p > pos[wid] for p in opens)
+                ended = any(p > pos[wid] and L[p][0] <= now for p in opens)
             else:
-                ended = any(L[p][0] > t for p in opens)
-            if not ended and now < t + w:
+                ended = any(t < L[p][0] <= now for p in opens)
+            if not ended and t <= now < t + w:
                 until = max(until or 0, t + w)
-            if not (ended and cfg.open_now == "memory"):
+            if t <= now and not (ended and cfg.open_now == "memory"):
                 mem = max(mem, halve(w, now - t, cfg))
+        first = min((w[0] for w in (fg if cfg.fg_words == "public" else words)
+                     if k in keys_of(w[3])), default=None)
+        if cfg.times == "whole" and (first is None or first > now):
+            until, mem = None, 0              # "leads to the door from the first word on"
         if until is not None:
             out[k] = ("wait", until)
         elif cfg.trickle and mem >= DOOR_FIRST:
@@ -251,9 +273,9 @@ def answer(ops, now, cfg=TEXT):
             continue
         lets = [pos[o[1]] for o in L if o[2] == "let_members" and o[3] == k[1]]
         if cfg.open_tie == "position":
-            closed = any(k in keys_of(w[3]) and not any(p > pos[w[1]] for p in lets) for w in words)
+            closed = any(k in keys_of(w[3]) and not any(p > pos[w[1]] for p in lets) for w in fg)
         else:
-            closed = any(k in keys_of(w[3]) and not any(L[p][0] >= w[0] for p in lets) for w in words)
+            closed = any(k in keys_of(w[3]) and not any(L[p][0] >= w[0] for p in lets) for w in fg)
         out[k] = ("new key", frozenset(wrote)) if closed else ("in",)
     # introductions
     for k in keys:
@@ -263,7 +285,7 @@ def answer(ops, now, cfg=TEXT):
         if friend in person_of:
             out[k] = ("new key",)
             continue
-        hits = [w for w in words if k in keys_of(w[3])]
+        hits = sorted((w for w in fg if k in keys_of(w[3])), key=lambda w: (w[0], str(w[3]), w[1]))
         until = None
         for w in hits:
             # "for a year from the second time on": a year if an earlier word (about another
@@ -271,13 +293,14 @@ def answer(ops, now, cfg=TEXT):
             if cfg.intro_count == "came_after_word":
                 cs = [c for c, q in came.get(w[3], []) if q == k and c <= w[0]]
                 c = max(cs) if cs else -1
-                again = any((h[0], h[1]) < (w[0], w[1]) and c >= h[0] for h in hits)
+                me = hits.index(w)
+                again = any(c >= h[0] for h in hits[:me])
             elif cfg.intro_count == "person":
                 again = any(h[0] < w[0] and person_of[h[3]] != person_of[w[3]] for h in hits)
             else:
                 again = any((h[0], h[1]) < (w[0], w[1]) for h in hits)
             end = w[0] + (INTRO_REST_LATER if again else INTRO_REST_FIRST)
-            if now < end:
+            if w[0] <= now < end:
                 until = max(until or 0, end)
         out[k] = ("plain", until) if until is not None else ("in",)
     return out

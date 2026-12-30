@@ -14,20 +14,30 @@ import time
 from dataclasses import replace
 
 import door as D
-from door import DAY, HOUR, TEXT
+from door import DAY, HOUR
+from door import TEXT as EXACTLY
 
+# The laws are about what a device answers at a moment from the ops it has then.
+TEXT = replace(EXACTLY, times="upto")
+
+FIRST = replace(TEXT, came="last", door_scope="person", intro_count="person", came_tie="strict",
+                shift="after", trickle=True, open_tie="position", same_ms="skip")
 READINGS = {
     "default": TEXT,
+    "my first readings (814ce468)": FIRST,
+    "same_ms=skip": replace(TEXT, same_ms="skip"),
+    "fg_words=public": replace(TEXT, fg_words="public"),
+    "came=last": replace(TEXT, came="last"),
+    "door_scope=person": replace(TEXT, door_scope="person"),
+    "intro_count=person": replace(TEXT, intro_count="person"),
+    "came_tie=strict": replace(TEXT, came_tie="strict"),
+    "shift=after": replace(TEXT, shift="after"),
+    "trickle": replace(TEXT, trickle=True),
+    "open_tie=position": replace(TEXT, open_tie="position"),
     "came=first": replace(TEXT, came="first"),
     "table=floor": replace(TEXT, table="floor"),
     "line=value_floor": replace(TEXT, line="value_floor"),
-    "times_first": replace(TEXT, halve_then_12="times_first"),
-    "door_scope=account": replace(TEXT, door_scope="account"),
-    "door_scope=all": replace(TEXT, door_scope="all"),
-    "chain=public": replace(TEXT, chain="public"),
-    "open_now=memory": replace(TEXT, open_now="memory"),
     "unblock_given=for_good": replace(TEXT, unblock_given="for_good"),
-    "intro_count=word": replace(TEXT, intro_count="word"),
 }
 
 
@@ -52,6 +62,9 @@ def history(rng):
             add(t + rng.randrange(HOUR), "came", a, rng.choice(keys))
         if rng.random() < 0.55:                       # blocked
             tb = t + rng.randrange(1, 20 * DAY)
+            prev = [o[0] for o in ops if o[2] == "block" and o[0] >= t]
+            if prev and rng.random() < 0.25:
+                tb = rng.choice(prev)                 # swept out in one go, at the same ms
             if persons and rng.random() < 0.4:
                 p = rng.choice(persons)               # This is Tom
             else:
@@ -151,6 +164,21 @@ def check(ops, rng, cfg, hit, stat):
                 if any(not D.closed_at_least(b[k], v) for k, v in base[now].items()):
                     hit("5 a word opened something")
                     break
+    # 9 (3017f557). the same word from a second of V's devices never opens anything
+    ws0 = [o for o in ops if o[2] == "word"]
+    if ws0:
+        w0 = rng.choice(ws0)
+        d = rng.choice((0, 1, 1000, HOUR, DAY, 20 * DAY))
+        again = [(w0[0] + d, n, "block", w0[3], f"P{n}"), (w0[0] + d, n + 1, "word", w0[3])]
+        bl = [o for o in ops if o[2] == "block" and o[3] == w0[3]]
+        if bl:
+            again[0] = (w0[0] + d, n, "block", w0[3], bl[0][4])
+        n += 2
+        for now in nows:
+            b = D.answer(ops + again, now, cfg)
+            if any(not D.closed_at_least(b[k], v) for k, v in base[now].items()):
+                hit("9 the same word from a second device opened something")
+                break
     # 6. taking a word back leaves nothing of it
     ws = [o for o in ops if o[2] == "word"]
     if ws:
@@ -162,16 +190,16 @@ def check(ops, rng, cfg, hit, stat):
             if now >= tb[0] and D.answer(ops + [tb], now, cfg) != D.answer(without, now, cfg):
                 hit("6 a word taken back left something")
                 break
-    # 9. Open now opens every public link; Let members, a group
+    # 10 (3017f557; 9 before). Open now opens every public link; Let members, a group
     t = rng.randrange(450 * DAY)
     b = D.answer(ops + [(t, n, "open_now")], t, cfg)
     if any(k[0] == "public" and v[0] == "wait" for k, v in b.items()):
-        hit("9 Open now left a door shut")
+        hit("10 Open now left a door shut")
     if any(k[0] == "public" and v[0] == "trickle" for k, v in b.items()):
-        hit("9 Open now: the door still remembers (trickle)")
+        hit("10 Open now: the door still remembers (trickle)")
     b = D.answer(ops + [(t, n + 1, "let_members", "G")], t, cfg)
     if b.get(("group", "G"), ("in",))[0] != "in":
-        hit("9 Let members left the group closed")
+        hit("10 Let members left the group closed")
 
 
 def main():

@@ -139,3 +139,37 @@ The two tables are equal.
    - `rule.py`'s reading: a year if somebody came by the friend after an earlier word.
    - Mine: a year if an earlier word on another person stands.
    - The text allows both. `rule.py`'s is the better one: the friend sent somebody again after being warned.
+
+## 6. Against 3017f557's "Exactly" (2026-12-30, later)
+
+My default readings are now what §3.1 and "Exactly" in §3.4 say. My first readings stay as fields of `Readings`.
+- **The word:** labels `hushpeer/v1/invite/key-tag` and `…/key-mask`; kinds 2 and 3 count as made up. The layout and byte order are as I had them. With the real labels, `word_vectors.py` gives new words. Orch reports that the product's four words of kind 0 and 1 equal them.
+- **The rule:**
+  - the last public arrival at or before the word, with `c ≥ t'`;
+  - words of one ms ordered by account, the earlier ones "before it";
+  - halving by whole 30 days first;
+  - an Open now only strictly after the word;
+  - the copies that any word's account came by, from the first such word on;
+  - a friend's year if that one came by them at or after an earlier word;
+  - a group open by a Let at or after the last word;
+  - no memory of the door.
+- **What I fixed on the way.** Two things in my model were wrong:
+  - **The moment asked.** "Exactly" answers a moment from the whole set ("whatever the times are"), and `rule.py`'s vectors ask about moments before some of the ops. My model had looked only at the ops up to the moment; that is now the reading `times="upto"`.
+  - **Bounds.** Under the whole set, a rest or a shut door may only count from its own word on, and an Open now only once it has come. Both bounds were missing; they are in now.
+
+**Results:**
+- **The laws** (`door_laws.py 10000 3`, at each moment from the ops up to it): all hold, including the new law 9 (the same word from a second device). The only exception is law 2 for a blocked friend's introductions, which orch has passed on.
+- **Against `rule.py`'s 300 vector histories** (`door_compare.py <rule.py> vectors`, the source of the product's `door.kat`): my answers equal its own at all 2 842 moments. The file my model writes is byte for byte `rule.py vectors`'s output with LF line ends; its SHA-256 is `290ace312518d24d3b469f1f97bbb169b91948437902ced4400e835f78d852c8`. I haven't opened `door.kat`, which is under `crates/`.
+
+**Still open to two programs in "Exactly":**
+1. **Which "word" friends, groups and public copies count.** "Exactly" defines a *word* as a block with "keeps coming back" *of an account that has come by a public copy at or before that time*. Its friend, group and public-copy rules then speak of "each word about somebody whom they sent", "a word about somebody who came by it" and "the first word on about somebody who has ever come by it". `rule.py` counts there any block with "keeps coming back".
+   - By the definition, a friend whose introduced pest never touched a public copy would never rest.
+   - In the vectors, that reading differs at 854 of 2 842 moments. The shortest case: account 1 comes by friend:1 and is worded, and friend:1 rests by `rule.py` but not by the definition.
+   - In the random histories it differs in 764 of 4 000.
+   - → Write "a word, or any block with 'this one keeps coming back'", or define the second one separately.
+2. **Moments before the ops.** "Whatever the times are" is said for given keys only. A public copy "from the first word on" and a friend's rest "from each word" have their own times. A group has none: `rule.py` answers "closed" also at a moment before the word. A device only ever asks about now, so only the vectors depend on it. → One sentence: "the answer at a moment comes from the whole set of ops".
+3. **Smaller points:**
+   - The order of two words of one account at one ms (two devices) isn't given. It can't change anything, since `w` only takes maxima.
+   - "Came by them at or after an earlier such word" doesn't say whether arrivals after the word itself count. `rule.py` takes the last arrival by that friend at or before the word.
+
+Taking words of the same ms as not "before it" (`same_ms=skip`), my strict `c > t'`, halving after the table, and per-person copies made no difference here, neither in 4 000 to 10 000 random histories nor in the vectors.

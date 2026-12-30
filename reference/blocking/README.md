@@ -16,4 +16,5 @@ python word_vectors.py
 python door_cases.py
 python door_laws.py 20000 2
 python door_compare.py <path of rule.py> 1500
+python door_compare.py <path of rule.py> vectors [out]   # rule.py's 300 vector histories, with my answers
 ```

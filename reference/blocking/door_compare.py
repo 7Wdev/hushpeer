@@ -2,6 +2,9 @@
 814ce468), over the same histories.
 
     python door_compare.py <path of rule.py> [histories [seed]]
+    python door_compare.py <path of rule.py> vectors [out_path]
+        rule.py's 300 vector histories (the source of the product's door.kat) with my answers, in
+        the same format, so that the two files can be compared line by line
 
 Histories are made the way rule.py makes its vectors (accounts that come once or twice by one of
 its keys, blocks, words, undos, Open now). They are translated to my ops:
@@ -116,7 +119,9 @@ def run(R, hists, cfg):
     for ops, nows in hists:
         ops_m = to_mine(ops)
         for now in nows:
-            a, b = mine_at(ops_m, now, keys, cfg), theirs_at(R, ops, now, keys)
+            # both are given the ops up to `now`, as a device has them then
+            a = mine_at(ops_m, now, keys, replace(cfg, times="upto"))
+            b = theirs_at(R, ops, now, keys)
             if a != b:
                 diffs.append((len(ops), ops, now, a, b))
                 break
@@ -152,5 +157,104 @@ def main():
             print(show(R, d[0]))
 
 
+
+
+# -- the 300 histories of rule.py's vectors() (the source of the product's door.kat) ------------------
+def parse_vectors(text):
+    """[(ops, [(now, letters)])] from the output of `rule.py vectors`."""
+    out, ops, at = [], None, None
+
+    def key(s):
+        if s == "all":
+            return None
+        a, b = s.split(":")
+        return (a, int(b))
+
+    for line in text.splitlines():
+        if line.startswith("#"):
+            continue
+        if not line.strip():
+            if ops is not None:
+                out.append((ops, at))
+            ops, at = [], []
+            continue
+        f = line.split()
+        if f[0] == "at":
+            at.append((int(f[1]), f[2]))
+        elif f[0] == "in":
+            ops.append(("in", int(f[1]), int(f[2]), key(f[3])))
+        elif f[0] in ("block", "word", "undo"):
+            ops.append((f[0], int(f[1]), int(f[2])))
+        elif f[0] == "open":
+            ops.append(("open", int(f[1]), key(f[2])))
+    if ops is not None:
+        out.append((ops, at))
+    return [h for h in out if h[0] or h[1]]
+
+
+def my_vectors(R, cfg=D.TEXT):
+    """rule.py's vectors(), with my answers in place of its own: the same lines, to diff."""
+    import contextlib
+    import io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        R.vectors()
+    text = buf.getvalue()
+    hists = parse_vectors(text)
+    keys = R.KEYS + [("given", 9), ("friend", 9)]
+    mine_lines, diffs, n = [], [], 0
+    blocks = text.split("\n\n")
+    head = [l for l in text.splitlines() if l.startswith("#")]
+    for ops, at in hists:
+        ops_m = to_mine(ops)
+        for now, theirs in at:
+            n += 1
+            a = mine_at(ops_m, now, keys, cfg)
+            if a != theirs:
+                diffs.append((ops, now, a, theirs))
+    # the same text with my letters
+    out, i = [], 0
+    for line in text.splitlines():
+        if line.startswith("at "):
+            f = line.split()
+            out.append(f"at {f[1]} {f[2]}")
+        else:
+            out.append(line)
+    hist_i, j = -1, 0
+    res = []
+    ops_cur = None
+    lines = text.splitlines()
+    k = 0
+    cur_ops = []
+    for line in lines:
+        if line.startswith("#"):
+            res.append(line)
+        elif not line.strip():
+            res.append(line)
+            cur_ops = []
+        elif line.startswith("at "):
+            f = line.split()
+            hops = parse_vectors("\n" + "\n".join(cur_ops) + "\n")[0][0]
+            res.append(f"at {f[1]} {mine_at(to_mine(hops), int(f[1]), keys, cfg)}")
+        else:
+            cur_ops.append(line)
+            res.append(line)
+    return n, diffs, "\n".join(res) + "\n"
+
+
+def main_vectors(path, out_path=None):
+    R = load(path)
+    n, diffs, text = my_vectors(R)
+    print(f"rule.py's vectors(): 300 histories, {n} moments; mine differ at {len(diffs)}")
+    for ops, now, a, b in diffs[:3]:
+        print(f"  at {now}: mine {a}, rule.py {b}; {sorted(ops, key=lambda o: o[1])}")
+    if out_path:
+        with open(out_path, "w", encoding="ascii", newline="\n") as fh:
+            fh.write(text)
+
+
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 2 and sys.argv[2] == "vectors":
+        main_vectors(sys.argv[1], sys.argv[3] if len(sys.argv) > 3 else None)
+    else:
+        main()

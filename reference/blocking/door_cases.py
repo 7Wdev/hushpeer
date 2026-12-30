@@ -65,8 +65,8 @@ def given_key_dead():
 
 @case
 def open_now():
-    """Open now ends the running times; the door still remembers (my reading), so strangers come
-    one by one."""
+    """Open now ends the running times. Under 814ce468's "the door remembers" (not in 3017f557's
+    "Exactly") strangers would still come one by one."""
     o = Ops()
     P = ("public", "p1")
     o.add(0, "came", "T0", P)
@@ -78,9 +78,11 @@ def open_now():
     assert D.answer(o.ops, 11 * HOUR)[P][0] == "wait"
     o.add(12 * HOUR, "open_now")
     a = D.answer(o.ops, 12 * HOUR + 1)
-    print("  after Open now:", a[P])
-    assert a[P][0] == "trickle"
-    b = D.answer(o.ops, 12 * HOUR + 1, D.Readings(open_now="memory"))
+    assert a[P] == ("in",)                       # "Exactly": no memory
+    m = D.answer(o.ops, 12 * HOUR + 1, D.Readings(trickle=True))
+    print("  after Open now, with the memory of 814ce468's text:", m[P])
+    assert m[P][0] == "trickle"
+    b = D.answer(o.ops, 12 * HOUR + 1, D.Readings(trickle=True, open_now="memory"))
     assert b[P] == ("in",)
 
 
