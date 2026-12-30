@@ -632,3 +632,74 @@ fn a_newer_manifest_that_comes_later_in_a_read_replaces_the_first() {
     assert!(!p.m.live().beacon.reader.busy(&ek) && p.m.live().beacon.again.is_empty());
     assert_eq!(manifest(&mut p.m, &ek).unwrap().version, last);
 }
+
+/// The user writes to a contact right after the restore's read has missed it: it is read at once, and again
+/// after 10 s and 30 s, before all others, over a restart too. Once it is found it gets the message.
+#[test]
+fn a_message_to_a_contact_that_was_not_found_has_it_looked_for_at_once() {
+    let (mut p, _, t) = posting("bc-needed", 701);
+    let mk = p.m.key();
+    let mut net = Net::default();
+    let t = net.at(&p.clock, t.next_multiple_of(ms(PRESENCE_EPOCH)));
+    net.join(M, &mut p.m, t);
+    net.join(E, &mut p.e, t);
+    p.unlink(7);
+    let live = p.e.live();
+    // as after a restore: M is a contact, and no manifest and no session is here
+    let mut order = strangers(live, 40);
+    order.push(mk.0);
+    live.store.conn().execute("DELETE FROM manifest WHERE account_id = ?1", [&mk.0[..]]).unwrap();
+    live.store.conn().execute("DELETE FROM prekey WHERE account_id = ?1", [&mk.0[..]]).unwrap();
+    crate::engine::forget_account(&live.store, &mut live.dev, &mk.0);
+    p.e.e.refresh_contacts();
+    let live = p.e.live();
+    assert!(!live.dev.known.iter().any(|k| k.account == mk.0));
+    net.lost = live.contact_request(&mk.0, t).unwrap().keys.iter().map(|k| k.lookup).collect();
+    live.beacon.restored(order.iter().copied());
+    net.looked.clear();
+    let step = |net: &mut Net, p: &mut Pair, t: u64| {
+        net.at(&p.clock, t);
+        net.step(E, &mut p.e, t);
+        whom(net, p.e.live(), &order, t)
+    };
+    let t = t + LOOK_MS;
+    assert_eq!(step(&mut net, &mut p, t).len(), 41, "each once, and nobody is found");
+    // a second later
+    let t = net.at(&p.clock, t + 1_000);
+    write(&mut p.e, &mk.0, "are you there?");
+    assert_eq!(step(&mut net, &mut p, t), [mk.0], "at once");
+    assert_eq!(step(&mut net, &mut p, t + 10_000).first(), Some(&mk.0), "after 10 s, the first of all");
+    assert!(manifest(&mut p.e, &mk.0).is_none(), "control: lost each time");
+    // a restart
+    p.e.e.live = None;
+    p.e.e.open_existing().unwrap();
+    let at = net.at(&p.clock, t + 11_000);
+    net.join(E, &mut p.e, at);
+    assert!(whom(&mut net, p.e.live(), &order, at).contains(&mk.0), "the message still waits");
+    net.lost.clear();
+    assert!(step(&mut net, &mut p, at + 10_000).contains(&mk.0));
+    assert_eq!(devices(&manifest(&mut p.e, &mk.0).unwrap()), [mk.1]);
+    assert_eq!(addressed(&mut p.e, &mk.0), BTreeSet::from([mk.1]), "and what was written goes to it");
+    assert!(!p.e.live().beacon.again.contains_key(&mk.0));
+}
+
+/// A message that waits has its contact read ever more rarely, down to once a day, also on a metered
+/// network, and never more rarely than one for whom nothing waits.
+#[test]
+fn a_message_that_waits_long_has_its_contact_read_now_and_then() {
+    let mut b = State::default();
+    let a = [7; 32];
+    let mut now = 1_000;
+    b.needed(&a, now);
+    let mut gaps = Vec::new();
+    for _ in 0..12 {
+        let at = (now..).step_by(10_000).find(|t| b.next_read(*t, true).is_some()).unwrap();
+        gaps.push((at - now) / 1_000);
+        now = at;
+        b.missed(a, now);
+    }
+    assert_eq!(gaps, [0, 10, 30, 120, 300, 900, 3_600, 7_200, 14_400, 28_800, 86_400, 86_400]);
+    // the user writes again
+    b.needed(&a, now + 1);
+    assert_eq!(b.next_read(now + 1, true), Some((a, true)));
+}

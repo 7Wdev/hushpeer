@@ -57,6 +57,9 @@ const AGAIN_LATER_MS: [u64; 7] = [5 * 60_000, 15 * 60_000, HOUR_MS, 2 * HOUR_MS,
 /// begin with the short ones each time.
 const AGAIN_AT_START: usize = 2;
 const HOUR_MS: u64 = 60 * 60_000;
+/// A contact without a manifest for whom a message of the user's waits is read at once, and then again
+/// after each of these, the last one for good.
+const NEEDED_MS: [u64; 10] = [10_000, 30_000, 2 * 60_000, 5 * 60_000, 15 * 60_000, HOUR_MS, 2 * HOUR_MS, 4 * HOUR_MS, 8 * HOUR_MS, 24 * HOUR_MS];
 
 const fn ms(d: core::time::Duration) -> u64 {
     d.as_millis() as u64
@@ -110,6 +113,8 @@ struct Again {
     opened: bool,
     /// The read under way is the one that was due.
     turn: bool,
+    /// A message of the user's waits for it: how many of [`NEEDED_MS`] it has waited since the newest.
+    needed: Option<usize>,
 }
 
 struct Noted {
@@ -255,7 +260,7 @@ impl State {
         let pull = self.in_pull(now);
         let place = self.places.get(&account).copied().unwrap_or(usize::MAX);
         let first = !self.again.contains_key(&account);
-        let a = self.again.entry(account).or_insert(Again { place, read_ms: now, due: now, later: 0, opened: false, turn: true });
+        let a = self.again.entry(account).or_insert(Again { place, read_ms: now, due: now, later: 0, opened: false, turn: true, needed: None });
         a.read_ms = now;
         if !std::mem::take(&mut a.turn) && a.due > now {
             return;
@@ -268,20 +273,41 @@ impl State {
             AGAIN_LATER_MS[a.later.min(AGAIN_LATER_MS.len() - 1)]
         };
         a.later = if pull { 0 } else { a.later + 1 };
+        // what waits for a message is read as often as any other at least
+        let wait = match a.needed.as_mut() {
+            Some(n) => {
+                let w = NEEDED_MS[(*n).min(NEEDED_MS.len() - 1)];
+                *n += 1;
+                w.min(wait)
+            }
+            None => wait,
+        };
         a.due = now.saturating_add(wait);
     }
 
-    /// Whose beacon is read next. Of those that were not found and are due again, the most active ones
-    /// (`REINTRO_PARALLEL`, as on a metered network) go before everybody, since the user is most likely to
-    /// write to them; the others after those that were not read yet. In the backup's order both. Whether
-    /// it is read only because it was not found.
+    /// The user wrote to contact `account`, of which no device is known here: the message goes nowhere until
+    /// its manifest is. So it is read at once, whatever its last read was. `BEACON_ACK_WAIT` is for contacts
+    /// whose devices are known and don't acknowledge.
+    pub(super) fn needed(&mut self, account: &[u8; 32], now: u64) {
+        let place = self.places.get(account).copied().unwrap_or(usize::MAX);
+        let a = self.again.entry(*account).or_insert(Again { place, read_ms: 0, due: now, later: 0, opened: false, turn: false, needed: None });
+        (a.needed, a.due) = (Some(0), now);
+        // this read takes the place of the pull's
+        self.queue.retain(|a| a != account);
+        self.later.retain(|a| a != account);
+    }
+
+    /// Whose beacon is read next: first those for whom a message waits. Of those that were not found and are
+    /// due again, the most active ones (`REINTRO_PARALLEL`, as on a metered network) go before everybody,
+    /// since the user is most likely to write to them; the others after those that were not read yet. In the
+    /// backup's order both. Whether it is read only because it was not found.
     fn next_read(&mut self, now: u64, metered: bool) -> Option<([u8; 32], bool)> {
         // a clock that was set back must not keep one for good
         let most = AGAIN_LATER_MS[AGAIN_LATER_MS.len() - 1];
-        let due = self.again.iter().filter(|(a, x)| (now >= x.due || x.due - now > most) && (!metered || x.opened || x.place < REINTRO_PARALLEL) && !self.reader.busy(a));
-        let first = due.min_by_key(|(_, x)| x.place).map(|(a, x)| (*a, x.place));
+        let due = self.again.iter().filter(|(a, x)| (now >= x.due || x.due - now > most) && (!metered || x.opened || x.needed.is_some() || x.place < REINTRO_PARALLEL) && !self.reader.busy(a));
+        let first = due.min_by_key(|(_, x)| (x.needed.is_none(), x.place)).map(|(a, x)| (*a, x.needed.is_some() || x.place < REINTRO_PARALLEL));
         let next = match first {
-            Some((a, place)) if place < REINTRO_PARALLEL => (a, true),
+            Some((a, true)) => (a, true),
             _ => self.queue.pop_front().map(|a| (a, false)).or(first.map(|(a, _)| (a, true)))?,
         };
         if let (a, true) = next
@@ -381,12 +407,23 @@ impl Live {
         self.pull_contacts(rows.iter().filter(|(_, t)| t.is_none()).map(|(a, _)| *a), metered, now);
         // the pull is taken up again only if it was not through
         let (wait, later) = if self.beacon.in_pull(now) { (AGAIN_MS, 0) } else { (AGAIN_LATER_MS[AGAIN_AT_START], AGAIN_AT_START + 1) };
+        let waits = self.written_to();
         for (place, (a, read)) in rows.into_iter().enumerate() {
             self.beacon.places.insert(a, place);
-            if let Some(read_ms) = read {
-                self.beacon.again.insert(a, Again { place, read_ms, due: read_ms.saturating_add(wait), later, opened: false, turn: false });
+            if waits.contains(&conv_of(&a)) {
+                self.beacon.needed(&a, now);
+            } else if let Some(read_ms) = read {
+                self.beacon.again.insert(a, Again { place, read_ms, due: read_ms.saturating_add(wait), later, opened: false, turn: false, needed: None });
             }
         }
+    }
+
+    /// The conversations with a message of the user's that nobody has acknowledged.
+    fn written_to(&self) -> BTreeSet<[u8; 16]> {
+        let kinds: Vec<String> = (0..=u8::MAX).filter(|c| hp_session::device::peer_may_send(*c)).map(|c| c.to_string()).collect();
+        let sql = format!("SELECT DISTINCT conv_id FROM message WHERE sender_account_id = ?1 AND acked = 0 AND delivery < 2 AND deleted = 0 AND content_type IN ({})", kinds.join(", "));
+        let rows: Vec<Vec<u8>> = self.store.conn().prepare(&sql).and_then(|mut st| st.query_map([&self.account.account_id[..]], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
+        rows.iter().filter_map(|c| c.as_slice().try_into().ok()).collect()
     }
 
     /// The manifest version and the last object held of `account`.
