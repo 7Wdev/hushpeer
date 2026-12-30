@@ -9195,6 +9195,42 @@ mod binding_step_tests {
         live.dirty = true;
     }
 
+    /// M5a §5.3: what is written to a contact who is off, built and stamped, goes with a block.
+    #[test]
+    #[ignore = "an open fault: docs/reports/spec-audit.md, 6"]
+    fn a_block_drops_what_waits_for_the_blocked_contact() {
+        const TAG: [u8; 8] = [0xBB; 8];
+        let mut w = world("block-waiting", 970);
+        let own = w.o.e.account_id;
+        let c = ContentObject { ctype: ctype::TEXT, sent_ms: T0, parents: vec![], payload: b"only for you".to_vec() };
+        let evs = w.o.dev_e.send_content(&B, &c, T0, &mut w.o.rng).unwrap();
+        let rows = super::out_rows(&B, &own, &evs).0;
+        hp_session::store::commit_rows(&mut w.o.store_e, &mut w.o.dev_e, &rows, T0, &mut w.o.rng, |_| Ok(())).unwrap();
+        let q: Vec<(i64, Vec<u8>)> = w.o.store_e.conn().prepare("SELECT out_id, envelope FROM outbox WHERE to_account = ?1").unwrap().query_map([&B[..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().flatten().collect();
+        for (row, env) in q {
+            let b = crate::outbound::build(&env.try_into().unwrap(), TAG, &crate::outbound::any_cover(), None, NOW + 86_400_000, POSTAGE_BITS_MSG, 3, &mut w.o.rng).unwrap();
+            w.o.store_e.conn().execute("UPDATE outbox SET bundle = ?1, bundle_id = ?2 WHERE out_id = ?3", params![b.encode().to_vec(), &b.bundle_id()[..], row]).unwrap();
+        }
+        let vault = std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1)));
+        let (mut eng, rt, _mer, _) = start(&w.o.dirs[0], Box::new(vault), NOW, 3);
+        eng.refresh_contacts();
+        eng.tick(NOW);
+        eng.live.as_mut().unwrap().dirty = true;
+        eng.commit_and_release();
+        // the rows for B, and whether the router looks for a way for the bundle
+        let waits = |eng: &Engine| {
+            let live = eng.live.as_ref().unwrap();
+            (outbox(&live.store).into_iter().filter(|r| r.1.as_deref() == Some(&B[..])).count(), live.router.own_unlinked_tags().contains(&TAG))
+        };
+        assert_eq!(waits(&eng), (1, true), "control: the message waits");
+        eng.input(EngineInput::Command(2, Command::Block { conv: ConvId(conv_of(&B)) }));
+        eng.commit_and_release();
+        assert!(account::blocked(&eng.live.as_ref().unwrap().store, &B).unwrap());
+        let after = waits(&eng);
+        end(w, eng, rt);
+        assert_eq!(after, (0, false), "it still goes to the blocked contact");
+    }
+
     /// The link bindings E sent that B had not read yet.
     fn at_b(w: &mut World, eng: &mut Engine) -> Vec<Vec<u8>> {
         // a second step commits what the first one's bindings queued
