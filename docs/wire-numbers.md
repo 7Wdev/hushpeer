@@ -16,6 +16,8 @@
 | **Backup sections** | `backup.rs` | 1 to 9 | – | 11 to 15 | 10, 16 to 19 |
 | **Device link, state records** | `devlink.rs` | 1 to 23, 0xFF | – | 24 to 31 | 32 to 47 |
 | **Device link, history records** | `devlink.rs` | 1 to 5 | – | – | 6 to 9 |
+| **Cover kinds** (M1b §6.7) | `hp-crypto` `cover.rs` `CoverKind` | 1 to 5 | – | 8, 9 | 6, 7 |
+| **Associated data, second byte** (objects sealed under the suite) | `beacon.rs` `*_AD_TYPE` | 0x10, 0x11 | – | 0x13 to 0x15 | 0x12 |
 | **Link channels** | `net.rs`, `devlink.rs`, `reintro.rs`, `pair.rs` | 0x02 to 0x05 | – | – | 0x06 |
 
 **Versions.** Each milestone raises what it changes, once. Whoever comes to `main` second moves up by one.
