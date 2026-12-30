@@ -728,6 +728,7 @@ The test is `hp-node` `two_nodes::a_paused_relay_carries_only_its_own_traffic`; 
 - **Re-link after a simultaneous restart.** A contact's previous presence record (dead `node_key` and port) is often what the first lookup returns. Three changes:
   - lookups follow `PRESENCE_LOOKUP_RETRY` while unlinked, whatever they found (the counter resets on a link);
   - a record with a new `node_key` restarts the race;
+  - a record whose first anchor is another one than before, or the first at all, sends the punch request there at once, and the request for a circuit after `RELAY_GRACE` *(2026-12-30: until then both waited for the race's next round, up to a minute)*;
   - a failed dial brings the next lookup forward.
   - PC re-link: 8.2 / 16.2 / 12.2 s (it was 34–39 s).
 - **Other fixes:**
