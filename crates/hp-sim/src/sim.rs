@@ -214,14 +214,13 @@ pub struct Metrics {
     pub m9: M9,
 }
 
-/// Under measurement (orch, issue #1, 8205451265): how `hops_left` counts down from its start value.
-/// Today whoever hands a bundle on takes one off, so its author sends 31 and nobody else does.
+/// Measured for orch (issue #1, 8205451265): how `hops_left` counts down from its start value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FirstHop {
-    /// Production: one off at every hand-over.
+    /// Until 2026-12-30: one off at every hand-over, so the author sends 31 and nobody else does.
     Counts,
     /// The author sends the start value. Whoever else hands on a bundle that still has it takes one
-    /// off in one case of so many.
+    /// off in one case of so many. Production since 2026-12-30, 1 in 16.
     Relays(u8),
     /// The same for the author too, as for any other holder.
     All(u8),
@@ -230,7 +229,7 @@ pub enum FirstHop {
 /// The rules compared in one run: how the first step down goes, and from how many values the author
 /// draws its start.
 pub const HOP_RULES: [(&str, FirstHop, u8); 10] = [
-    ("today", FirstHop::Counts, 1),
+    ("one off each time", FirstHop::Counts, 1),
     ("relays 1 in 4", FirstHop::Relays(4), 1),
     ("relays 1 in 8", FirstHop::Relays(8), 1),
     ("relays 1 in 16", FirstHop::Relays(16), 1),
