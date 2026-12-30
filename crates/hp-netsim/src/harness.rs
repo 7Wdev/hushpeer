@@ -61,6 +61,14 @@ impl SimNode {
     }
 }
 
+/// The `node_key` of the node at `at`, as host `from` sees it when it connects.
+pub async fn node_key_at(world: &World, from: HostId, at: std::net::SocketAddrV4) -> Option<hp_link::NodeId> {
+    let id = hp_link::NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut hp_link::rng::OsRng).ok()?;
+    let quic = hp_link::QuicNode::with_socket(id, world.bind(from, NODE_PORT), hp_link::tls::provider()).ok()?;
+    let link = quic.connect(std::net::SocketAddr::V4(at)).await.ok()?;
+    Some(*link.peer())
+}
+
 /// The engine's routing of link events, for the simulator.
 pub fn pump(mut rx: UnboundedReceiver<LinkEvent>, net: NetHandle) -> UnboundedReceiver<LinkEvent> {
     let (tx, out) = mpsc::unbounded_channel();

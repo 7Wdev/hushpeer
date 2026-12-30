@@ -103,6 +103,53 @@ The base rate is the share of the bundles a mailbox receives that came first-han
 - **The base rate itself is higher than on Dec 23.** More bundles reach a mailbox straight from their sender. Which change since then does it wasn't looked for.
 - **The gap of Q-6d-1 is closed:** a mailbox's tag was in its filter at every one of 3 826, 3 609 and 3 722 chances to hand it a bundle. On Dec 23 it was missing at 6.7 %.
 
+## M10: how fast a restore is
+
+**On the PC with nobody online clock 1 is met, one run for each engine.** The phones' rates and the runs with half and all online are still to come, and three runs of each.
+
+| Run of 2026-12-29 | Engine | Backup there | Keys of the first 32 (≤ 2 min ⚑) | Keys of all 1 251 (≤ 10 min ⚑) | Last of 1 250 notices stamped (no target) |
+|---|---|---|---|---|---|
+| `pc`, none online, 22:52 to 23:00 | **train 4, 0f2e5d8d** | 2.4 s | **8.0 s** | **62.8 s** | 104.9 s |
+| `pc`, none online, 22:26 to 22:35 | `main`, 2b91d65c | 2.2 s | 8.2 s | 61.2 s | 103.6 s |
+
+- All seven checks of the setup were met in each. 19 to 22 GB of memory were free, and nothing else was built or measured beside them. The CPU was 21 to 22 % busy in the mean of the whole test.
+- With one run each, the difference between the engines says nothing.
+- The ten whole contacts came back one after the other from about 105 s on. On train 4 each one's message was at the restored device 2.2 to 7.0 s after its return, and 15.3 s in one case; the restored device's was at it after 0.7 to 1.6 s. On `main`: 2.3 to 13.5 s, and 1.5 to 1.6 s.
+- Nobody was online in this run, so it says nothing of a contact that writes while the keys are still being fetched.
+
+    cargo test --release -p hp-netsim --test app -- --ignored --test-threads=1 --nocapture m10_restore_speed
+
+**The setup** (`hp-netsim`, `tests/app/restore_speed.rs`)
+- A has a full backup: 1 250 contacts and its mailbox R. 1 300 don't fit into the 512 KiB (spec §6.1).
+- 1 240 of the contacts are data: real manifests, prekey records, key sets, objects and beacons, 1.5 devices each. 155 nodes give their objects and have their tags at relays, but answer nothing. Ten are whole engines at the places 1, 8, 16, 24, 31, 208, 416, 625, 1 000 and 1 249 of the backup's order.
+- **A excludes the ten whole contacts as mailboxes.** So the restore finds its backup at one mailbox that is certain to be there, and that strangers can reach. A restore whose mailboxes are all behind NATs finds none (gap 1).
+- Before the clock starts, seven checks have to be met: the tags at two relays each, the objects' pieces given, the beacons in the DHT, A's contacts, R as the mailbox, the whole backup there in its order, and A at each whole contact.
+
+**What to know when reading the numbers**
+- **Clock 1** is the owner's target of 2026-12-29: every contact *can* write to the restored device and the other way round, within 10 min for all and 2 min for the 32 most active. A miss is a miss.
+- **Writing to all at once** and the first message to one contact without a link have no pass mark. Such a message costs 22 stamps for each of the contact's devices: 19 fragments of the setup, the text, and 2 for the new key set.
+- **"None online" is clock 2's worst case:** every contact needs a notice. With half or all online, a handshake would reach half or all of them. The data contacts answer none, so more notices are stamped in those runs than in reality.
+- **Up to 5 s of every restore** pass before the first beacon is read (`LOOK_MS`).
+- **The simulated network** has no loss, and its DHT answers at once.
+- **A device restored from its words has no past anchors** (`past_anchor`, train 4). Runs on code from before that table are marked.
+
+**The rates: what is measured, what is modelled**
+
+| Profile | Minting, M tries/s | The rest of the engine | Source |
+|---|---|---|---|
+| `pc` | this machine's | this machine's | measured in the run |
+| `s24` | 60.6 on 4 threads, 705 on the GPU | 1.16 times slower | §6.3's table; `docs/spikes/gpu-mint.md`, the lower end; M4 §15.14 |
+| `s24-cpu` | 60.6 on 4 threads | 1.16 times slower | as above |
+| `2018-fast` | 22.4 | 15.9 times slower | `old-phones-2018.tsv`, row `sc9832e` |
+| `2018-slow` | 10.9 | 15.9 times slower | the same row |
+
+- Only `pc` is a measurement. The others are the same run slowed down by these factors (`SimCpu`). The 2018 rows are estimates from published specifications: no such phone was measured.
+
+**The small runs** (44 contacts, 3 of them whole, this PC, 2026-12-29) found two faults:
+- *The order (cured in train 4).* A contact's message took 11.5 s in one traced run and 33.7 s in another. It lay behind the contact's own old manifests and prekey records, on a link that was not bound. Now what the user wrote is built first. That doesn't end it: in a run on train 4 one message took 17.8 s. The link was not bound, so it gives 8 bundles a second, and every second one is carried for others: 76 own bundles were down to 56 five seconds later. And the router puts its own bundles for a link in a new order whenever that link's plan is made again (`build_plan`: class, priority, the stamp's bits, expiry, then drawn). So the message can come to stand anywhere among them, up to some 19 s back. The rate is from the trace, the order from the code; the trace doesn't show the message's own place.
+- *The binding (open, train 5).* Most links of a push stay unbound. A first cure was taken out again: the contact bound its end seconds before the restored device did, and offered what was refused again and again. The restored device refused 1 235 to 19 330 bundles in the first 20 s, against about 20 on `main` and 14 on train 4 without it.
+- A contact that was off had its message at the restored device 27 to 31 s after the phrase, its time off included.
+
 ## Checks on this branch
 
 - The branch changes one test file, this report and HANDOFF. No product code, wire format, constant or check.
