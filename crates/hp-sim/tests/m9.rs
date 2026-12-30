@@ -23,6 +23,20 @@ fn m9_counters_are_consistent_on_a_short_run() {
     // jitter (up to `MBOX_EXPIRY_JITTER`, 6 h) took it past the 6 h window
     assert!(m.fresh_expiry.0 > m.receipts / 2, "most young bundles look fresh: {:?} of {}", m.fresh_expiry, m.receipts);
     assert!(m.q_pairs_got_later <= m.q_pairs && m.q_pairs_undelivered <= m.q_pairs);
+    // HLD §9.1: the header's hop count doesn't name the author. It always sends the start value, and most
+    // of what a relay hands on shows the same
+    let start = hp_wire::consts::BUNDLE_HOPS_INITIAL;
+    let top = |cells: &std::collections::BTreeMap<(u8, u8), (u64, u64)>| cells.iter().filter(|(k, _)| k.0 == start).fold((0, 0), |a, (_, c)| (a.0 + c.0, a.1 + c.1));
+    for cells in [&m.head_mailbox, &m.head_any] {
+        let (n, ok) = cells.values().fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1));
+        let t = top(cells);
+        assert!(ok > 0 && t.1 == ok, "the author sent another value: {} of {ok}", t.1);
+        assert!(t.0 * 10 > n * 7, "{} of {n} show the start", t.0);
+    }
+    // worked out beside the run, counting each time would name it for certain
+    let old: Vec<_> = m.rules_any.iter().filter(|(k, _)| **k == (0, start - 1)).map(|(_, c)| *c).collect();
+    assert!(old.len() == 1 && old[0].0 == old[0].1, "control: {old:?}");
+    assert!(m.rules_used.iter().all(|u| *u < 32), "no rule stops a copy, so none changes the run: {:?}", m.rules_used);
 }
 
 #[test]

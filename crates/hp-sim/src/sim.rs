@@ -214,7 +214,98 @@ pub struct Metrics {
     pub m9: M9,
 }
 
+/// Measured for orch (issue #1, 8205451265): how `hops_left` counts down from its start value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstHop {
+    /// Until 2026-12-30: one off at every hand-over, so the author sends 31 and nobody else does.
+    Counts,
+    /// The author sends the start value. Whoever else hands on a bundle that still has it takes one
+    /// off in one case of so many. Production since 2026-12-30, 1 in 16.
+    Relays(u8),
+    /// The same for the author too, as for any other holder.
+    All(u8),
+}
+
+/// The rules compared in one run: how the first step down goes, and from how many values the author
+/// draws its start.
+pub const HOP_RULES: [(&str, FirstHop, u8); 10] = [
+    ("one off each time", FirstHop::Counts, 1),
+    ("relays 1 in 4", FirstHop::Relays(4), 1),
+    ("relays 1 in 8", FirstHop::Relays(8), 1),
+    ("relays 1 in 16", FirstHop::Relays(16), 1),
+    ("author too, 1 in 4", FirstHop::All(4), 1),
+    ("author too, 1 in 8", FirstHop::All(8), 1),
+    ("author too, 1 in 16", FirstHop::All(16), 1),
+    ("start drawn from 8", FirstHop::Counts, 8),
+    ("start drawn from 16", FirstHop::Counts, 16),
+    ("start drawn from 16, seen by all", FirstHop::All(8), 16),
+];
+
 impl M9 {
+    /// For each rule the best guesser by `hops_left`.
+    pub fn rule_lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (who, cells) in [("chosen mailboxes", &self.rules_mailbox), ("any other device", &self.rules_any)] {
+            out.push(format!("  what hops_left says at {who}:"));
+            for (v, (name, ..)) in HOP_RULES.iter().enumerate() {
+                let m: BTreeMap<u8, (u64, u64)> = cells.iter().filter(|(k, _)| k.0 == v).map(|(k, c)| (k.1, *c)).collect();
+                let (n, ok) = m.values().fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1));
+                let base = 100.0 * ok as f64 / n as f64;
+                let best: Vec<String> = [10, 50, 90].iter().map(|r| {
+                    let (_, g, hit) = Self::best(&m, *r);
+                    format!("{:6.2} % ({:.2}x) at {:>5.1} %", 100.0 * hit as f64 / g as f64, 100.0 * hit as f64 / g as f64 / base, 100.0 * hit as f64 / ok as f64)
+                }).collect();
+                let cells: Vec<String> = m.iter().rev().take(5).map(|(k, c)| format!("{k}: {}/{}", c.1, c.0)).collect();
+                out.push(format!("    {name:<34} base {base:5.2} %; precision, times the base, at recall: {}; at most {} off; {}", best.join(", "), self.rules_used[v], cells.join("  ")));
+            }
+        }
+        out
+    }
+    /// The guesser that names the peer for the values which say the most, in their order, until it has
+    /// found at least `recall_pct` of the first-hand receipts: (the values, guesses, correct).
+    pub fn best(cells: &BTreeMap<u8, (u64, u64)>, recall_pct: u64) -> (Vec<u8>, u64, u64) {
+        let all: u64 = cells.values().map(|c| c.1).sum();
+        let mut v: Vec<(u8, u64, u64)> = cells.iter().map(|(k, c)| (*k, c.0, c.1)).collect();
+        v.sort_by(|a, b| (b.2 * a.1).cmp(&(a.2 * b.1)).then(a.0.cmp(&b.0)));
+        let (mut k, mut n, mut ok) = (Vec::new(), 0, 0);
+        for c in v {
+            if ok * 100 >= all * recall_pct && !k.is_empty() {
+                break;
+            }
+            k.push(c.0);
+            n += c.1;
+            ok += c.2;
+        }
+        (k, n, ok)
+    }
+
+    /// The lines on what the header says (orch, issue #1, 8205451265).
+    pub fn head_lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (who, cells) in [("chosen mailboxes", &self.head_mailbox), ("chosen mailboxes, fresh expiry", &self.head_fresh), ("any other device", &self.head_any)] {
+            let (n, ok) = cells.values().fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1));
+            out.push(format!("  {who}: receipts {n}, first-hand {ok}, base rate {:.2} %", 100.0 * ok as f64 / n as f64));
+            let by = |f: fn(&(u8, u8)) -> u8| {
+                let mut m: BTreeMap<u8, (u64, u64)> = BTreeMap::new();
+                for (k, c) in cells {
+                    let e = m.entry(f(k)).or_default();
+                    e.0 += c.0;
+                    e.1 += c.1;
+                }
+                m
+            };
+            for (what, m) in [("hops_left", by(|k| k.0)), ("copies", by(|k| k.1))] {
+                for recall in [10, 50, 90] {
+                    let (k, g, hit) = Self::best(&m, recall);
+                    out.push(format!("    {what:<9} at least {recall:>2} % found: precision {:>6.2} %, recall {:>5.1} %, guesses {g:>7}, values {k:?}", 100.0 * hit as f64 / g as f64, 100.0 * hit as f64 / ok as f64));
+                }
+                let cells: Vec<String> = m.iter().rev().take(8).map(|(k, c)| format!("{k}: {}/{}", c.1, c.0)).collect();
+                out.push(format!("    {what:<9} first-hand/receipts by value: {}", cells.join("  ")));
+            }
+        }
+        out
+    }
+
     /// The report's lines (precision of each guesser, the base rate, the Q-6d-1 counts).
     pub fn lines(&self) -> Vec<String> {
         let pct = |a: u64, b: u64| if b == 0 { f64::NAN } else { 100.0 * a as f64 / b as f64 };
@@ -271,6 +362,19 @@ pub struct M9 {
     pub q_pairs: u64,
     pub q_pairs_got_later: u64,
     pub q_pairs_undelivered: u64,
+    /// What the header's `hops_left` and `copies` say: for each pair of values, (receipts, first-hand).
+    /// At the chosen mailboxes, and at every other device that isn't the recipient's (each once for
+    /// each bundle, when it first gets it).
+    pub head_mailbox: BTreeMap<(u8, u8), (u64, u64)>,
+    pub head_any: BTreeMap<(u8, u8), (u64, u64)>,
+    /// What `hops_left` would say under each rule of [`HOP_RULES`], at the chosen mailboxes and at any
+    /// other device. The rules change nothing else in a run, as long as no copy comes to 0 hops
+    /// (`rules_used`: the most that one was below 32), so one run answers for all.
+    pub rules_mailbox: BTreeMap<(usize, u8), (u64, u64)>,
+    pub rules_any: BTreeMap<(usize, u8), (u64, u64)>,
+    pub rules_used: [u8; HOP_RULES.len()],
+    /// At the chosen mailboxes, `hops_left` of those with an expiry within 6 h of the maximum.
+    pub head_fresh: BTreeMap<(u8, u8), (u64, u64)>,
 }
 
 impl Metrics {
@@ -431,6 +535,9 @@ pub struct Sim {
     m9_pairs: HashSet<(usize, usize)>,
     /// M9: the case each message bundle was last sent by on each link.
     m9_case: HashMap<([u8; 16], LinkId), Case>,
+    /// `hops_left` of each node's copy under each of [`HOP_RULES`], and of a copy under way.
+    rule_hops: HashMap<(usize, [u8; 16]), [u8; HOP_RULES.len()]>,
+    rule_sent: HashMap<([u8; 16], LinkId), [u8; HOP_RULES.len()]>,
 }
 
 fn now_of(true_ms: u64, off: i64) -> u64 {
@@ -547,7 +654,7 @@ impl Sim {
             t
         });
         let msgs = setup.msgs.len();
-        Self { cfg, trace, setup, nodes, ident, msg_of: HashMap::new(), msg_bundle_tags: HashMap::new(), delivered: vec![None; msgs], links: BTreeMap::new(), metrics: Metrics { msgs, ..Default::default() }, tap, gossip_seen: HashMap::new(), got_at: HashMap::new(), came_from: HashMap::new(), last_met: vec![0; n * n], step: 0, board: HashMap::new(), sym_rng: rng_for(0, "symbols"), m9_link_rx: HashMap::new(), m9_epoch: vec![0; msgs], m9_expiry: HashMap::new(), m9_pairs: HashSet::new(), m9_case: HashMap::new() }
+        Self { cfg, trace, setup, nodes, ident, msg_of: HashMap::new(), msg_bundle_tags: HashMap::new(), delivered: vec![None; msgs], links: BTreeMap::new(), metrics: Metrics { msgs, ..Default::default() }, tap, gossip_seen: HashMap::new(), got_at: HashMap::new(), came_from: HashMap::new(), last_met: vec![0; n * n], step: 0, board: HashMap::new(), sym_rng: rng_for(0, "symbols"), m9_link_rx: HashMap::new(), m9_epoch: vec![0; msgs], m9_expiry: HashMap::new(), m9_pairs: HashSet::new(), m9_case: HashMap::new(), rule_hops: HashMap::new(), rule_sent: HashMap::new() }
     }
 
     fn node_now(&self, i: usize, true_ms: u64) -> u64 {
@@ -691,6 +798,34 @@ impl Sim {
                     && let Some((_, l)) = link
                 {
                     self.m9_case.insert((bundle_id, l), case);
+                    if let Some(&j) = self.msg_of.get(&bundle_id) {
+                        let author = self.setup.msgs[j].src == i;
+                        let mut h = match self.rule_hops.get(&(i, bundle_id)) {
+                            Some(h) => *h,
+                            // the author's own: its start, one draw for each rule
+                            None => std::array::from_fn(|v| {
+                                let d = hp_crypto::hash(&[&bundle_id[..], b"start", &[v as u8]].concat());
+                                32 - d[0] % HOP_RULES[v].2
+                            }),
+                        };
+                        self.rule_hops.insert((i, bundle_id), h);
+                        for (v, x) in h.iter_mut().enumerate() {
+                            let up = *x == 32 && match HOP_RULES[v].1 {
+                                FirstHop::Counts => false,
+                                FirstHop::Relays(_) if author => true,
+                                FirstHop::Relays(k) | FirstHop::All(k) => {
+                                    let d = hp_crypto::hash(&[&bundle_id[..], &l.to_be_bytes(), &[v as u8]].concat());
+                                    u16::from(d[0]) * u16::from(k) >= 256
+                                }
+                            };
+                            if case != Case::Dp && !up {
+                                *x = x.saturating_sub(1);
+                            }
+                            let used = &mut self.metrics.m9.rules_used[v];
+                            *used = (*used).max(32 - *x);
+                        }
+                        self.rule_sent.insert((bundle_id, l), h);
+                    }
                 }
                 if let Some(&j) = self.msg_of.get(&bundle_id) {
                     self.metrics.tx_total += 1;
@@ -799,6 +934,27 @@ impl Sim {
         };
         let Some(&j) = self.msg_of.get(id) else { return };
         let m = &self.setup.msgs[j];
+        let head = self.nodes[i].router.as_ref().and_then(|r| r.stores().held.get(id)).map(|h| (h.bundle.hops_left(), h.bundle.copies()));
+        let rule = self.rule_sent.get(&(*id, l)).copied();
+        if let Some(h) = rule {
+            self.rule_hops.entry((i, *id)).or_insert(h);
+        }
+        let rules = |c: &mut BTreeMap<(usize, u8), (u64, u64)>| {
+            for (v, h) in rule.iter().flatten().enumerate() {
+                let e = c.entry((v, *h)).or_default();
+                e.0 += 1;
+                e.1 += u64::from(peer == m.src);
+            }
+        };
+        let add = |c: &mut BTreeMap<(u8, u8), (u64, u64)>, h: (u8, u8)| {
+            let e = c.entry(h).or_default();
+            e.0 += 1;
+            e.1 += u64::from(peer == m.src);
+        };
+        if let Some(h) = head.filter(|_| i != m.src && i != m.dst && !m.mb.contains(&i) && !self.got_at.contains_key(&(i, j))) {
+            add(&mut self.metrics.m9.head_any, h);
+            rules(&mut self.metrics.m9.rules_any);
+        }
         if !m.mb.contains(&i) || self.got_at.contains_key(&(i, j)) {
             return;
         }
@@ -814,6 +970,13 @@ impl Sim {
                 g.1 += u64::from(fh);
             }
         };
+        if let Some(h) = head {
+            add(&mut q.head_mailbox, h);
+            rules(&mut q.rules_mailbox);
+            if fresh {
+                add(&mut q.head_fresh, h);
+            }
+        }
         q.receipts += 1;
         q.first_hand += u64::from(fh);
         q.first_hand_dm += u64::from(fh && dm);

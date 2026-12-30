@@ -10,7 +10,7 @@ use hp_wire::consts::{ANSWERS_AT_ONCE, ANSWERS_WAIT_MAX, ANSWER_EVERY, BUNDLE_PA
 use rand_core::CryptoRng;
 
 use crate::filter::{bloom_build, bloom_filled, bloom_honest, bloom_test, link_salt, positions, positions_with, salt_key, BitFilter, HeardSketch};
-use crate::params::{CopyBack, RouteParams};
+use crate::params::{CopyBack, RouteParams, FIRST_HOP_ONE_IN};
 use crate::store::{Admit, AckTable, AnchorQuotas, From, GossipTable, Held, OwnerDevice, Quotas, Rows, StoreKind, Stores, Who, Written, ITEM_SIZE, SAME_CONTENT, STORE_ROOM};
 
 pub type LinkId = u64;
@@ -4018,7 +4018,7 @@ impl Router {
                     sent += 1;
                 }
             }
-            if let Some(b) = self.send_bundle(link, &id, d_only, now_ms, out) {
+            if let Some(b) = self.send_bundle(link, &id, d_only, now_ms, rng, out) {
                 if let Some(k) = self.links.get_mut(&link) {
                     k.bundles_sent = k.bundles_sent.saturating_add(1);
                 }
@@ -4055,7 +4055,7 @@ impl Router {
 
     /// Re-decides `id` now and, if a sending case applies, performs it and returns the bundle to
     /// frame (`pull` puts two in an M frame).
-    fn send_bundle(&mut self, link: LinkId, id: &[u8; 16], d_only: bool, now_ms: u64, out: &mut Vec<Output>) -> Option<Bundle> {
+    fn send_bundle(&mut self, link: LinkId, id: &[u8; 16], d_only: bool, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) -> Option<Bundle> {
         let _ = now_ms;
         let case = self.decide(id, link, d_only)?;
         self.no_longer_unseen(id);
@@ -4091,7 +4091,9 @@ impl Router {
         if b.set_copies(give.max(1)).is_err() {
             return None;
         }
-        let hops = if case == Case::Dp { b.hops_left() } else { b.hops_left().saturating_sub(1) };
+        // the count goes down from its start by lot only, so that a neighbour can't tell the author by it
+        let counts = b.hops_left() != self.p.hops_initial || (h.from != From::Own && rng.next_u32().is_multiple_of(FIRST_HOP_ONE_IN));
+        let hops = if case == Case::Dp || !counts { b.hops_left() } else { b.hops_left().saturating_sub(1) };
         b.set_hops_left(hops);
         // effects
         let mut delete = false;
