@@ -324,6 +324,8 @@ Link-control frames carry route parts (M2 §6.1). M4 adds **`CHANNEL_NET = 0x02`
     3. *The repeats of a round are spread evenly over 15 min.* Nobody waits for them, and each announcement writes to some 150 addresses, for which a home router keeps entries (`docs/spikes/dht-load.md`).
     4. *A round begins `RELAY_ANNOUNCE` after the last one began, but not before that one is through.*
     5. What a client gives up, or whose hold ends, before its turn isn't announced any more.
+    6. *In a tick it costs the same whatever the number of tags,* 60 ns on a PC. What is to be announced is worked out only after a change or for a round: 1.1 ms with 2 000 tags.
+    7. It has its limit of its own, beside the lookups' (`lookups.rs`).
     - *Found after, with the DHT's measured times:* the last of 8 new tags 6.5 s, half of 64 9.4 s, the last of 64 26 s (medians of 11 runs).
     - *What it shows:* nothing new. The DHT's nodes see the same announcements from the same address. A client's new tags came right after one another before, too, and a round goes by infohash and not by client.
 - **Senders.** A sender with a bundle whose recipient is not on a link resolves `get_peers(IH_tag(tag0))`, then `IH_held`. It connects to the first answering address and hands the bundle over through the router (case D on that link, because the anchor's interest filter includes served tags).

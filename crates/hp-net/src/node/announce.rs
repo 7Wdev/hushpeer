@@ -139,6 +139,10 @@ impl Announcer {
         let more = {
             let mut q = lock(&self.0);
             q.port = port;
+            // nothing to count for as long as all places are taken
+            if q.tasks == AT_ONCE {
+                return;
+            }
             let more = q.ready().min(AT_ONCE - q.tasks);
             q.tasks += more;
             more
