@@ -683,9 +683,14 @@ The mobile renderer passes the surface configuration required by the locked vers
 - **And the last two:** anchors are drawn from different networks; what the user wrote goes before old manifests and prekey records. Each has its own entry here.
 - **Train 5:** relays that do something in a client's name, on one common piece: the joiner's own anchor fetches the bundle, "take it there", and a backup held by a mailbox behind a NAT (M6).
 
-**The event of an internet link says whose node it is (Cloud helper, report, 2026-12-30, branch `claude/m5a-link-name` on `orch/train-5` 5d4f3895, for review, not gated).** For train 5. orch's cure 1 for the link that is never proven (issue #1, 8199126055); spec M4 §15.15. No change on the wire, no migration, no crash point.
+**Three tests of `hp-netsim` and `hp-link` that failed now and then (Cloud helper, report, 2026-12-30, branch `claude/m5a-report-2` on `orch/train-5` 667f8e62, for review).** Tests only, no product code, and no limit is looser.
+- **`an_unacknowledged_request_is_sent_again_with_more_work_after_6_hours`, "timeout waiting for the request at A": explained, and no fault of the app.** It and `both_ends_of_a_join_hold_the_same_secret` named their apps alike (`rs-relay`, `rs-a`), and the name was the folder of the store. Side by side in one process, each deleted the other's store. The two together, before: 0 of 3 passed; with a folder for each app: 3 of 3. It failed the same without `claude/m5a-link-name`. A gate on one thread can't meet it.
+- **The same test, "nothing re-sent before REQUEST_RETRY_ESCALATE" (4 of 57 runs):** a request has 25 fragments and the tests counted 24, since they left out the list of hashes in the first one. `app`, `acceptance` and `first_message` take the number from `fragment_count` now.
+- **`masked_bytes_are_uniform`** goes on sending until it has its 10 000 datagrams, for 60 s at most. A debug build on 4 cores had about 9 300 in the time it was given.
+
+**The event of an internet link says whose node it is (Cloud helper, report, 2026-12-30, branch `claude/m5a-link-name`, in `orch/train-5` since 9644eb2d, not gated).** For train 5. orch's cure 1 for the link that is never proven (issue #1, 8199126055); spec M4 §15.15. No change on the wire, no migration, no crash point.
 - **What it does:** `hp-net` names each contact device's node key to `hp-link` before it dials it (`ManagerHandle::name_node`, `keep_names`). `LinkEvent::Up` carries the devices that have the link's key (`whose`), and the exchange makes its offer by them. A blocked contact, an own device or one that is no contact gets none.
-- ***Provisional, for orch,* a commit of its own:** `EXCHANGE_ANSWER_LATEST` is 10 s, it was 3 s (node-local, not HLD §17). Without it an end that dialed and is held up for 5 s still loses the link.
+- **`EXCHANGE_ANSWER_LATEST` is 10 s,** it was 3 s (node-local, not HLD §17; orch agreed, 8204859296). Without it an end that dialed and is held up for 5 s still loses the link.
 - **M6 beside 30 busy loops:** 12 of 12 runs, found after 4.11 to 12.57 s (the last 4 with both commits). Which links were never proven, and why, is in `docs/reports/M5a.md`, "M6 under load".
 - **Still open:** a link whose contact is found only by a later lookup, and a restored device's links, which have no session when they come up.
 

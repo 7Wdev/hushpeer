@@ -115,7 +115,7 @@ The machine was not equally busy in the two, so the seconds don't compare well. 
 - *24 at the restored device,* all of its links to B, C and D. It has no session with them yet when they come up, and to B, which it dials as a relay, no name either. That is what "the link proof after a push" is for (taken out of train 4, to come back in train 5).
 - *None of any other kind.* So there was no case here for the second way, the frames again.
 
-**An engine that is held up for 5 s** (orch's second test, simulated time): `a_link_is_proven_also_if_an_engine_is_held_up`. With the name alone it passed when the end that was dialed was held up, and failed when the one that dialed was. Its offer came after the other end's answer had gone, 3 s after the link came up. The branch lets that answer wait 10 s, in a commit of its own; that is provisional, for orch.
+**An engine that is held up for 5 s** (orch's second test, simulated time): `a_link_is_proven_also_if_an_engine_is_held_up`. With the name alone it passed when the end that was dialed was held up, and failed when the one that dialed was. Its offer came after the other end's answer had gone, 3 s after the link came up. So that answer waits 10 s now (orch, issue #1, 8204859296).
 
 The two misses of the 30 s before the cure are another matter: everything was slow then. In the run with 33.01 s, about half of the time went by before the restored device had its network up.
 
