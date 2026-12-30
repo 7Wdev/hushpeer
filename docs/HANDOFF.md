@@ -911,6 +911,7 @@ The mobile renderer passes the surface configuration required by the locked vers
 - **The owner's decisions, 2026-12-12** (recorded in the brief):
   - M5 is split: M5a first, then M5b, groups (`hp-group`). The README stays at `M5 / M12` until both are done.
   - **M5b's brief is written (orch, 2026-12-29): `docs/briefs/M5b-groups.md`.** The Cloud helpers draft the spec beside the rest of M5a, first and by itself how a group message reaches everybody over the internet: today a sender hands a bundle to the first relay that answers for a tag, which is right for one recipient only. No code of the product before an owner approves the spec.
+  - **M5b, piece 3, passing on (Cloud helper, 2026-12-30; `claude/m5b-pass-on`, for review by orch): `crates/hp-group/src/pass.rs`.** Pure, with a small driver for tests; nothing calls it, and nothing goes to `main` before the Stand-in's yes. Orch's answers to its six points are in (8217466793, 8217531303), with `GROUP_HELP_RATE` = 240 stamps a minute for others. `docs/reports/M5b-pass-on.md` has the numbers. *Next:* orch's review of that, then the join with piece 1's types and constants.
   - Mailboxes (HLD §8.4) are built in M5a, and the account-state backup moves into their persisted store (owner decision 2026-12-02, earlier in this file).
   - Linking can copy the message history; the user chooses each time.
   - Tests in the simulator and on real devices: this PC and the owner's Galaxy S24 Ultra on the same Wi-Fi, `hp-cli` over adb.
