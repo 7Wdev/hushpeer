@@ -1,6 +1,6 @@
 # M5b layouts: groups on the wire and in the stores
 
-**Status: first draft, 2026-12-30, for orch's review. No code is written.** It belongs to `docs/spec/M5b-groups.md` (below: "the spec") and is approved with it. Every size here is worked out by `docs/reports/group-models/layouts.py`.
+**Status: second draft, 2026-12-30, with orch's review of the first (8205053248) worked in. No code is written.** It belongs to `docs/spec/M5b-groups.md` (below: "the spec") and is approved with it. Every size here is worked out by `docs/reports/group-models/layouts.py`.
 
 **Conventions,** as everywhere in `hp-wire`:
 - Numbers are big-endian. `(n)` is a length in bytes, `×` repeats. An `ObjectRef` has 65 B (M5a §7.4). `anchors` is `count (1, 0..=3) ‖ (endpoint (18) ‖ node_key (32)) × count`.
@@ -85,7 +85,7 @@ E            = BLAKE3(0x17 ‖ envelope[5..400])[0..16]
 ```
 
 - `ck_n` and `mk` are wiped once used. Kept are the keys of at most `GROUP_SKIP_MAX` (1 000) numbers that were passed over, for 30 days. A chain ends after 1 000 messages or 7 days, so `n` < 1 000.
-- **`E` names the envelope without its arc,** the same at everybody. A device's place on the ring is `u16(BLAKE3(E ‖ device_id)[0..2])`. So a helper that hasn't the writer's chain yet can pass it on as well.
+- **`E` names the envelope without its arc,** the same at everybody. A device's place on the ring is `u16(BLAKE3(E ‖ device_id)[0..2])`. So a helper that hasn't the writer's chain yet can pass it on as well. **At most `GROUP_BLIND` (10) of these in 10 min for each group,** and none that came under a secret that has been replaced. *Nobody can say who wrote one that doesn't open, so `GROUP_RATE` doesn't hold it, and one stamp of rubbish with a large arc would cost the others up to 500 (orch).*
 - **An arc** is all places from `from` up to but without `to`, across 65 535 to 0 if `to` < `from`. `from = to` is the empty arc. Nobody ever gives away the whole ring as one arc: whoever has it cuts it.
 - `seen_envelope` has `E`, not the hash of the 400 B, or each arc would be another message.
 - As a `Flow` frame it's taken only if a chain opens it at once (M3 §6.7). Otherwise the answer is "not taken", §5.
@@ -110,7 +110,7 @@ E            = BLAKE3(0x17 ‖ envelope[5..400])[0..16]
 
 ## 3. Control objects
 
-Content types `0x28` to `0x2F`. Each is one part, also in a small group (the largest leaves 10 B). All but `0x2E` and `0x2F` travel in a `GroupPart` with `seq` 0.
+Content types `0x28` to `0x2F`. Each is one part, also in a small group (the largest leaves 9 B). All but `0x2E` and `0x2F` travel in a `GroupPart` with `seq` 0.
 
 | Type | Name | Payload | Len | To |
 |---|---|---|---|---|
@@ -118,14 +118,14 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 | `0x29` | `SenderKey` | `gen (4) ‖ n (4) ‖ ck_n (32) ‖ hint_key (32) ‖ sign_pub (32) ‖ next_seq (8)` | 112 | one device |
 | `0x2A` | `Hello` | `op_key_hash (32) ‖ ack_key (32) ‖ manifest_version (8) ‖ secret_id (4) ‖ flags (1)` | 77 | one device |
 | `0x2B` | `Ask` | `what (1) ‖ count (1) ‖ ids` | ≤ 194 | one device |
-| `0x2C` | `Heads` | `log (8) ‖ state (8) ‖ n (1, 0..=4) ‖ op_hash × n ‖ m (1, 0..=8) ‖ message_id × m` | ≤ 210 | one device |
+| `0x2C` | `Heads` | `log (8) ‖ state (8) ‖ unknown (1) ‖ n (1, 0..=4) ‖ op_hash × n ‖ m (1, 0..=8) ‖ message_id × m` | ≤ 211 | one device |
 | `0x2D` | `Secret` | `group_secret (32) ‖ door_key (32) ‖ op_hash (32)` of its `RotateSecret` | 96 | one device |
 | `0x2E` | `Welcome` | `group_id (32) ‖ ObjectRef ‖ anchors (at most 2)` | 198 | a contact's devices, as an ordinary Inline message |
 | `0x2F` | `MailboxGroupKey` | `slot (1) ‖ i (1, 0..=2) ‖ op (1: 1 set, 2 drop) ‖ mbox_key(i) (32) ‖ inbox_key (32)` | 67 | a mailbox contact, Inline. With *drop* both keys are zero |
 
 - **`Hello`** is the first thing that each side says in a member session, and again when one of its fields changes. Flags: bit 0 "please send me your chain". `op_key_hash` is that of §4.1. If it differs from what the log says of that device, the app says so (spec §6.1).
 - **`Ask`:** `what` is 1 the present secret, `count` 0; 2 messages, up to 24 `message_id`s; 3 operations, up to 6 `op_hash`es; 4 the keys and signatures of operations, up to 6; 5 a new welcome, `count` 0. The answers are the objects themselves: `Secret`, the `0x17` as it came with an empty arc, an `OpNotice`, a new object of kind 6 in an `OpNotice` with that `op_hash`, a `Welcome`. At most one answer for each kind, asker and minute, and 40 envelopes at a time.
-- **`Heads`** names the 4 operations with the largest `(depth, hash)` if there are more, and `log` covers all of them (§4.4).
+- **`Heads`** names the 4 operations with the largest `(depth, hash)` if there are more, and `log` covers all of them (§4.4). `unknown` is how many operations in it have a key that the sender doesn't know, 255 at most.
 - **M1b §9.2's three questions,** for all eight: none can create a session; the last column says to whom; one that comes before its operation or its session waits with what is held (M1a §6.9's limits), and nothing of it is shown.
 
 ---
@@ -163,7 +163,7 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 | 5 | `SetRole` | `account (32) ‖ role (1: 1 member, 2 admin)` |
 | 6 | `Mute` | `account (32) ‖ until_ms (8, 0 = without end) ‖ cutoffs` |
 | 7 | `Unmute` | `account (32) ‖ cutoffs`: from which counter each device is heard again |
-| 8 | `SetPolicy` | `fields (1: bit 0 write, bit 1 add; at least one) ‖ who_may_write (1) ‖ who_may_add (1) ‖ count (2) ‖ (device_id[0..8] ‖ seq (8)) × count`. A field that isn't named is 0 |
+| 8 | `SetPolicy` | `fields (1: bit 0 write, bit 1 add; at least one) ‖ who_may_write (1) ‖ who_may_add (1) ‖ salt (8) ‖ count (2) ‖ (cut_id (8) ‖ seq (8)) × count`. A field that isn't named is 0 |
 | 9 | `SetProfile` | `fields (1: bit 0 name, 1 description, 2 picture; at least one) ‖` the named ones, as in `Create` |
 | 10 | `SetTimer` | `timer_s (4, 0 = off)` |
 | 11 | `TransferOwner` | `to (32) ‖ good_until_ms (8)` |
@@ -172,7 +172,7 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 | 14 | `RotateSecret` | `DERIVE(GROUP_SECRET_HASH, group_secret, 32) ‖ the same of door_key (32)`, zero if the door key stays |
 | 15, 16, 17 | `CreateLink`, `RevokeLink`, `OpenDoor` | M5b-2: `link_id (8)`, for 15 also `approval (1) ‖ max_uses (2) ‖ expiry_min (4) ‖ joins_per_hour (1)` |
 
-- `cutoffs` = `count (1, 0..=40) ‖ (device_id[0..8] ‖ seq (8)) × count`, ascending. Who may write or add: 1 all, 2 owner and admins.
+- `cutoffs` = `salt (8) ‖ count (1, 0..=40) ‖ (cut_id (8) ‖ seq (8)) × count`, ascending, none twice. **`cut_id = DERIVE(GROUP_CUT, salt ‖ account_id ‖ device_id, 8)`,** and `salt` is drawn anew for each operation (again if two were alike). *A device chooses its own id. With its first 8 bytes in this place, somebody could link a device that is like another member's there, and the group could never be made read-only again (orch).* Who may write or add: 1 all, 2 owner and admins.
 - **`Remove`, `Mute`, `Unmute` and `SetRole` about the author themself are refused by the decoder.**
 - `TransferOwner` names the author themself only in a withdrawal (spec §6.6). `good_until_ms` is for the app of the one who is asked, and no rule of §6.3 uses it: by a rule on times an owner of before could choose which offers count.
 
@@ -183,19 +183,26 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 - The adder makes a **join key** for each account that they add: a pair like an operation's, from a seed of 32 B. Its hash is in the `Add`, the seed in the welcome.
 - **The newcomer's first `Devices` is signed with it, too,** and lists the `op_key_hash` of each of its devices. So everybody can tell that it comes from whoever got the welcome, with post-quantum signatures.
 - Every later device of that account is listed in a `Devices` by one that is there already. A device that comes back without any other (from the 24 words) needs a new `Add`, whose join key counts from then on. A door or a contact in the group sees to that (spec §7.2).
-- **An operation is taken into the log once its key is known to be the author's.** Until then it waits, as one whose parents are missing. Known is a key
-  1. of `Create`, for that device of the first owner;
-  2. that a `Devices` lists which is itself by a known key of that account;
-  3. that a `Devices` lists which is signed with the join key of an `Add` of that account, *if that's the only join key by which this account has ever shown a `Devices`, and the account isn't the first owner;*
-  4. that the device itself has said in its session (`Hello`).
-- **If an account has shown a `Devices` by two join keys, only 1, 2 (from a key known by 1 or 4) and 4 count for it.**
-  - *Why (found while writing this):* an admin could add somebody who is in already, the owner too, and so know a join key for them. With it they could name a key of their own for a device of the owner's that hasn't been heard of yet, and act as the owner. Dated back it would look like the first `Add`. No order of the two can be trusted, so the session decides, which nobody but that device can have.
-  - *What it costs honest people:* after a removal and a new `Add`, or a restore from the 24 words, each member needs one session with that account before it takes its next operation: 20 stamps, once, within the limits of spec §5.3. Its messages don't wait for it.
-  - Whoever makes two join keys for one account on purpose is seen: the app names the one who wrote the second `Add`.
-- **Tried in a small model** (`whose_key.py`, 20 000 random logs with a cheat who adds members and the owner again and signs for them): with 4.3 as it stands no false key is ever taken for the first owner's devices, nor for anybody whom somebody else had added and who has shown a `Devices`. If every join key counted, it would be in 6 of 10 and 9 of 10 logs. With a session to everybody all true keys are known and no false one.
-  - *What is left:* a member who was added and **hasn't shown a `Devices` yet.** Until that one comes, the cheat's own can be taken for it. So the app offers "make admin" and "give the group to" only for people who have been heard in a session.
-- **An operation can be taken out again,** when a second join key shows up and its key is in doubt. The state is then worked out anew without it, as if it had never come, until the session has spoken.
-- Waiting changes nothing about which operations count (spec §6.3): with the same operations taken in, all have the same state.
+- **Which keys an app takes for an account's:** *(orch, 8205053248; the first draft had it otherwise)*
+  1. **What the device itself says in a session** (`Hello`). That has the last word. `Create`'s key counts like it for that device of the first owner.
+  2. What a `Devices` lists that is signed by a key known already.
+  3. **What a `Devices` lists that is signed with *the first join key by which this account has shown one,*** in the order in which they came to this app. Each app keeps which one it was, as with the first `Accept` of a reign, and hands it on with the state. Never for the first owner.
+  - If a session says another key for a device than that `Devices` did, 3 is over for this account, and with it all that rested on it.
+- **A second join key changes nothing** but two things. The app says who wrote the second `Add`. And it makes a session with that account, within the limits of spec §5.3: after a removal and a new `Add`, or a restore from the 24 words, the new devices are known from then on.
+- **An operation whose key isn't known is in the log and has no effect. It doesn't wait.** What builds on it goes on, and to have seen it still counts as having seen it. Once its key is known, the state is worked out again; an `Accept` counts as having come at that moment. *Only a missing parent makes an operation wait.*
+  - *Why not wait:* one made-up operation that some take and others don't would stop all that honest people write after it.
+- *Why not "two join keys, so only sessions" (first draft):* an admin about to be removed could add the owner once more and show a made-up `Devices`. Then nearly nobody would have known the owner's key any more, and the removal would have had no effect.
+- **Tried in a small model** (`whose_key.py`, 20 000 random logs with a cheat who adds members and the owner again and signs for them):
+
+| | First draft | Now |
+|---|---|---|
+| A true key that was known isn't any more | **14 513 logs** | **0** |
+| A cheat's key is taken for somebody who had shown a `Devices` before | 0 | 0 |
+| … for somebody of whom the app has heard nothing yet | 0 | 3 715, until there's a session |
+| With a session to everybody: a false key left, a true one missing, two apps that differ | 0 | 0 |
+
+  - *What is left:* a member who was added and hasn't been heard of yet. So the app offers "make admin" and "give the group to" only for people who have been heard in a session.
+  - Operations without effect leave exactly one state as well: 2 100 random histories with 15 % of them hidden (the rules of `reigns.py`).
 - *What a lying adder can do:* sign in the newcomer's name until that one has been heard in a session, since they know the seed. They could as well have added an account of their own. The device list must be the one of the manifest, which has the account key's signature, so no foreign device reads anything by it.
 - *It proves nothing to outsiders:* both keys are made for this group, and nothing in the log ties them to the account's own keys.
 
@@ -212,7 +219,7 @@ S         = group_id ‖ reigns (2) ‖ owner (32) × reigns ‖ people (2)
 ```
 
 - A message with a `state_tag` that the receiver doesn't have is no fault: one of the two is behind. The receiver sends `Heads`, at most once in 10 min for each device.
-- **"This group has two owners" is said only if `log` is equal and `state` isn't.** Then both know the same operations and got them in another order (spec §6.6).
+- **"This group has two owners" is said only if `log` is equal, `state` isn't, and `unknown` is 0 on both sides.** With unknown keys the two ask each other first. Then both know the same operations and got them in another order (spec §6.6).
 - Each device keeps the last 64 of its tags with their states, for "an admin in the state that the message names" (spec §5.4).
 
 ---
@@ -238,7 +245,7 @@ It lies at the author's 2 or 3 anchors for `GROUP_OBJECT_HOLD` (3 days), and is 
 
 The object of a `Welcome`, kind 2:
 
-`ver (1) = 1 ‖ group_secret (32) ‖ the one before (32, zero if none) ‖ door_key (32) ‖ the one before (32) ‖ join_seed (32) ‖ log (8) ‖ state (8) ‖ reigns (2) ‖ first Accept (32) × (reigns − 1) ‖ refs (1) ‖ (what (1: 3 log, 6 keys, 7 more people) ‖ ObjectRef) × refs ‖ people (2) ‖ person × people, ascending`
+`ver (1) = 1 ‖ group_secret (32) ‖ the one before (32, zero if none) ‖ door_key (32) ‖ the one before (32) ‖ join_seed (32) ‖ log (8) ‖ state (8) ‖ reigns (2) ‖ first Accept (32) × (reigns − 1) ‖ joins (2) ‖ (account (32) ‖ hash of its first join key (32)) × joins, only where there was a second ‖ refs (1) ‖ (what (1: 3 log, 6 keys, 7 more people) ‖ ObjectRef) × refs ‖ people (2) ‖ person × people, ascending`
 
 `person = account (32) ‖ role (1) ‖ muted (1) ‖ manifest_version (8) ‖ manifest_hash (32) ‖ ObjectRef ‖ anchors (at most 2) ‖ n (1) ‖ (device_id (16) ‖ op_key_hash (32)) × n`
 
@@ -285,7 +292,7 @@ No net message of its own so far (`0x20` to `0x27` stay free). Three things from
 
 `Block` and `Unblock` don't change. A block by "This is Tom" is M5c's.
 
-**Device link, state records** (`DEVLINK_VERSION` 4), after `MailboxDuty`: 32 `Group` (`group_id ‖ secret ‖ the one before ‖ door_key ‖ the one before ‖ next_seq (8) ‖ joined_ms (8) ‖ flags (1)`), 33 `GroupOp` (as in §4.1), 34 `GroupReign` (`group_id ‖ number (2) ‖ op_hash` of the first `Accept`), 35 `GroupChain` (`group_id ‖ account ‖ device ‖ SenderKey payload`), 36 `GroupCutoff` (`group_id ‖ device ‖ highest seq (8)`), 37 `GroupMailbox` (a `MailboxGroupKey` payload with the owner's `account_id`). *History:* 1 `Conversation` gets kind 2 with `peer` = `group_id`; 6 `GroupEnvelope` (`group_id ‖ received_ms (8) ‖ 400 B`).
+**Device link, state records** (`DEVLINK_VERSION` 4), after `MailboxDuty`: 32 `Group` (`group_id ‖ secret ‖ the one before ‖ door_key ‖ the one before ‖ next_seq (8) ‖ joined_ms (8) ‖ flags (1)`), 33 `GroupOp` (as in §4.1), 34 `GroupReign` (`group_id ‖ number (2) ‖ op_hash` of the first `Accept`), 38 `GroupJoin` (`group_id ‖ account ‖ hash of the first join key ‖ over (1)`), 35 `GroupChain` (`group_id ‖ account ‖ device ‖ SenderKey payload`), 36 `GroupCutoff` (`group_id ‖ device ‖ highest seq (8)`), 37 `GroupMailbox` (a `MailboxGroupKey` payload with the owner's `account_id`). *History:* 1 `Conversation` gets kind 2 with `peer` = `group_id`; 6 `GroupEnvelope` (`group_id ‖ received_ms (8) ‖ 400 B`).
 
 **Backup section 10** (`BACKUP_V2_VERSION` 4): `group_id (32) ‖ group_secret (32) ‖ door_key (32) ‖ name (1 + 64) ‖ joined_ms (8) ‖ flags (1)`, 170 B for each group.
 
@@ -294,9 +301,10 @@ No net message of its own so far (`0x20` to `0x27` stay free). Three things from
 | Table | Key | Holds |
 |---|---|---|
 | `grp` | `group_id` | secrets and door keys (sealed), next `seq`, ack root (sealed), own operation key (sealed), flags |
-| `grp_op` | `op_hash` | group, depth, arrival number, bytes before the key, key and signature or null, whether they were checked |
+| `grp_op` | `op_hash` | group, depth, arrival number, bytes before the key, key and signature or null, whether they were checked, whether the key is known |
 | `grp_reign` | group, number | the first `Accept` |
-| `grp_waiting` | `op_hash` | operations whose parents or key aren't here, at most 256 for each group and 1 MB |
+| `grp_waiting` | `op_hash` | operations whose parents aren't here, at most 256 for each group and 1 MB |
+| `grp_join` | group, account | the first join key that showed a `Devices`, and whether a session has said otherwise |
 | `grp_person`, `grp_device` | group, account / device | the state as worked out. *Can be made anew from `grp_op` and `grp_reign` at any time,* and a test does so |
 | `grp_chain` | group, device, gen | own and others' chains (sealed), skipped keys (sealed), who has which own one |
 | `grp_cutoff` | group, device | highest `seq` seen, and the cut-off if there is one |
@@ -310,10 +318,10 @@ A message is a row of `message`, with `conversation.kind = 2`. An operation, the
 
 ## 7. Labels
 
-`hushpeer/v1/group/…`: `inbox`, `mbox`, `door`, `door-seal`, `merge`, `secret-id`, `secret-hash`, `message-id`, `message`, `chain`, `hint`, `ack`, `op`, `op-key`, `state`, `state-tag`, `log-tag`; signatures `message-sig`, `op-sig`, `join-sig`. M5b-2: `came-by`.
+`hushpeer/v1/group/…`: `inbox`, `mbox`, `door`, `door-seal`, `merge`, `secret-id`, `secret-hash`, `message-id`, `message`, `chain`, `hint`, `ack`, `cut`, `op`, `op-key`, `state`, `state-tag`, `log-tag`; signatures `message-sig`, `op-sig`, `join-sig`. M5b-2: `came-by`.
 
 ## 8. Vectors, and what the reference gets
 
 One golden vector and one round trip for each row of §2 to §6, a fuzz target for each decoder, and for the reference: this document alone, `reigns.py`'s cases as bytes, and the state `S` of each. It sends its vectors before it sees ours.
 
-**For orch, please look at these first:** the join key, and whether 1 to 4 leave a way to speak for somebody else (§4.3, a small model by the author alone); the trial of `ack_key`s (§2.2); and that a helper passes on what it can't open.
+*Reviewed by orch (8205053248):* the sizes, the trial of `ack_key`s, passing on what doesn't open, and the four breaks, which are closed above. The reference puts §4.3's rules into its own model.
