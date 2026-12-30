@@ -47,6 +47,26 @@ SEEDS = {
     "manifest_object": ["manifest_object_*.hex"],
     "pair_frame": ["pair_frame_*.hex"],
     "pair_key": ["pair_key_*.hex"],
+    "group_dm": ["group_dm_*.hex"],
+    "group_plain": ["group_plain_*.hex"],
+    "group_long": ["group_long.hex"],
+    "group_envelope": ["group_envelope.hex", "group_history_envelope.hex"],
+    "group_object": ["group_object.hex"],
+    "group_door": ["group_door_plain_*.hex", "group_door_notice.hex"],
+    "group_op": ["group_op_*.hex"],
+    "group_log": ["group_log.hex", "group_proofs.hex"],
+    "group_backup": ["group_backup.hex"],
+    "group_welcome": ["group_state.hex", "group_people.hex"],
+    "group_link_part": ["group_link_part.hex"],
+}
+
+# group_control, group_link_msg, group_sync, group_state: the target reads the content type, the type or
+# the kind first (M5b layouts §3, §5.4, §6).
+GROUP_SEEDS = {
+    "group_control": [("group_op_notice.hex", 0x28), ("group_sender_key.hex", 0x29), ("group_hello.hex", 0x2A), ("group_hello_chain.hex", 0x2A), ("group_ask_*.hex", 0x2B), ("group_heads*.hex", 0x2C), ("group_secret.hex", 0x2D), ("group_welcome.hex", 0x2E), ("group_mailbox_*.hex", 0x2F)],
+    "group_link_msg": [("group_link_took.hex", 1), ("group_link_served.hex", 2), ("group_link_ask.hex", 3), ("group_link_object.hex", 4)],
+    "group_sync": [("group_sync_joined.hex", 40), ("group_sync_gone.hex", 41), ("group_sync_op_key.hex", 42), ("group_sync_secret.hex", 43), ("group_sync_offer_back.hex", 44), ("group_sync_read.hex", 45), ("group_sync_setting.hex", 46)],
+    "group_state": [("group_rec_group*.hex", 32), ("group_rec_op.hex", 33), ("group_rec_reign.hex", 34), ("group_rec_chain.hex", 35), ("group_rec_cutoff.hex", 36), ("group_rec_mailbox.hex", 37), ("group_rec_said.hex", 38)],
 }
 
 # mailbox_msg: the target reads the ctype first (M5a §7.4).
@@ -97,6 +117,19 @@ def main():
         print(f"{target}: {n} seeds")
         if n == 0:
             raise SystemExit(f"no seeds for {target}")
+    for target, seeds in GROUP_SEEDS.items():
+        out = os.path.join(HERE, "corpus", target)
+        os.makedirs(out, exist_ok=True)
+        for pat, k in seeds:
+            paths = sorted(glob.glob(os.path.join(VEC, pat)))
+            if not paths:
+                raise SystemExit(f"no seeds for {target}: {pat}")
+            for path in paths:
+                with open(path, encoding="utf-8") as f:
+                    data = bytes([k]) + bytes.fromhex("".join(f.read().split()))
+                with open(os.path.join(out, "seed-" + os.path.basename(path)), "wb") as f:
+                    f.write(data)
+        print(f"{target}: {len(os.listdir(out))} seeds")
     out = os.path.join(HERE, "corpus", "request_body")
     os.makedirs(out, exist_ok=True)
     for name, k in BODY_SEEDS:

@@ -335,3 +335,108 @@ path = "fuzz_targets/pair_key.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "group_dm"
+path = "fuzz_targets/group_dm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group_plain"
+path = "fuzz_targets/group_plain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group_long"
+path = "fuzz_targets/group_long.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group_envelope"
+path = "fuzz_targets/group_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group_control"
+path = "fuzz_targets/group_control.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group_object"
+path = "fuzz_targets/group_object.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group_door"
+path = "fuzz_targets/group_door.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group_link_msg"
+path = "fuzz_targets/group_link_msg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group_link_part"
+path = "fuzz_targets/group_link_part.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group_welcome"
+path = "fuzz_targets/group_welcome.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group_op"
+path = "fuzz_targets/group_op.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group_log"
+path = "fuzz_targets/group_log.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group_sync"
+path = "fuzz_targets/group_sync.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group_state"
+path = "fuzz_targets/group_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group_backup"
+path = "fuzz_targets/group_backup.rs"
+test = false
+doc = false
+bench = false

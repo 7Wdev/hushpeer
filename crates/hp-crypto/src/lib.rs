@@ -13,6 +13,7 @@ mod backend;
 pub mod bip39;
 mod cover;
 pub mod error;
+pub mod group;
 pub mod hqc;
 pub mod kdf;
 pub mod labels;
