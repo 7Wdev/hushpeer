@@ -1,12 +1,13 @@
-"""The teacher: a large network (multilingual-e5-small, 12 layers of 384) that learns which way a
-message is written, then judges real messages for the small reader. It never leaves this directory's
-output: the app holds only the reader.
+"""The teacher: a large network that learns which way a message is written, then judges real messages
+for the small reader. It never leaves this directory's output: the app holds only the reader.
 
     python teacher.py TEXTS MODEL learn LESSON.tsv OUT.npz [START.npz]
     python teacher.py TEXTS MODEL judge TEACHER.npz ASK.tsv OUT.npy
 
-MODEL holds model.safetensors and tokenizer.json of huggingface.co/intfloat/multilingual-e5-small.
-Only its last seven layers and the new last step learn; so a lesson takes minutes on four cores.
+MODEL holds model.safetensors and tokenizer.json of huggingface.co/intfloat/multilingual-e5-small
+(12 layers of 384) or of multilingual-e5-base (12 layers of 768): the reader learns from the average
+of both. Only the last seven layers and the new last step learn; so a lesson takes 10 to 30 minutes on
+four cores.
 """
 
 import random
