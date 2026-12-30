@@ -13,17 +13,19 @@ use crate::bidi_intent::{
 use crate::bidi_phrases::{another_word, loose_words, title_words};
 
 /// Rows of the table of spelling pieces.
-pub const BUCKETS: usize = 4096;
+pub const BUCKETS: usize = 16384;
 /// Spelling pieces of one word: the whole word, and its first and last one to three letters.
 pub const PIECES: usize = 7;
 /// What is known of a word besides its spelling ([`Word::facts`]).
 pub const FACTS: usize = 32;
-/// Words read. What comes after them hardly ever changes the direction.
+/// Words read. Of a longer text the first [`OPENING`] and the last ones: an order or a question
+/// about a long passage stands before or after it ("... ترجم").
 pub const MOST_WORDS: usize = 28;
+const OPENING: usize = 18;
 
 /// Columns of the table, and width of the two layers behind it.
 const TABLE: usize = 16;
-const WIDTH: usize = 24;
+const WIDTH: usize = 40;
 
 /// One word as the reader sees it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,14 +75,26 @@ struct Gap {
 /// The words of `text` as the reader sees them. With `writing`, more may come: the last word may
 /// be the beginning of another one.
 pub(crate) fn describe(text: &str, tokens: &[Token], writing: bool) -> Vec<Word> {
-    let mut words: Vec<(&str, bool)> = Vec::new();
-    let mut gaps: Vec<Gap> = Vec::new();
+    let is_word = |t: &Token| matches!(t.kind, TokenKind::RtlWord | TokenKind::LtrWord);
+    let all = tokens.iter().filter(|t| is_word(t)).count();
+    // The words left out, by their place in the text.
+    let skipped = if all > MOST_WORDS { OPENING..all - (MOST_WORDS - OPENING) } else { 0..0 };
+    let mut words: Vec<(&str, bool)> = Vec::with_capacity(all.min(MOST_WORDS));
+    let mut gaps: Vec<Gap> = Vec::with_capacity(all.min(MOST_WORDS));
     let mut gap = Gap::default();
+    let mut place = 0;
     for t in tokens {
+        if is_word(t) {
+            place += 1;
+            if skipped.contains(&(place - 1)) {
+                gap = Gap::default();
+                continue;
+            }
+        } else if skipped.contains(&place) {
+            continue;
+        }
         let piece = &text[t.range.clone()];
         match t.kind {
-            // A few more than are read, for what stands beside the last of them.
-            TokenKind::RtlWord | TokenKind::LtrWord if words.len() == MOST_WORDS + 4 => break,
             TokenKind::RtlWord | TokenKind::LtrWord => {
                 words.push((piece, t.kind == TokenKind::RtlWord));
                 gaps.push(std::mem::take(&mut gap));
@@ -99,17 +113,15 @@ pub(crate) fn describe(text: &str, tokens: &[Token], writing: bool) -> Vec<Word>
     let loose = loose_words(&words, writing.then_some(usize::from(growing)));
     let titles = title_words(&words);
     let (aside, quoted) = (bracketed_words(text, tokens), quoted_words(text, tokens));
+    let place = |i: usize| if i < OPENING { i } else { i + skipped.len() };
     let reported = reporting(&words).1;
     let is = |of: &[bool], i: usize| of.get(i).copied().unwrap_or(false);
     let count = words.len();
-    let mut out = Vec::with_capacity(count.min(MOST_WORDS));
+    let mut out = Vec::with_capacity(count);
     let mut start = 0;
     for (r, run) in words.chunk_by(|a, b| a.1 == b.1).enumerate() {
         for (k, &(word, rtl)) in run.iter().enumerate() {
             let i = start + k;
-            if i == MOST_WORDS {
-                return out;
-            }
             let unfinished = growing && i + 1 == count;
             let g = grammar_of(word, rtl);
             let letters = word.chars().count();
@@ -126,8 +138,8 @@ pub(crate) fn describe(text: &str, tokens: &[Token], writing: bool) -> Vec<Word>
                 titles[i],
                 another_word(&words, i),
                 reported.contains(&i),
-                is(&aside, i),
-                is(&quoted, i),
+                is(&aside, place(i)),
+                is(&quoted, place(i)),
                 word.starts_with(char::is_uppercase),
                 letters > 1 && word.chars().all(char::is_uppercase),
                 letters <= 2,
@@ -297,7 +309,7 @@ fn read(words: &[Word]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bidi_intent::tokenize;
+    use crate::bidi_intent::{paragraph_intent, tokenize};
 
     fn score(text: &str) -> f32 {
         read(&describe(text, &tokenize(text), false))
@@ -325,6 +337,26 @@ mod tests {
             assert!(score(text).is_finite(), "{}", text.len());
         }
         assert_eq!(describe(&long, &tokenize(&long), true).len(), MOST_WORDS);
+    }
+
+    #[test]
+    fn an_order_at_either_end_of_a_long_passage_is_read() {
+        let english = "The museum opened a new wing last spring and the visitors who came on the first day \
+            waited for almost an hour because only one of the three doors was open and nobody had told them \
+            about the other entrance behind the garden";
+        let arabic = "افتتح المتحف جناحا جديدا في الربيع الماضي والزوار الذين جاؤوا في اليوم الاول انتظروا ساعة \
+            كاملة لان بابا واحدا فقط من الابواب الثلاثة كان مفتوحا ولم يخبرهم احد عن المدخل الاخر خلف الحديقة";
+        for passage in [english, arabic] {
+            assert!(passage.split_whitespace().count() > MOST_WORDS);
+        }
+        let last = describe(&format!("{english} ترجم"), &tokenize(&format!("{english} ترجم")), false);
+        assert_eq!((last.len(), last[MOST_WORDS - 1].rtl), (MOST_WORDS, true));
+        for text in [format!("{english} ترجم لي هذا"), format!("ترجم لي هذا {english}")] {
+            assert!(paragraph_intent(&text, 0.0).rtl, "{text}");
+        }
+        for text in [format!("{arabic} translate this please"), format!("translate this please {arabic}")] {
+            assert!(!paragraph_intent(&text, 0.0).rtl, "{text}");
+        }
     }
 
     #[test]
