@@ -2613,6 +2613,20 @@ pub(crate) fn drop_waiting_rows(tx: &Transaction<'_>, account_id: &[u8; 32]) -> 
     Ok(gone)
 }
 
+/// What the user wrote to `account_id`, up to `until_ms` if there is one, and nobody has acknowledged is
+/// never sent again, on no way (orch's implementor, issue #1): `message.acked` is 2. So nothing from before a
+/// block goes out once the account is unblocked and a contact again. It stays in the chat as it was, not
+/// delivered.
+pub(crate) fn give_up(tx: &Transaction<'_>, account_id: &[u8; 32], until_ms: Option<u64>) -> Result<()> {
+    let until = until_ms.map_or(i64::MAX, |t| i64::try_from(t).unwrap_or(i64::MAX));
+    // a conversation's id is the first 16 bytes of its account's hash
+    tx.execute(
+        "UPDATE message SET acked = 2 WHERE conv_id = ?1 AND acked = 0 AND delivery < 2 AND received_ms <= ?2 AND sender_account_id IN (SELECT account_id FROM account)",
+        params![&hash(account_id)[..16], until],
+    )?;
+    Ok(())
+}
+
 /// [`block`]'s rows, in the caller's transaction (with its sync op: `syncstore::block_with_op`).
 /// The caller deletes the blocked owner's mailbox bucket after the commit (M5a §5.6), and takes
 /// what waited for the account ([`waiting_rows`], read before) out of what it holds in memory.
@@ -2634,6 +2648,7 @@ pub(crate) fn block_rows(tx: &Transaction<'_>, account_id: &[u8; 32], source: u8
     drop_pending(tx, account_id)?;
     drop_claims(tx, account_id)?;
     drop_waiting_rows(tx, account_id)?;
+    give_up(tx, account_id, None)?;
     tx.execute("UPDATE rotation_state SET pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
     Ok(())
 }

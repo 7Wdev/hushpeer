@@ -589,6 +589,58 @@ fn a_way_in_that_is_dated_after_the_block_shuts_the_door() {
     }
 }
 
+/// orch's implementor (issue #1): what V wrote to him before the block isn't sent any more, by any way, also
+/// once he's unblocked and a contact again. On the device that blocks, on one that hears of it, and on one that
+/// hears of it only when it's over, and he's back. What V writes after that goes.
+#[test]
+fn what_was_written_before_a_block_never_goes_again() {
+    let writes = |o: &Own, at: usize, n: u8, who: [u8; 32], to: usize, acked: i64| {
+        let conv = &hp_crypto::hash(&o.id(to))[..16];
+        let c = o.d[at].store.conn();
+        c.execute("INSERT OR IGNORE INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![conv, &o.id(to)[..]]).unwrap();
+        c.execute(
+            "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, acked) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1, x'00', 0, ?6)",
+            params![conv, &[n; 8][..], &who[..], &o.d[at].id()[..], o.now as i64, acked],
+        )
+        .unwrap();
+    };
+    let acked = |o: &Own, at: usize| -> Vec<(u8, i64)> {
+        let mut st = o.d[at].store.conn().prepare("SELECT message_id, acked FROM message ORDER BY message_id").unwrap();
+        st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?[0], r.get(1)?))).unwrap().map(|r| r.unwrap()).collect()
+    };
+    let mut o = Own::new("bl-before", 3_500, 3, 2);
+    let me = o.d[0].account.account_id;
+    for who in [0, 1] {
+        o.comes(0, who, None);
+    }
+    o.all_hear();
+    for at in 0..3 {
+        writes(&o, at, 1, me, 0, 0);
+        writes(&o, at, 2, me, 0, 1); // acknowledged
+        writes(&o, at, 3, o.id(0), 0, 0); // his own
+        writes(&o, at, 4, me, 1, 0); // to somebody else
+    }
+    o.blocks(0, 0, false);
+    // the third device hears nothing until he's back
+    o.sends(0, 1, false);
+    for at in [0, 1] {
+        assert_eq!(acked(&o, at), [(1, 2), (2, 1), (3, 0), (4, 0)], "{at}");
+    }
+    assert_eq!(acked(&o, 2)[0], (1, 0));
+    o.unblocks(0, 0);
+    o.comes(0, 0, None);
+    o.sends(0, 1, false);
+    o.now += HOUR;
+    for at in 0..3 {
+        writes(&o, at, 5, me, 0, 0);
+    }
+    o.all_hear();
+    for at in 0..3 {
+        assert_eq!(account::contact_state(&o.d[at].store, &o.id(0)).unwrap(), Some(false), "{at}: a contact again");
+        assert_eq!(acked(&o, at), [(1, 2), (2, 1), (3, 0), (4, 0), (5, 0)], "{at}");
+    }
+}
+
 /// One device removes him while another blocks him, and they hear of each other in either order: the
 /// removal takes nothing out of the block.
 #[test]

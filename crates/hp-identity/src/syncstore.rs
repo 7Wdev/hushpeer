@@ -595,6 +595,7 @@ fn cut_off(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result<Dropp
     drop_contact_state(tx, account)?;
     crate::account::end_join(tx, account)?;
     crate::account::drop_claims(tx, account)?;
+    crate::account::give_up(tx, account, None)?;
     crate::account::drop_waiting_rows(tx, account)
 }
 
@@ -825,7 +826,11 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, by_peer: 
                 _ => None,
             }
         }
-        SyncBody::Block(b) => refresh_block(tx, &b.account_id, cut_rose, news, waiting)?,
+        SyncBody::Block(b) => {
+            // also if it's over already, and the account is a contact again: what was written before it
+            crate::account::give_up(tx, &b.account_id, Some(b.blocked_ms))?;
+            refresh_block(tx, &b.account_id, cut_rose, news, waiting)?
+        }
         SyncBody::Unblock { account_id, .. } => refresh_block(tx, account_id, cut_rose, news, waiting)?,
         // the user wrote or called on another own device: nothing is held back here any more either
         SyncBody::Answered { account_id } => {

@@ -83,6 +83,7 @@ The contact and the sessions are gone by then, so only `s` is needed:
 - **The user chooses:** "Unblock" or "Unblock and invite again". Without the second, talking again takes a new invite, as today.
 - **The link has to be that account's** *(Stand-in)*. `s` is on every device of both sides and in the backup, so whoever gets hold of one could say "unblocked" and add a link of their own, and B would take the stranger for V. So B's app takes a link from an unblock only if its inviter **proves** (manifest) to be the account of that row. Otherwise it goes, and the row stays.
 - It stays parked for `BLOCK_TOLD_FOR` (30 days), as an unblock has to reach devices that are off for long. B deletes `s` once it has it.
+- **What was written before a block isn't sent any more** *(orch's implementor)*. What V wrote to the account before its newest block, and nobody acknowledged, stays in V's chat as not delivered, and goes out by no way after an unblock either. That holds on a device, too, that hears of the block only when it is over.
 - A later block draws a new `s`. A block without a secret (an unproven request, a group member without a session) has nobody to tell, and its unblock is silent.
 
 ### 2.5 A request in the name of a blocked account

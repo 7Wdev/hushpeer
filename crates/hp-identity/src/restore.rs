@@ -376,6 +376,7 @@ fn cut_off_in(tx: &Transaction<'_>, a: &Id) -> Result<()> {
     account::drop_pending(tx, a)?;
     mailbox_store::end_duty(tx, a)?;
     account::drop_waiting_rows(tx, a)?;
+    account::give_up(tx, a, None)?;
     account::drop_claims(tx, a)
 }
 

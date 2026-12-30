@@ -18081,6 +18081,32 @@ mod forward_tests {
         o.cleanup();
     }
 
+    /// What the user wrote to somebody before a block isn't sent again once they are unblocked and a contact
+    /// again (M5c §2.4): neither the resend at their new manifest nor the look for who was written to finds it.
+    #[test]
+    fn what_was_written_before_a_block_is_not_sent_again() {
+        let mut o = linked("rule-b-block", 76);
+        let (own, ed) = (o.e.account_id, o.e.device.device_id);
+        let mut rows = Vec::new();
+        for (i, w) in ["one", "two"].iter().enumerate() {
+            let t = T0 + i as u64;
+            let evs = o.dev_e.send_content(&B, &text(&o.dev_e, &B, w, t), t, &mut o.rng).unwrap();
+            rows.extend(out_rows(&B, &own, &evs).0);
+        }
+        sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &rows, T0 + 2, &mut o.rng, |_| Ok(())).unwrap();
+        assert_eq!(queued_for(&o.store_e, &BD), 2);
+        let open = |s: &Store| -> i64 { s.conn().query_row("SELECT count(*) FROM message WHERE acked = 0", [], |r| r.get(0)).unwrap() };
+        assert_eq!(open(&o.store_e), 2);
+        hp_identity::syncstore::block_with_op(&mut o.store_e, None, &o.e, &B, 1, T0 + 10, &mut o.rng).unwrap();
+        assert_eq!((queued_for(&o.store_e, &BD), open(&o.store_e)), (0, 0));
+        hp_identity::syncstore::unblock_with_op(&mut o.store_e, None, &o.e, &B, T0 + 20, &mut o.rng).unwrap();
+        assert_eq!(forward::queue_resends(&mut o.store_e, &own, &ed, &B, &conv_of(&B), &[BN], T0 + 30).unwrap(), 0);
+        // both stay in the chat, not delivered
+        let kept: i64 = o.store_e.conn().query_row("SELECT count(*) FROM message WHERE delivery < 2 AND deleted = 0", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 2);
+        o.cleanup();
+    }
+
     /// Late acks of mailbox bundles (orch's ruling, issue #1 7951587530): a bundle that carried
     /// mailbox tags is built with the 30-day lifetime, so its purge on day 5 is still its routing
     /// ack; its natural end on day 30 is not.
