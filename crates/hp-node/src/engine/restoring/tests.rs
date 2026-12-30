@@ -361,7 +361,7 @@ fn a_blob_waits_for_the_unlock() {
     assert!(r.link_refused());
     assert_eq!(r.user.asked(), 1);
     r.user.says(true);
-    r.n.e.command(6, Command::ShowPhrase);
+    r.n.e.command(6, Command::ShowPhrase { auth: crate::api::Secret::new("any".into()) });
     assert_eq!(r.user.asked(), 1, "one unlock for both");
     let e = r.events();
     assert!(e.iter().any(|e| matches!(e, Event::Phrase(_))));
@@ -592,7 +592,7 @@ fn a_start_without_the_unlock_searches_after_the_next() {
     r.n.e.resume_search(None, t + 1);
     r.tick(t + 250);
     assert!(r.n.live().recovery_tags(t + 250).is_empty() && r.link_refused());
-    r.n.e.command(6, Command::ShowPhrase);
+    r.n.e.command(6, Command::ShowPhrase { auth: crate::api::Secret::new("any".into()) });
     assert_eq!(r.serve(7, &held), held.len() - 1);
     r.tick(t + 500);
     assert_eq!(restored(&r.events()), Some(1));

@@ -599,7 +599,7 @@ pub struct Platform { vault, auth, power, multicast, lan_interfaces, net, clock,
 ### 7.2 Commands implemented in M3
 
 The commands are:
-- `CreateAccount { display_name }`, `RestoreFromPhrase { words, display_name }`, `ShowPhrase`;
+- `CreateAccount { display_name }`, `RestoreFromPhrase { words, display_name }`, `ShowPhrase { auth }` (as built since 2026-12-30: `auth` is the user authentication for this command alone, M5a §3.5; a wrong one gives `Error { NotAllowed }`);
 - `SetProfile { display_name }`;
 - `CreateInvite { kind: Single | Reusable }`, `RevokeInvite { id }`, `OpenInvite { link }`, `AnswerRequest { id, accept }`;
 - `Block { conv }`, `Unblock { conv }`;

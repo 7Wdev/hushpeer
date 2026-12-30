@@ -302,7 +302,7 @@ impl Engine {
             EngineInput::Command(id, c) => {
                 let reads = matches!(
                     c,
-                    Command::ShowPhrase
+                    Command::ShowPhrase { .. }
                         | Command::ListConversations
                         | Command::ListOwnDevices
                         | Command::ListMailboxes

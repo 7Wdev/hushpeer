@@ -195,8 +195,10 @@ pub enum Command {
     /// it is over. Until then it backs nothing up itself and `LinkDevice` is refused
     /// (`ErrorKind::Restoring`).
     RestoreAccount { words: Phrase, display_name: String },
-    /// The account's 24 words (`Event::Phrase`; needs user authentication on a real device).
-    ShowPhrase,
+    /// The account's 24 words (`Event::Phrase`). `auth` unlocks the account slot for this command
+    /// alone (M3 §7.3), as for `ConfirmLink`: a minute with the unlocked app shows no words. A wrong
+    /// one gives `Error { NotAllowed }` and changes nothing.
+    ShowPhrase { auth: Secret },
     CreateInvite { reusable: bool },
     RevokeInvite { id: i64 },
     OpenInvite { link: String },

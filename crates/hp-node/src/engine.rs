@@ -2737,7 +2737,7 @@ impl Engine {
         }
         // M5a §3.4: once its manifest is stored, a leaving device only shows what it has: what it
         // made or changed now would be lost with it
-        if self.live.as_ref().is_some_and(|l| l.leave.is_some()) && !matches!(c, Command::RevokeDevice { .. } | Command::EraseNow { .. } | Command::ShowPhrase | Command::ListConversations | Command::ShowSafetyCode { .. } | Command::LoadMessages { .. } | Command::Stats) {
+        if self.live.as_ref().is_some_and(|l| l.leave.is_some()) && !matches!(c, Command::RevokeDevice { .. } | Command::EraseNow { .. } | Command::ShowPhrase { .. } | Command::ListConversations | Command::ShowSafetyCode { .. } | Command::LoadMessages { .. } | Command::Stats) {
             return err(&self.ev, Some(id), ErrorKind::NotAllowed, "this device is leaving the account");
         }
         if self.link_command(id, &c, now) {
@@ -2984,15 +2984,19 @@ impl Engine {
                 self.leave_tick(now);
                 return;
             }
-            Command::ShowPhrase => match live.account.root_seed(&live.store, &mut *self.plat.vault, &mut *self.plat.auth) {
-                Ok(seed) => {
-                    let m = hp_crypto::mnemonic_from_seed(&seed);
-                    let _ = self.ev.send(Event::Phrase(crate::api::Phrase::new(m.expose_secret().to_string())));
-                    // M5a §6.3 step 1: this unlock also serves a restored blob that waits for one
-                    self.unlocked(&seed, now);
+            Command::ShowPhrase { auth } => {
+                // the command's own passphrase, never the one given at the start (M3 §7.3)
+                let mut a = auth.with_secret(hp_platform::FixedAuth::new);
+                match live.account.root_seed(&live.store, &mut *self.plat.vault, &mut a) {
+                    Ok(seed) => {
+                        let m = hp_crypto::mnemonic_from_seed(&seed);
+                        let _ = self.ev.send(Event::Phrase(crate::api::Phrase::new(m.expose_secret().to_string())));
+                        // M5a §6.3 step 1: this unlock also serves a restored blob that waits for one
+                        self.unlocked(&seed, now);
+                    }
+                    Err(_) => err(&self.ev, Some(id), ErrorKind::NotAllowed, "user authentication failed"),
                 }
-                Err(e) => err(&self.ev, Some(id), ErrorKind::NotAllowed, &format!("{e:?}")),
-            },
+            }
             Command::Unblock { conv } => {
                 // the inviter of a join that the block ended may have left nothing but the block
                 let Some(peer) = live.peer_of(&conv.0).or_else(|| live.dev.blocked.iter().find(|a| conv_of(a) == conv.0).copied()) else {
@@ -15648,7 +15652,7 @@ mod duty_tests {
             Command::Block { .. } => false,
             Command::CreateAccount { .. }
             | Command::RestoreAccount { .. }
-            | Command::ShowPhrase
+            | Command::ShowPhrase { .. }
             | Command::CreateInvite { .. }
             | Command::RevokeInvite { .. }
             | Command::OpenInvite { .. }

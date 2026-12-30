@@ -363,7 +363,7 @@ Flash may still keep old blocks of the database; they hold only sealed values wh
 
 On a phone the platform vault will ask for biometrics or the device PIN (a later milestone). Until then the vault is the passphrase vault (M1a §2.2), and `hp-cli` starts with the passphrase from a file or stdin (`FixedAuth`), which unlocks the device slot at start.
 
-For `ConfirmLink` and `RevokeDevice`, the command carries **its own** passphrase in `api::Secret` (a wiped handle like `api::Phrase`; its `Debug` prints nothing). The engine unwraps the **account** slot with that passphrase, never with the one given at start. A wrong passphrase gives `Error { NotAllowed }` and changes nothing. `hp-cli` reads it from the command's JSON field `auth`. Confirmed by orch for M5a only (2026-12-16): this makes a test script hold the passphrase, which is accepted for tests only. **It must not survive into the app**: the platform vaults replace it, and HANDOFF lists it for the UI milestone.
+For `ConfirmLink`, `RevokeDevice`, `EraseNow` and `ShowPhrase` (the last by orch, 8217466412), the command carries **its own** passphrase in `api::Secret` (a wiped handle like `api::Phrase`; its `Debug` prints nothing). The engine unwraps the **account** slot with that passphrase, never with the one given at start. A wrong passphrase gives `Error { NotAllowed }` and changes nothing. `hp-cli` reads it from the command's JSON field `auth`. Confirmed by orch for M5a only (2026-12-16): this makes a test script hold the passphrase, which is accepted for tests only. **It must not survive into the app**: the platform vaults replace it, and HANDOFF lists it for the UI milestone.
 
 ---
 ### 3.6 Own devices watch the account beacon
