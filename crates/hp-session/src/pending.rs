@@ -11,7 +11,7 @@ use hp_wire::consts::{
     fragment_count, BUNDLE_MAX_LIFETIME, ENVELOPE_LEN, FRAGMENTS_UNCHECKED_MAX, FRAGMENT_DATA_LEN, FRAGMENT_FIRST_LEN, FRAGMENT_HASH_LEN, FRAGMENT_OBJECTS_ACCOUNTS, FRAGMENT_OBJECTS_INVITES, FRAGMENT_OBJECTS_MAX,
     FRAGMENT_OBJECTS_PER_LINK, FRAGMENT_OBJECT_LIFE, FRAGMENT_TAGS_MAX, HELD_FRAGMENTS_PER_INDEX,
 };
-use hp_wire::session::{Envelope, Fragment, FragmentPart, ETYPE_CHUNK, ETYPE_INVITE_BUNDLE, ETYPE_RATCHET, ETYPE_REINTRO, ETYPE_REQUEST, ETYPE_SETUP};
+use hp_wire::session::{Envelope, Fragment, FragmentPart, ETYPE_CHUNK, ETYPE_INVITE_BUNDLE, ETYPE_RATCHET, ETYPE_REINTRO, ETYPE_REQUEST, ETYPE_SETUP, ETYPE_UNBLOCK};
 use rand_core::CryptoRng;
 
 use crate::error::SessionError;
@@ -63,6 +63,7 @@ impl Under {
             CoverKind::Invite => matches!(etype, ETYPE_REQUEST | ETYPE_RATCHET | ETYPE_CHUNK),
             CoverKind::Reply => matches!(etype, ETYPE_RATCHET | ETYPE_CHUNK),
             CoverKind::Lan => etype == ETYPE_INVITE_BUNDLE,
+            CoverKind::Unblock => etype == ETYPE_UNBLOCK,
         }
     }
 }

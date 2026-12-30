@@ -64,6 +64,16 @@ pub struct Stopped {
     cpu: Option<SimCpu>,
 }
 
+/// An empty place for the store of a new app, its own also when two tests that run side by side give
+/// their apps the same name. (Two did: each deleted the other's store, and one of them failed.)
+fn fresh_dir(name: &str) -> PathBuf {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
 impl Drop for App {
     fn drop(&mut self) {
         self.tx.send(Command::Shutdown);
@@ -76,37 +86,32 @@ impl Drop for App {
 
 impl App {
     pub fn start(name: &str, world: &World, store: &SimDhtStore, host: HostId, relay: bool, seed: u64) -> Self {
-        let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = fresh_dir(name);
         Self::open(name, world, store, host, relay, false, seed, dir, Arc::new(SystemClock), old_phone(name))
     }
 
     /// As `start`, on a phone modelled by `cpu` (whatever `HP_SIM_OLD_PHONE` says).
     pub fn start_on(name: &str, world: &World, store: &SimDhtStore, host: HostId, seed: u64, cpu: SimCpu) -> Self {
-        let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = fresh_dir(name);
         Self::open(name, world, store, host, false, false, seed, dir, Arc::new(SystemClock), Some(cpu))
     }
 
     /// As `start`, with the engine's clock given (M4 §6.3: a clock the test moves forward).
     pub fn start_with_clock(name: &str, world: &World, store: &SimDhtStore, host: HostId, seed: u64, clock: Arc<dyn Clock>) -> Self {
-        let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = fresh_dir(name);
         Self::open(name, world, store, host, false, false, seed, dir, clock, old_phone(name))
     }
 
     /// As `start_with_clock`, relay or not (M5a §9.2 M1, M2: one clock that every engine shares
     /// and the test moves forward).
     pub fn start_clocked(name: &str, world: &World, store: &SimDhtStore, host: HostId, relay: bool, seed: u64, clock: Arc<dyn Clock>) -> Self {
-        let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = fresh_dir(name);
         Self::open(name, world, store, host, relay, false, seed, dir, clock, old_phone(name))
     }
 
     /// As `start`, for a node that looks for no anchors (tests of the tag directory).
     pub fn start_unanchored(name: &str, world: &World, store: &SimDhtStore, host: HostId, seed: u64) -> Self {
-        let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = fresh_dir(name);
         Self::open(name, world, store, host, false, true, seed, dir, Arc::new(SystemClock), old_phone(name))
     }
 
@@ -725,7 +730,7 @@ fn a_block_survives_phrase_recovery_through_the_backup_at_the_anchor() {
     b.tx.send(Command::OpenInvite { link });
     b.wait(120, "contact at B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
     let ab: ConvId = a.wait(60, "contact at A", |e| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None });
-    a.tx.send(Command::ShowPhrase);
+    a.tx.send(Command::ShowPhrase { auth: hp_node::api::Secret::new("any".into()) });
     let words = a.wait(10, "the phrase", |e| if let Event::Phrase(p) = e { Some(p.clone()) } else { None });
     assert_eq!(words.word_count(), 24);
     assert_eq!(format!("{words:?}"), "Phrase(24 words)", "Debug never shows the words"); // word for word: "word" is a word of the list, too
@@ -1455,7 +1460,7 @@ fn backup_from_a_mailbox(tag: &str, dht: Option<DhtTiming>) -> Duration {
     }
     drop(x);
     a.tx.send(Command::SetSetting(hp_node::api::Setting::ReadReceipts(false)));
-    a.tx.send(Command::ShowPhrase);
+    a.tx.send(Command::ShowPhrase { auth: hp_node::api::Secret::new("any".into()) });
     let words = a.wait(10, "the phrase", |e| if let Event::Phrase(p) = e { Some(p.clone()) } else { None });
     let keys = RecoveryKeys::derive(&words.with_words(hp_crypto::bip39::seed_from_mnemonic).expect("the phrase"));
     let r_id = r.peek(|s| hp_identity::Account::load(s).unwrap().account_id);
@@ -1619,7 +1624,7 @@ fn recovery(tag: &str, Case { reachable, one_left, liars }: Case) {
     a.tx.send(Command::Block { conv: ae });
     a.wait(10, "the block", |e| matches!(e, Event::Blocked { blocked: true, .. }).then_some(()));
     drop(e);
-    a.tx.send(Command::ShowPhrase);
+    a.tx.send(Command::ShowPhrase { auth: hp_node::api::Secret::new("any".into()) });
     let words = a.wait(10, "the phrase", |e| if let Event::Phrase(p) = e { Some(p.clone()) } else { None });
     let keys = RecoveryKeys::derive(&words.with_words(hp_crypto::bip39::seed_from_mnemonic).expect("the phrase"));
     let a_id = a.peek(|s| hp_identity::Account::load(s).expect("A's account").account_id);
@@ -2214,7 +2219,7 @@ fn m10_every_contact_drops_the_old_device_that_still_runs() {
         a.conv_named(120, name);
         convs.push(peer.conv_named(60, "A"));
     }
-    a.tx.send(Command::ShowPhrase);
+    a.tx.send(Command::ShowPhrase { auth: hp_node::api::Secret::new("any".into()) });
     let words = a.wait(10, "the phrase", |e| if let Event::Phrase(p) = e { Some(p.clone()) } else { None });
     let keys = RecoveryKeys::derive(&words.with_words(hp_crypto::bip39::seed_from_mnemonic).expect("the phrase"));
     let id = |n: &App| n.peek(|s| hp_identity::Account::load(s).unwrap().account_id);
@@ -2339,4 +2344,252 @@ fn both_ends_of_a_join_hold_the_same_secret() {
         assert!(both.0 == both.1, "reusable {reusable}, twice {twice}: not the same");
         assert!(seen.insert(both.0), "each contact has one of its own");
     }
+}
+
+// ------------------------------------------------------------------------------------------------
+// M4 §6.1, *Senders*: a sender's anchor takes its messages to the recipient's (orch, issue #1,
+// 8199861527).
+
+/// Two contacts who can't reach each other, each at relays of its own.
+struct Apart {
+    world: World,
+    store: SimDhtStore,
+    relays: Vec<App>,
+    a: App,
+    b: App,
+    /// The conversation at A and at B.
+    conv: (ConvId, ConvId),
+}
+
+const A_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 11);
+
+/// `split`: there are two relays, and each of A and B reaches one of them only. Else there are six,
+/// which both can reach.
+fn apart(tag: &str, split: bool) -> Apart {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let ha = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, A_IP);
+    let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 12));
+    let hr: Vec<HostId> = (0..if split { 2 } else { 6 }).map(|i| world.add_host(Ipv4Addr::new(203, 0, 113 + i, 20), None)).collect();
+    if split {
+        world.block(ha, hr[1]);
+        world.block(hb, hr[0]);
+    }
+    let mut relays: Vec<App> = hr.iter().enumerate().map(|(i, h)| App::start(&format!("{tag}-r{i}"), &world, &store, *h, true, 20 + i as u64)).collect();
+    for r in &mut relays {
+        accounts(&mut [r], &["R"]);
+        r.wait(60, "relay", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("RelayReady")).then_some(()));
+    }
+    let mut a = App::start(&format!("{tag}-a"), &world, &store, ha, false, 1);
+    let mut b = App::start(&format!("{tag}-b"), &world, &store, hb, false, 2);
+    accounts(&mut [&mut a, &mut b], &["A", "B"]);
+    a.tx.send(Command::CreateInvite { reusable: false });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    b.tx.send(Command::OpenInvite { link });
+    let added = |e: &Event| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None };
+    let cb = b.wait(120, "contact at B", added);
+    let ca = a.wait(60, "contact at A", added);
+    reachable(&mut a, &mut b);
+    for n in [&mut a, &mut b] {
+        n.wait(120, "registered at an anchor", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:") && !stage.starts_with("Registered { ok: 0")).then_some(()));
+    }
+    // the sets and manifests settle, then there is no way between the two any more
+    std::thread::sleep(Duration::from_secs(10));
+    world.block(ha, hb);
+    let (sa, sb) = (a.stop(), b.stop());
+    Apart { a: App::reopen(sa), b: App::reopen(sb), world, store, relays, conv: (ca, cb) }
+}
+
+/// Somebody who knows B's tags, X, says that it is B's anchor, takes what comes and says nothing.
+/// B's message is at B's anchor all the same within 30 s, and B has it soon after it comes back. A's
+/// address never comes to X.
+#[test]
+fn a_message_is_taken_to_the_recipients_anchor_past_one_who_only_says_so() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut p = apart("past", true);
+    p.a.wait(60, "A's account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    p.b.wait(60, "B's account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    let tags: Vec<[u8; 8]> = p.b.peek(|s| {
+        let me = hp_identity::account::Account::load(s).unwrap();
+        let k = hp_crypto::SecretBytes::from_array(*hp_identity::account::own_aks(s, &me).unwrap().tag_key.expose_secret());
+        let now = SystemClock.now_ms() / hp_wire::consts::TAG_EPOCH.as_millis() as u64;
+        [now, now + 1].iter().map(|e| hp_crypto::tag(&k, hp_crypto::TagKind::Device(&me.device.device_id), *e)).collect()
+    });
+    p.b.wait(120, "B at its anchor", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:") && !stage.starts_with("Registered { ok: 0")).then_some(()));
+    // X, a relay with a client of its own that registers B's tags. Neither A nor B anchors there
+    let hx = p.world.add_host(Ipv4Addr::new(203, 0, 119, 20), None);
+    p.world.block(p.a.host, hx);
+    p.world.block(p.b.host, hx);
+    let mut x = App::start("past-x", &p.world, &p.store, hx, true, 9);
+    accounts(&mut [&mut x], &["X"]);
+    x.wait(60, "relay", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("RelayReady")).then_some(()));
+    let hy = p.world.add_host(Ipv4Addr::new(192, 0, 2, 66), None);
+    for r in &p.relays {
+        p.world.block(r.host, hy);
+    }
+    let mut cfg = hp_net::node::NetConfig::new(false);
+    cfg.pow_bits = 4;
+    let mut y = hp_netsim::SimNode::start(&p.world, &p.store, hy, cfg, 77);
+    y.net.send(hp_net::node::NetCmd::SetMyTags { tags: hp_net::tagdir::Tags(tags), held: Default::default() });
+    let end = Instant::now() + Duration::from_secs(120);
+    while !std::iter::from_fn(|| y.events.try_recv().ok()).any(|e| matches!(e, hp_net::node::NetEvent::Registered { ok: 2.., .. })) {
+        assert!(Instant::now() < end, "X never said that it is B's anchor");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    p.world.tap(hx);
+    let saved = p.b.stop();
+    std::thread::sleep(Duration::from_secs(5));
+    let bundles = |s: &mut Store| -> Vec<Vec<u8>> { s.conn().prepare("SELECT bundle_id FROM outbox WHERE bundle_id IS NOT NULL").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect() };
+    let before = p.a.peek(bundles);
+    let t = Instant::now();
+    p.a.tx.send(Command::SendText { conv: p.conv.0, text: "past X".into(), reply_to: None, preview: None });
+    let ids = p.a.until_store(20, "the message's bundle", |s| Some(bundles(s).into_iter().filter(|i| !before.contains(i)).collect::<Vec<_>>()).filter(|v| !v.is_empty()));
+    let has = |s: &mut Store| s.relay().carried().unwrap().iter().any(|c| ids.iter().any(|i| i[..] == c.1[..])).then_some(());
+    p.relays[1].until_store(30, "it at B's anchor", has);
+    eprintln!("[past] at B's anchor after {:?}", t.elapsed());
+    x.until_store(10, "X took it too", has);
+    let t = Instant::now();
+    p.b = App::reopen(saved);
+    p.b.wait(60, "the message", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == "past X").then_some(()));
+    eprintln!("[past] B has it {:?} after it came back", t.elapsed());
+    assert!(!p.world.tapped().is_empty(), "control: somebody came to X");
+    assert!(p.world.tapped().iter().all(|s| *s.ip() != A_IP), "X saw A's address");
+    y.shutdown();
+}
+
+/// Whoever wants word of a tag hears "brought" once a message for it is at the recipient's anchor, and
+/// "nobody" for one that nobody announces. And a piece that lies at somebody else's anchor comes over the
+/// own one, so that relay never sees the address of who wants it (M5b layouts §5.5).
+#[test]
+fn an_anchor_says_what_came_of_an_errand_and_fetches_a_piece() {
+    use hp_net::node::{NetCmd, NetEvent};
+    use hp_net::tagdir::{Sealed, Tags};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut p = apart("errand", true);
+    p.a.wait(60, "A's account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    p.b.wait(60, "B's account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    for (n, who) in [(&mut p.a, "A at its anchor"), (&mut p.b, "B at its anchor")] {
+        n.wait(120, who, |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:") && !stage.starts_with("Registered { ok: 0")).then_some(()));
+    }
+    let to_b = p.b.peek(|s| {
+        let me = hp_identity::account::Account::load(s).unwrap();
+        let k = hp_crypto::SecretBytes::from_array(*hp_identity::account::own_aks(s, &me).unwrap().tag_key.expose_secret());
+        hp_crypto::tag(&k, hp_crypto::TagKind::Device(&me.device.device_id), SystemClock.now_ms() / hp_wire::consts::TAG_EPOCH.as_millis() as u64)
+    });
+    // Z is at A's relay and can't reach B's; W is at B's, with a piece of its own there
+    const Z_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 77);
+    let (hz, hw) = (p.world.add_host(Z_IP, None), p.world.add_host(Ipv4Addr::new(192, 0, 2, 78), None));
+    p.world.block(hz, p.relays[1].host);
+    p.world.block(hw, p.relays[0].host);
+    p.world.block(hz, hw);
+    p.world.tap(p.relays[1].host);
+    let node = |h, seed| {
+        let mut cfg = hp_net::node::NetConfig::new(false);
+        cfg.pow_bits = 4;
+        hp_netsim::SimNode::start(&p.world, &p.store, h, cfg, seed)
+    };
+    let (mut z, mut w) = (node(hz, 77), node(hw, 78));
+    fn wait<T>(n: &mut hp_netsim::SimNode, what: &str, mut f: impl FnMut(NetEvent) -> Option<T>) -> T {
+        let end = Instant::now() + Duration::from_secs(120);
+        loop {
+            match n.events.try_recv() {
+                Ok(e) => {
+                    if let Some(t) = f(e) {
+                        return t;
+                    }
+                }
+                Err(_) => {
+                    assert!(Instant::now() < end, "{what}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    let (piece, none, nowhere) = ([0xA1; 8], [0xA2; 8], [0xA3; 8]);
+    w.net.send(NetCmd::SetObject(vec![(piece, Sealed(vec![7; 5_000]))]));
+    // an anchor serves whoever has a tag there
+    for (n, t) in [(&z, [0xB1; 8]), (&w, [0xB2; 8])] {
+        n.net.send(NetCmd::SetMyTags { tags: Tags(vec![t]), held: Default::default() });
+    }
+    let at = wait(&mut w, "W has an anchor", |e| if let NetEvent::Anchors(a) = e { a.0.first().copied() } else { None });
+    let (mut by, mut on) = (None, false);
+    wait(&mut z, "Z has an anchor", |e| {
+        match e {
+            NetEvent::AnchorLinks(v) => by = v.first().copied(),
+            NetEvent::Registered { ok: 1.., .. } => on = true,
+            _ => {}
+        }
+        by.filter(|_| on)
+    });
+    let by = by.unwrap();
+    std::thread::sleep(Duration::from_secs(5));
+
+    let t = Instant::now();
+    z.net.send(NetCmd::TakeThere { by, tags: Tags(vec![to_b, nowhere]) });
+    p.a.tx.send(Command::SendText { conv: p.conv.0, text: "an errand".into(), reply_to: None, preview: None });
+    let mut heard = std::collections::BTreeMap::new();
+    wait(&mut z, "word of both tags", |e| {
+        if let NetEvent::There(v) = e {
+            for (tag, what) in v {
+                eprintln!("[errand] {what:?} after {:?}", t.elapsed());
+                heard.insert(tag.0, what);
+            }
+        }
+        (heard.len() == 2).then_some(())
+    });
+    use hp_wire::net::ThereStatus::{Brought, Nobody};
+    assert_eq!((heard[&to_b], heard[&nowhere]), (Brought, Nobody));
+    p.b.wait(60, "the message", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == "an errand").then_some(()));
+
+    let t = Instant::now();
+    z.net.send(NetCmd::AskThrough { by, at, tags: Tags(vec![piece, none]) });
+    let mut got = std::collections::BTreeMap::new();
+    wait(&mut z, "both answers", |e| {
+        match e {
+            NetEvent::ObjectPiece { by, tag, piece } => {
+                assert!(by.0 == at.node_key);
+                got.insert(tag.0, piece.map(|p| p.0.len()));
+            }
+            NetEvent::There(v) => panic!("{v:?}"),
+            _ => {}
+        }
+        (got.len() == 2).then_some(())
+    });
+    eprintln!("[errand] the piece after {:?}", t.elapsed());
+    assert_eq!((got[&piece], got[&none]), (Some(5_000), None));
+    assert!(!p.world.tapped().is_empty(), "control: somebody came to B's anchor");
+    assert!(p.world.tapped().iter().all(|s| *s.ip() != Z_IP), "B's anchor saw Z's address");
+    z.shutdown();
+    w.shutdown();
+}
+
+/// What a message takes between two contacts whose punch fails, both on, 30 each way: over what the
+/// two have found for it (`HP_SIM_SPLIT` unset: a relayed link, or a link to the other one's anchor),
+/// or from anchor to anchor alone (`HP_SIM_SPLIT=1`: neither reaches the other's relay).
+#[test]
+#[ignore]
+fn latency_chat_without_a_direct_link() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let split = std::env::var("HP_SIM_SPLIT").is_ok_and(|v| v == "1");
+    let mut p = apart("chat", split);
+    for (n, who) in [(&mut p.a, "A"), (&mut p.b, "B")] {
+        n.wait(60, who, |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+        n.wait(120, "at its anchor", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:") && !stage.starts_with("Registered { ok: 0")).then_some(()));
+    }
+    let (mut first, mut rest) = (Vec::new(), Vec::new());
+    for i in 0..60 {
+        let (from, to, conv) = if i % 2 == 0 { (&mut p.a, &mut p.b, p.conv.0) } else { (&mut p.b, &mut p.a, p.conv.1) };
+        to.log.clear();
+        let text = format!("message {i}");
+        let t = Instant::now();
+        from.tx.send(Command::SendText { conv, text: text.clone(), reply_to: None, preview: None });
+        to.wait(120, "the message", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == text).then_some(()));
+        if i < 2 { &mut first } else { &mut rest }.push(t.elapsed().as_secs_f64());
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    eprintln!("[latency] the first each way: {first:.2?}");
+    report(if split { "chat from anchor to anchor" } else { "chat, punch fails, six relays" }, &rest, "none; information");
 }

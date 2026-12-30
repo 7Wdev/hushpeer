@@ -53,6 +53,7 @@ use crate::blockstore::{self, HowBlocked};
 use crate::error::{IdentityError, Result};
 use crate::mailbox_store::{self, MailboxNews};
 use crate::names::{normalize_name, skeleton};
+use crate::own_again::Dropped;
 use crate::sync::{aks_order, aks_tie_wins, op_sender_ok, sender_ok, AksOrder, BlockState, SyncClock};
 use crate::syncrepair::{
     aks_entry, build_digest, build_lists, compare, covered, gone_entry, guarded_by, kind_digest, kind_entries, lww_entry, needs, owner_key, removal_deletes,
@@ -447,6 +448,8 @@ pub struct Applied {
     pub mailbox: MailboxNews,
     /// What a `ContactAdded` took from what this device had of that contact, for the node.
     pub contact: Option<ContactNews>,
+    /// The outbox rows that a `Block` took (M5a §5.3), for the node.
+    pub waiting: Dropped,
     pub(crate) aks: AksHeard,
 }
 
@@ -517,8 +520,9 @@ fn removal_body(removal: u8, owner: &[u8]) -> Option<SyncBody> {
 /// with no `Block` row at all (blocked before sync ops were made) keeps its row. While a `Block`
 /// stands, a blocked owner's mailbox duty ends here (§5.6; `news.duties_changed` when one did);
 /// [`receive`] deletes its bucket after the commit. `first_word`: the op told of a newer `Block` of
-/// the account than any known here ([`BlockState::cut`] rose).
-fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], first_word: bool, news: &mut MailboxNews) -> Result<Option<Effect>> {
+/// the account than any known here ([`BlockState::cut`] rose). `waiting`: the outbox rows that went
+/// with a block (§5.3).
+fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], first_word: bool, news: &mut MailboxNews, waiting: &mut Dropped) -> Result<Option<Effect>> {
     let st = block_state(tx, account)?;
     let was = tx.query_row("SELECT 1 FROM blocklist WHERE account_id = ?1", [&account[..]], |_| Ok(())).optional()?.is_some();
     match st.newest_live() {
@@ -528,7 +532,7 @@ fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], first_wor
             if was {
                 return Ok(None);
             }
-            cut_off(tx, account)?;
+            *waiting = cut_off(tx, account)?;
             Ok(Some(Effect::Blocked(*account)))
         }
         None if was && !st.blocks.is_empty() => {
@@ -546,7 +550,7 @@ fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], first_wor
         // alone): the contact from before it goes, as if both had come in their order
         None if first_word && lww_id(tx, sync_kind::CONTACT_ADDED, account)?.is_none() && is_contact(tx, account)? => {
             news.duties_changed |= mailbox_store::end_duty(tx, account)?;
-            cut_off(tx, account)?;
+            *waiting = cut_off(tx, account)?;
             Ok(Some(Effect::ContactRemoved(*account)))
         }
         None => Ok(None),
@@ -582,14 +586,16 @@ fn is_contact(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result<bo
     Ok(tx.query_row("SELECT 1 FROM contact WHERE account_id = ?1", [&account[..]], |_| Ok(())).optional()?.is_some())
 }
 
-/// What a block takes from an account at once: every session, and a join under way with all it has.
-/// Nothing is taken from a blocked account and nothing goes to it.
-fn cut_off(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result<()> {
+/// What a block takes from an account at once: every session, a join under way with all it has, and
+/// the outbox rows to it, which it returns (§5.3). Nothing is taken from a blocked account and
+/// nothing goes to it.
+fn cut_off(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result<Dropped> {
     tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account[..]])?;
     tx.execute("DELETE FROM session_number WHERE account_id = ?1", [&account[..]])?;
     drop_contact_state(tx, account)?;
     crate::account::end_join(tx, account)?;
-    crate::account::drop_claims(tx, account)
+    crate::account::drop_claims(tx, account)?;
+    crate::account::drop_waiting_rows(tx, account)
 }
 
 /// The rows `account::block` deletes but the sessions and their numbers, which the caller does (its
@@ -763,7 +769,7 @@ fn aks_wins_here(tx: &Transaction<'_>, sealer: &ColumnSealer, own: &OwnDevices, 
 /// that a `MailboxChoice` or a `MailboxDuty` carries; `by_peer`: another own device made the op;
 /// `cut_rose`: [`put_row`]'s answer.
 #[allow(clippy::too_many_arguments)]
-fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, by_peer: bool, cut_rose: bool, sealing: &mut Sealing<'_>, news: &mut MailboxNews, contact: &mut Option<ContactNews>, now_ms: u64) -> Result<Option<Effect>> {
+fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, by_peer: bool, cut_rose: bool, sealing: &mut Sealing<'_>, news: &mut MailboxNews, contact: &mut Option<ContactNews>, waiting: &mut Dropped, now_ms: u64) -> Result<Option<Effect>> {
     Ok(match body {
         SyncBody::ContactUpdate { account_id, nickname, verified } => {
             let nick = (!nickname.0.is_empty()).then(|| normalize_name(&nickname.0));
@@ -819,8 +825,8 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, by_peer: 
                 _ => None,
             }
         }
-        SyncBody::Block(b) => refresh_block(tx, &b.account_id, cut_rose, news)?,
-        SyncBody::Unblock { account_id, .. } => refresh_block(tx, account_id, cut_rose, news)?,
+        SyncBody::Block(b) => refresh_block(tx, &b.account_id, cut_rose, news, waiting)?,
+        SyncBody::Unblock { account_id, .. } => refresh_block(tx, account_id, cut_rose, news, waiting)?,
         // the user wrote or called on another own device: nothing is held back here any more either
         SyncBody::Answered { account_id } => {
             (tx.execute("UPDATE contact SET unanswered = 0 WHERE account_id = ?1 AND unanswered = 1", [&account_id[..]])? > 0).then_some(Effect::ContactChanged(*account_id))
@@ -1175,7 +1181,7 @@ fn apply_op_in(
         (SyncBody::Block(b), Some(_)) => Some((b.account_id, blockstore::ways_at_block(tx, &b.account_id)?)),
         _ => None,
     };
-    out.effect = apply_body(tx, own, &op.body, op.id.device_id != own.device, cut_rose, &mut Sealing { sealer, rng }, &mut out.mailbox, &mut out.contact, now_ms)?;
+    out.effect = apply_body(tx, own, &op.body, op.id.device_id != own.device, cut_rose, &mut Sealing { sealer, rng }, &mut out.mailbox, &mut out.contact, &mut out.waiting, now_ms)?;
     if let Some((who, ways)) = &ways {
         blockstore::say_blocked_ways(tx, sealer, rng, own, who, ways, now_ms)?;
     }
@@ -2196,6 +2202,8 @@ pub struct Answer {
     pub mailbox: MailboxNews,
     /// What a `ContactAdded` took from what this device had of that contact, for the node.
     pub contact: Option<ContactNews>,
+    /// The outbox rows that a `Block` took (M5a §5.3), for the node.
+    pub waiting: Dropped,
     /// It sent the own address key set that stands here now, or will once its manifest is here
     /// ([`aks_waits`]): then it wants to be shown that this device holds it, by a digest
     /// (`aks_lag`; orch, 7972913017).
@@ -2222,6 +2230,7 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
         ans.caught_up = matches!(a.aks, AksHeard::Same { caught_up: true });
         let sessions_gone = a.contact.as_ref().is_some_and(|c| !c.removed.is_empty());
         ans.contact = a.contact;
+        ans.waiting = a.waiting;
         if let Some(Effect::Blocked(acc) | Effect::ContactRemoved(acc)) = a.effect {
             mailbox_store::drop_owner_bucket(store, &acc);
         }

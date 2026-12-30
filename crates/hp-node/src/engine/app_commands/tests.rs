@@ -58,7 +58,7 @@ impl E {
         self.next += 1;
         self.eng.input(EngineInput::Command(self.next, c));
         self.eng.commit_and_release();
-        std::iter::from_fn(|| self.evr.try_recv().ok()).filter(|e| matches!(e, Event::OwnDevices { .. } | Event::Mailboxes { .. } | Event::Error { .. })).collect()
+        std::iter::from_fn(|| self.evr.try_recv().ok()).filter(|e| matches!(e, Event::OwnDevices { .. } | Event::Mailboxes { .. } | Event::SafetyCode { .. } | Event::ContactChanged { .. } | Event::Conversations(_) | Event::Error { .. })).collect()
     }
 
     fn devices(&mut self) -> Vec<OwnDeviceItem> {
@@ -201,4 +201,152 @@ fn an_exclusion_that_changes_nothing_makes_no_op() {
     let k = kind(e.ask(Command::ExcludeMailbox { conv: ConvId(conv_of(&own)), excluded: true }));
     assert!(matches!(k, ErrorKind::NotFound | ErrorKind::Invalid), "{k:?}");
     assert!(!mailbox_store::is_excluded(&e.live().store, &own).unwrap());
+}
+
+/// M4 §6.1: which tags the anchors announce as if this device were away: those that others know than
+/// contacts and own devices, and all while somebody who was blocked knows the own set. And whose tags
+/// a device without an anchor may go to itself: its contacts' and its own account's.
+#[test]
+fn tags_that_others_know_get_the_mark_and_only_contacts_tags_are_gone_to() {
+    let mut e = E::new("cmd-held", 73, T0);
+    let live = e.live();
+    let (own, (mine, held)) = live.own_and_anchor_tags();
+    assert!(!own.is_empty() && own.iter().all(|t| mine.contains(t) && !held.contains(t)));
+    let rest: Vec<_> = mine.iter().filter(|t| !own.contains(t)).copied().collect();
+    assert_eq!(held, rest);
+    // an invite's tag, say
+    let invite = [0x49; 8];
+    let mut rng = TestRng::seeded(5);
+    live.router.step(RIn::SetExtraTags(vec![invite]), T0, &mut rng);
+    assert_eq!(live.own_and_anchor_tags().1.1, [invite]);
+    live.store.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, 1)", params![&[0x58u8; 32][..], (T0 + 1_000_000_000) as i64]).unwrap();
+    let (own, (mine, held)) = live.own_and_anchor_tags();
+    assert!(own.is_empty() && held == mine && mine.contains(&invite), "somebody who was blocked knows them all");
+
+    // (the fixture's contact has no address keys: the own account's tag stands for a contact's)
+    let me = live.account.account_id;
+    let b = live.address(&me, None, T0).expect("its tag");
+    assert_eq!(live.contacts_among(vec![b, invite], T0), (vec![b], vec![invite]));
+    // a tag that comes a moment later is looked at, too
+    let c = live.address(&me, None, T0 + 86_400_000).expect("its tag of tomorrow");
+    assert_eq!(live.contacts_among(vec![c], T0 + 2_000), (vec![c], vec![]));
+}
+
+/// M5a §8: another own device links a third one, and later removes it. This device hears of both by
+/// that device's manifests, and says so to its user, once each: whoever has the account's words or an
+/// unlocked device could add one of their own.
+#[test]
+fn a_device_that_another_own_device_adds_or_removes_is_named_to_the_app() {
+    use hp_identity::keys::DeviceKeys;
+    let mut e = E::new("cmd-added", 71, T0);
+    let (n, r) = (e.n, [0x52; 16]);
+    // N's manifest with `r` in it or gone from it, as it reaches E from N
+    let takes = |e: &mut E, add: bool, at: u64| -> Vec<Event> {
+        let mut rng = TestRng::seeded(at);
+        let live = e.eng.live.as_ref().unwrap();
+        let own = live.account.account_id;
+        let keys = live.account.aik(&live.store, &mut *e.eng.plat.vault, &mut hp_platform::NoAuth).unwrap();
+        let (cur, _) = account::load_manifest(&live.store, &own).unwrap().unwrap();
+        let (mut devices, mut revoked) = (cur.devices.clone(), cur.revoked.clone());
+        devices.retain(|d| d.device_id != r);
+        if add {
+            let mut device = DeviceKeys::generate(&mut rng, &[]);
+            device.device_id = r;
+            devices.push(Account { account_id: own, aik_pub: keys.aik_pub.clone(), device, display_name: String::new() }.device_entry(5));
+        } else {
+            revoked.push(r);
+        }
+        let m = hp_identity::manifest::build_manifest(&keys.aik, devices, revoked, cur.version, at / 1000, &mut rng).unwrap();
+        let mut said = Vec::new();
+        // the second time it is no news
+        for _ in 0..2 {
+            while e.evr.try_recv().is_ok() {}
+            let ev = e.eng.ev.clone();
+            let op = IdOp::Control(own, hp_wire::session::ctype::MANIFEST, zeroize::Zeroizing::new(m.clone()), Some(n));
+            e.eng.live.as_mut().unwrap().identity_op(op, None, at, &mut *e.eng.plat.rng, &ev);
+            said.extend(std::iter::from_fn(|| e.evr.try_recv().ok()).filter(|e| matches!(e, Event::DeviceAdded { .. } | Event::DeviceRevoked { .. })));
+        }
+        said
+    };
+    e.live().store.conn().execute("INSERT INTO own_device (device_id, label) VALUES (?1, 'tablet')", params![&r[..]]).unwrap();
+    assert_eq!(takes(&mut e, true, T0 + 1_000), vec![Event::DeviceAdded { device: DeviceId(r), label: "tablet".into() }]);
+    assert_eq!(e.devices().len(), 3);
+    assert_eq!(takes(&mut e, false, T0 + 2_000), vec![Event::DeviceRevoked { device: DeviceId(r), root_exposed_if_unlocked: true }]);
+    assert_eq!(e.devices().len(), 2);
+}
+
+fn refused(v: &[Event]) -> ErrorKind {
+    match v {
+        [Event::Error { command: Some(_), kind, .. }] => *kind,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// HLD §5.3, M1a §10: the code the app shows is the pair's, and the same whichever side asks. The
+/// mark that it was compared and the user's own name last over a restart, and the own other device
+/// hears of them, for its app too.
+#[test]
+fn a_contact_is_compared_marked_and_named() {
+    let mut e = E::new("app-safety", 332, T0);
+    let (conv, own) = (ConvId(conv_of(&B)), e.live().account.account_id);
+    let code = |v: Vec<Event>| match &v[..] {
+        [Event::SafetyCode { conv: c, words, digits, verified }] => {
+            assert_eq!(*c, conv);
+            (words.join(" "), digits.clone(), *verified)
+        }
+        other => panic!("{other:?}"),
+    };
+    // as B's side makes it
+    let (words, digits) = (hp_identity::safety::safety_words(&B, &own).join(" "), hp_identity::safety::safety_digits(&B, &own));
+    assert_eq!(code(e.ask(Command::ShowSafetyCode { conv })), (words.clone(), digits.clone(), false));
+
+    // the own devices know the contact by its `ContactAdded`, without which no op about it is made
+    e.live().store.conn().execute("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (1, ?1, 1, ?2)", params![&B[..], &[1u8; 16][..]]).unwrap();
+    let changed = |nickname: Option<&str>, verified| vec![Event::ContactChanged { conv, nickname: nickname.map(Into::into), verified }];
+    assert_eq!(e.ask(Command::SetVerified { conv, verified: true }), changed(None, true));
+    assert_eq!(e.ask(Command::SetVerified { conv, verified: true }), [], "it is so already");
+    assert_eq!(e.ask(Command::SetNickname { conv, nickname: "  Aunt\u{202e}  Bee ".into() }), changed(Some("Aunt Bee"), true), "normalised, and the mark stays");
+    assert_eq!(e.ask(Command::SetNickname { conv, nickname: "Aunt Bee".into() }), []);
+    assert_eq!(refused(&e.ask(Command::SetNickname { conv, nickname: "x".repeat(65) })), ErrorKind::Invalid);
+    let op: i64 = {
+        let n = e.n;
+        e.live().store.conn().query_row("SELECT count(*) FROM sync_pending WHERE to_device = ?1 AND kind = 3 AND key = ?2", params![&n[..], &B[..]], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(op, 1, "the own other device gets it");
+
+    let mut e = e.restarted(T0 + 1_000);
+    assert_eq!(code(e.ask(Command::ShowSafetyCode { conv })), (words, digits, true));
+    e.live().contacts.get_mut(&B).unwrap().announced = true;
+    match &e.ask(Command::ListConversations)[..] {
+        [Event::Conversations(v)] => assert_eq!((v.len(), v[0].nickname.as_deref(), v[0].verified), (1, Some("Aunt Bee"), true)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.ask(Command::SetNickname { conv, nickname: " ".into() }), changed(None, true), "taken away");
+    assert_eq!(e.ask(Command::SetVerified { conv, verified: false }), changed(None, false));
+
+    // the own other device's op: this app hears of it too
+    let (ev, mut rng) = (e.eng.ev.clone(), TestRng::seeded(6));
+    e.live().store.conn().execute("UPDATE contact SET nickname = 'Bea', verified = 1 WHERE account_id = ?1", params![&B[..]]).unwrap();
+    while e.evr.try_recv().is_ok() {}
+    assert!(e.live().sync_effect(hp_identity::syncstore::Effect::ContactChanged(B), &ev, T0, &mut rng));
+    assert_eq!(std::iter::from_fn(|| e.evr.try_recv().ok()).collect::<Vec<_>>(), changed(Some("Bea"), true));
+}
+
+/// M1a §6.9: a contact whose account nothing has proven yet can't be marked: the code is made of
+/// the account it claims, so it would fit whoever writes in its name. Nor can the own account, or
+/// what is no contact.
+#[test]
+fn an_unproven_contact_is_not_marked() {
+    let mut e = E::new("app-safety-prov", 333, T0);
+    let (conv, own) = (ConvId(conv_of(&B)), e.live().account.account_id);
+    e.live().store.conn().execute("UPDATE contact SET provisional = 1, provisional_until_ms = ?1", params![(T0 + HOUR) as i64]).unwrap();
+    assert_eq!(refused(&e.ask(Command::ShowSafetyCode { conv })), ErrorKind::NotYet);
+    assert_eq!(refused(&e.ask(Command::SetVerified { conv, verified: true })), ErrorKind::NotYet);
+    assert!(matches!(&e.ask(Command::SetNickname { conv, nickname: "Bee".into() })[..], [Event::ContactChanged { verified: false, .. }]), "a name of one's own is no claim");
+    for c in [ConvId([7; 16]), ConvId(conv_of(&own))] {
+        let k = refused(&e.ask(Command::ShowSafetyCode { conv: c }));
+        assert!(matches!(k, ErrorKind::NotFound | ErrorKind::Invalid), "{k:?}");
+        let k = refused(&e.ask(Command::SetVerified { conv: c, verified: true }));
+        assert!(matches!(k, ErrorKind::NotFound | ErrorKind::Invalid), "{k:?}");
+    }
 }

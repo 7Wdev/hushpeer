@@ -69,6 +69,30 @@ impl NodeCache {
     }
 }
 
+/// Whether an address is one of the public network's. Whoever answers a lookup writes what it likes: a
+/// device must not be sent into its own network, or to everybody at once.
+pub fn is_public(v: &std::net::Ipv4Addr) -> bool {
+    let o = v.octets();
+    !(o[0] == 0
+        || o[0] == 10
+        || (o[0] == 100 && (64..128).contains(&o[1]))
+        || o[0] == 127
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 172 && (16..32).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99)
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 198 && (18..20).contains(&o[1]))
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        || o[0] >= 224)
+}
+
+/// What of an answer of the real DHT can be a peer at all.
+fn peers(v: impl IntoIterator<Item = SocketAddrV4>) -> Vec<SocketAddrV4> {
+    v.into_iter().filter(|a| a.port() != 0 && is_public(a.ip())).collect()
+}
+
 pub trait DhtApi: Clone + Send + Sync + 'static {
     /// Spec §3.1: the routing table's nodes, for the node cache. The default is none: a DHT
     /// without a routing table (the simulator's) leaves the cache as it is.
@@ -149,7 +173,7 @@ impl DhtApi for Dht {
         let mut out = Vec::new();
         if let Ok(mut st) = Dht::get_peers(self, id).await {
             while let Some(v) = st.next().await {
-                out.extend(v);
+                out.extend(peers(v));
             }
         }
         out.sort();
@@ -162,7 +186,7 @@ impl DhtApi for Dht {
         let Ok(id) = Id::from_bytes(ih) else { return };
         if let Ok(mut st) = Dht::get_peers(self, id).await {
             while let Some(v) = st.next().await {
-                let v: Vec<SocketAddrV4> = v.into_iter().collect();
+                let v = peers(v);
                 if !v.is_empty() {
                     each(v);
                 }
@@ -198,8 +222,18 @@ impl DhtApi for Dht {
 
 #[cfg(test)]
 mod tests {
-    use super::{NodeCache, NODE_CACHE_MAX};
+    use super::{peers, NodeCache, NODE_CACHE_MAX};
     use std::net::{Ipv4Addr, SocketAddrV4};
+
+    #[test]
+    fn an_answer_cannot_name_this_network_nor_everybody() {
+        let bad = ["0.0.0.1", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.1.1", "172.16.0.1", "172.31.255.1", "192.168.1.1", "198.18.0.1", "224.0.0.251", "239.255.255.250", "255.255.255.255"];
+        let v: Vec<SocketAddrV4> = bad.iter().map(|a| SocketAddrV4::new(a.parse().unwrap(), 1900)).collect();
+        assert_eq!(peers(v), vec![]);
+        let good: Vec<SocketAddrV4> = ["1.1.1.1", "100.63.0.1", "100.128.0.1", "172.32.0.1", "192.0.1.1", "223.255.255.1"].iter().map(|a| SocketAddrV4::new(a.parse().unwrap(), 1900)).collect(); // privacy-check: allow (test values, not real hosts)
+        assert_eq!(peers(good.clone()), good);
+        assert_eq!(peers([SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 0)]), vec![]); // privacy-check: allow (test values, not real hosts)
+    }
 
     #[test]
     fn node_cache_rows_round_trip_and_reject_bad_lengths() {

@@ -17,6 +17,8 @@ pub(super) const ALL: usize = 32;
 pub(super) const BACKUP: usize = 12;
 /// Of them for messages, out ([`For::Seek`]) and in ([`For::Collect`]).
 pub(super) const SEEK: usize = 12;
+/// Beside [`ALL`], an anchor's for its clients ([`For::Taken`]).
+pub(super) const TAKEN: usize = 16;
 
 type Tag = [u8; 8];
 type Infohash = [u8; 20];
@@ -34,9 +36,11 @@ pub(super) enum For {
     Seek,
     /// A restored account's backup.
     Backup,
+    /// Anchor: the same as [`For::Seek`], for its clients (§6.1, *Senders*). Nobody's own lookup waits for one.
+    Taken,
 }
 
-const KINDS: [For; 5] = [For::Relays, For::Join, For::Collect, For::Seek, For::Backup];
+const KINDS: [For; 6] = [For::Relays, For::Join, For::Collect, For::Seek, For::Backup, For::Taken];
 
 /// One lookup: what for, and the infohash.
 pub(super) type Lookup = (For, Infohash);
@@ -72,8 +76,14 @@ impl Lookups {
 
     fn has_place(&self, what: For) -> bool {
         let runs = |of: &[For]| self.running.iter().filter(|(w, _)| of.contains(w)).count();
+        if what == For::Taken {
+            return runs(&[For::Taken]) < TAKEN;
+        }
+        if self.running.len() - runs(&[For::Taken]) >= ALL {
+            return false;
+        }
         match what {
-            For::Relays | For::Join => true,
+            For::Relays | For::Join | For::Taken => true,
             For::Collect | For::Seek => runs(&[For::Collect, For::Seek]) < SEEK,
             For::Backup => runs(&[For::Backup]) < BACKUP,
         }
@@ -81,13 +91,15 @@ impl Lookups {
 
     /// The next lookup to start, if there is a place: call it until it gives none.
     pub fn next(&mut self) -> Option<Lookup> {
-        if self.running.len() >= ALL {
-            return None;
-        }
         let what = KINDS.into_iter().find(|k| self.waiting[*k as usize].iter().any(|w| !w.is_empty()) && self.has_place(*k))?;
         let (_, ih) = self.waiting[what as usize].iter_mut().find_map(VecDeque::pop_front)?;
         self.running.insert((what, ih));
         Some((what, ih))
+    }
+
+    /// How many wait for `what`.
+    pub fn waits(&self, what: For) -> usize {
+        self.waiting[what as usize].iter().map(VecDeque::len).sum()
     }
 
     /// One for `what` runs or waits.

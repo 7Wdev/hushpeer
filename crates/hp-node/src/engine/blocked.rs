@@ -236,11 +236,8 @@ impl Engine {
         for f in fx {
             live.emit_effect(&f, &self.ev);
         }
-        let Some(refresh) = self.run_ops(now) else { return };
-        if refresh {
-            self.refresh_contacts();
-            self.refresh_extra_tags();
-        }
+        let Some(changed) = self.run_ops(now) else { return };
+        self.refresh_changed(&changed);
         if let Some(live) = self.live.as_mut() {
             live.drop_stale_bindings(now, &mut *self.plat.rng);
             if live.dirty || !live.out.is_empty() || !live.sends_due.is_empty() {
@@ -302,10 +299,11 @@ impl Engine {
             EngineInput::Command(id, c) => {
                 let reads = matches!(
                     c,
-                    Command::ShowPhrase
+                    Command::ShowPhrase { .. }
                         | Command::ListConversations
                         | Command::ListOwnDevices
                         | Command::ListMailboxes
+                        | Command::ShowSafetyCode { .. }
                         | Command::LoadMessages { .. }
                         | Command::Stats
                         | Command::FetchPreview { .. }

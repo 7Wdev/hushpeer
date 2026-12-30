@@ -252,20 +252,21 @@ fn header(h: &Headers, name: &str) -> Option<String> {
     h.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
 }
 
-fn dechunk(b: &[u8]) -> Vec<u8> {
+/// A chunked body without its chunk lines. The sizes are the page's own words: one that is larger
+/// than what came takes what came, and one that is no number ends the body.
+fn dechunk(mut rest: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let Some(e) = b[i..].windows(2).position(|w| w == b"\r\n") else { break };
-        let size_s = std::str::from_utf8(&b[i..i + e]).unwrap_or("0");
+    while let Some(e) = rest.windows(2).position(|w| w == b"\r\n") {
+        let (line, after) = rest.split_at(e);
+        let size_s = std::str::from_utf8(line).unwrap_or("0");
         let size = usize::from_str_radix(size_s.split(';').next().unwrap_or("0").trim(), 16).unwrap_or(0);
-        i += e + 2;
         if size == 0 {
             break;
         }
-        let end = (i + size).min(b.len());
-        out.extend_from_slice(&b[i..end]);
-        i = end + 2;
+        let after = after.get(2..).unwrap_or_default();
+        let (data, next) = after.split_at(size.min(after.len()));
+        out.extend_from_slice(data);
+        rest = next.get(2..).unwrap_or_default();
     }
     out
 }
@@ -281,6 +282,8 @@ pub fn scan_html(input: &[u8]) -> (String, String) {
     let mut og_title = None;
     let mut og_desc = None;
     let mut desc = None;
+    // whether a `</title` may still come: a page of nothing but open titles is looked through once
+    let mut closes = true;
     let mut pos = 0;
     while let Some(i) = lower[pos..].find('<') {
         let start = pos + i;
@@ -288,9 +291,10 @@ pub fn scan_html(input: &[u8]) -> (String, String) {
         let tag_end = start + j;
         let tag = &lower[start + 1..tag_end];
         let tag_orig = &text[start + 1..tag_end];
-        if tag.starts_with("title") && title.is_none() {
-            if let Some(k) = lower[tag_end + 1..].find("</title") {
-                title = Some(text[tag_end + 1..tag_end + 1 + k].to_string());
+        if tag.starts_with("title") && title.is_none() && closes {
+            match lower[tag_end + 1..].find("</title") {
+                Some(k) => title = Some(text[tag_end + 1..tag_end + 1 + k].to_string()),
+                None => closes = false,
             }
         } else if tag.starts_with("meta") {
             let prop = attr(tag, tag_orig, "property").or_else(|| attr(tag, tag_orig, "name")).map(|p| p.to_ascii_lowercase());
@@ -402,6 +406,36 @@ fn clean(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    /// Chunked bodies: what a server sends in pieces is whole again, cut off anywhere it is what
+    /// came, and no size that a page makes up is taken for more than that.
+    #[test]
+    fn a_chunked_body_is_joined_and_its_sizes_are_not_believed() {
+        let page = b"<title>Joined</title>\r\n<p>0\r\n\r\n";
+        for n in 1..=page.len() {
+            let mut b = Vec::new();
+            for c in page.chunks(n) {
+                b.extend(format!("{:x};name=value\r\n", c.len()).bytes().chain(c.iter().copied()).chain(*b"\r\n"));
+            }
+            let all = b.len();
+            b.extend(b"0\r\nTrailer: x\r\n\r\n");
+            assert_eq!(dechunk(&b), page, "in pieces of {n}");
+            for cut in 0..all {
+                assert!(page.starts_with(&dechunk(&b[..cut])), "in pieces of {n}, cut at {cut}");
+            }
+        }
+        let max = format!("{:x}", usize::MAX);
+        for size in [&max[..], &max[1..], "fffffffffffffffe", "7fffffffffffffff", "ffffffff", "fffffff0", "100", "3"] {
+            assert_eq!(dechunk(format!("2\r\nab\r\n{size}\r\ncde").as_bytes()), b"abcde", "{size}");
+        }
+        // no number, one that fits no `usize`, and nothing at all: the body ends there
+        for size in ["", " ", "x", "-1", "0", "0x3", "10000000000000000", "\u{e9}"] {
+            assert_eq!(dechunk(format!("2\r\nab\r\n{size}\r\ncde").as_bytes()), b"ab", "{size:?}");
+        }
+        for b in ["", "\r", "\r\n", "3", "3\r", "3\r\n"] {
+            assert!(dechunk(b.as_bytes()).is_empty(), "{b:?}");
+        }
+    }
+
     #[test]
     fn addresses() {
         for s in ["127.0.0.1", "10.0.0.5", "169.254.1.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "0.0.0.0", "224.0.0.1", "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "64:ff9b::a00:1", "2001:db8::1", "::"] {
@@ -432,6 +466,16 @@ mod tests {
         let long = format!("<title>{}</title>", "x".repeat(1000));
         assert_eq!(scan_html(long.as_bytes()).0.len(), 200);
         assert_eq!(scan_html(b"<<<<>>>>&&&;"), (String::new(), String::new()));
+    }
+
+    /// A page of nothing but open titles is read once, not once for each of them, which took
+    /// 6 s for 1 MB (150,000 searches; release build, a busy PC).
+    #[test]
+    fn a_page_of_open_titles_is_read_once() {
+        let page = "<title>".repeat(PREVIEW_MAX_BYTES / 7);
+        let t = std::time::Instant::now();
+        assert_eq!(scan_html(page.as_bytes()), (String::new(), String::new()));
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
     }
 
     /// The fuzz finding: a title cut at 200 bytes right after a separator ended with a space.

@@ -115,7 +115,7 @@ The machine was not equally busy in the two, so the seconds don't compare well. 
 - *24 at the restored device,* all of its links to B, C and D. It has no session with them yet when they come up, and to B, which it dials as a relay, no name either. That is what "the link proof after a push" is for (taken out of train 4, to come back in train 5).
 - *None of any other kind.* So there was no case here for the second way, the frames again.
 
-**An engine that is held up for 5 s** (orch's second test, simulated time): `a_link_is_proven_also_if_an_engine_is_held_up`. With the name alone it passed when the end that was dialed was held up, and failed when the one that dialed was. Its offer came after the other end's answer had gone, 3 s after the link came up. The branch lets that answer wait 10 s, in a commit of its own; that is provisional, for orch.
+**An engine that is held up for 5 s** (orch's second test, simulated time): `a_link_is_proven_also_if_an_engine_is_held_up`. With the name alone it passed when the end that was dialed was held up, and failed when the one that dialed was. Its offer came after the other end's answer had gone, 3 s after the link came up. So that answer waits 10 s now (orch, issue #1, 8204859296).
 
 The two misses of the 30 s before the cure are another matter: everything was slow then. In the run with 33.01 s, about half of the time went by before the restored device had its network up.
 
@@ -161,7 +161,17 @@ The base rate is the share of the bundles a mailbox receives that came first-han
 
 ## M10: how fast a restore is
 
-**On the PC with nobody online clock 1 is met, one run for each engine.** The phones' rates and the runs with half and all online are still to come, and three runs of each.
+**Not met yet (orch, 8208856305, 30 December).** 1 250 contacts, nobody online, train 4's engine, one run each, stopped after 10 minutes:
+
+| | Backup there | Keys of the first 32 (≤ 2 min ⚑) | Without keys at the end (all by 10 min ⚑) |
+|---|---|---|---|
+| PC, the DHT's measured times | 249 s | 2 missing | 86 |
+| 5 times slower, a DHT that answers at once | 6.5 s | 17 s | 127 |
+| Slow end of 2018, estimated from specifications, a DHT that answers at once | 11.7 s | 6 missing | 717 |
+
+*The causes, measured by orch's implementor:* the lookups ran one after another; a contact that isn't found is never asked for again; and all contacts are read anew for each one that comes, 57 to 85 % of the engine's work. The first is cured on `orch/train-5` (ff2303fa): in a test with one contact a restore finds its backup in 1.5 s, in place of 211 s, with the DHT's measured times (8212017380). M10 itself hasn't been run again. The other cures and this section's final numbers follow, by orch's implementor.
+
+**With the DHT that answers at once,** on the PC with nobody online, one run for each engine. The phones' rates and the runs with half and all online are still to come, and three runs of each.
 
 | Run of 2026-12-29 | Engine | Backup there | Keys of the first 32 (≤ 2 min ⚑) | Keys of all 1 251 (≤ 10 min ⚑) | Last of 1 250 notices stamped (no target) |
 |---|---|---|---|---|---|

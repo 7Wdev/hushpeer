@@ -196,7 +196,7 @@ async fn holders(world: &World, store: &SimDhtStore, contacts: &[DataContact], n
         let mut cfg = NetConfig::new(false);
         cfg.pow_bits = 4;
         let n = SimNode::start(world, store, world.add_host(ip, None), cfg, 0);
-        n.net.send(NetCmd::SetMyTags(Tags(group.iter().flat_map(|c| c.tags(now_ms)).collect())));
+        n.net.send(NetCmd::SetMyTags { tags: Tags(group.iter().flat_map(|c| c.tags(now_ms)).collect()), held: Default::default() });
         n.net.send(NetCmd::SetObject(group.iter().flat_map(DataContact::pieces).collect()));
         let node_key = node_key_at(world, scout, std::net::SocketAddrV4::new(ip, NODE_PORT)).await.expect("the holder answers");
         let at = Anchor { endpoint: Endpoint::ipv4(ip.octets(), NODE_PORT), node_key };
@@ -355,7 +355,7 @@ fn restore(run: &Run) -> Measured {
         let code = e.wait(30, "the code", |e| if let Event::LinkCode { code } = e { Some(code.clone()) } else { None });
         n.tx.send(Command::JoinWithCode { code, label: "second".into() });
         let digits = n.wait(60, "the digits", |e| if let Event::LinkDigits { digits } = e { Some(*digits) } else { None });
-        e.tx.send(Command::ConfirmLink { digits, copy_history: false });
+        e.tx.send(Command::ConfirmLink { digits, copy_history: false, auth: hp_node::api::Secret::new("any".into()) });
         n.wait(60, "the account offered", |e| matches!(e, Event::LinkAccount { .. }).then_some(()));
         n.tx.send(Command::ConfirmJoin { accept: true });
         n.wait(300, "the second device linked", |e| matches!(e, Event::LinkDone { device: None }).then_some(()));
@@ -363,7 +363,7 @@ fn restore(run: &Run) -> Measured {
         a.until_store(180, "the second device at A", |s| (devices_of(s, &w_id).len() == 2).then_some(()));
         (n, *conv)
     });
-    a.tx.send(Command::ShowPhrase);
+    a.tx.send(Command::ShowPhrase { auth: hp_node::api::Secret::new("any".into()) });
     let words = a.wait(10, "the phrase", |e| if let Event::Phrase(p) = e { Some(p.clone()) } else { None });
     let keys = RecoveryKeys::derive(&words.with_words(hp_crypto::bip39::seed_from_mnemonic).expect("the phrase"));
     let id = |n: &App| n.peek(|s| hp_identity::Account::load(s).unwrap().account_id);

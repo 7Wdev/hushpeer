@@ -365,7 +365,8 @@ struct InviteSeals {
 
 /// What goes with a block that a backup brings, as with an own device's (M1a §8.5): every session,
 /// what is stored of the account, its requests too, a join under way (M5a §2.5), the mailbox duty
-/// (§5.6) and the claims to be it. Its bucket goes after the commit.
+/// (§5.6), the claims to be it and what waits for it in the outbox (§5.3). Its bucket goes after the
+/// commit.
 fn cut_off_in(tx: &Transaction<'_>, a: &Id) -> Result<()> {
     tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&a[..]])?;
     tx.execute("DELETE FROM session_number WHERE account_id = ?1", [&a[..]])?;
@@ -374,6 +375,7 @@ fn cut_off_in(tx: &Transaction<'_>, a: &Id) -> Result<()> {
     // now that no join under way needs it (M5a §7.7)
     account::drop_pending(tx, a)?;
     mailbox_store::end_duty(tx, a)?;
+    account::drop_waiting_rows(tx, a)?;
     account::drop_claims(tx, a)
 }
 

@@ -102,7 +102,7 @@ fn linking(e_dir: &Path, n_dir: &Path) -> ((CommandSender, EventReceiver), (Comm
         }
         digits != 0
     });
-    etx.send(Command::ConfirmLink { digits, copy_history: true });
+    etx.send(Command::ConfirmLink { digits, copy_history: true, auth: hp_node::api::Secret::new("stop test passphrase".into()) });
     wait(&mut nrx, "the account", |e| matches!(e, Event::LinkAccount { .. }));
     ntx.send(Command::ConfirmJoin { accept: true });
     ((etx, erx), (ntx, nrx))

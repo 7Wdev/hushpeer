@@ -226,6 +226,18 @@ pub(crate) enum EngineInput {
     RevocationSigned(CommandId, RevokeSigned),
 }
 
+/// The inputs that wait, as one round takes them: however many ticks are among them, one is left, and it
+/// comes last. A timer sends a tick every 250 ms whether the last one was done or not, so with a tick that
+/// takes longer than that, on a slow device with many contacts, the queue would only grow, and with it the
+/// time that every answer lies in it. And what has come already counts before a tick looks what didn't.
+fn one_tick(batch: &mut Vec<EngineInput>) {
+    let n = batch.len();
+    batch.retain(|i| !matches!(i, EngineInput::Tick));
+    if batch.len() < n {
+        batch.push(EngineInput::Tick);
+    }
+}
+
 /// M5a §3.2, R1: the AIK's signature of a revoking manifest, made off the engine thread
 /// (`sign_revocation`); the commit (`Live::commit_revocation`) checks it again.
 pub(crate) struct RevokeSigned {
@@ -344,6 +356,19 @@ struct Contact {
     tag_key: Option<SecretBytes<32>>,
     route_tag: Option<[u8; 8]>,
     announced: bool,
+    /// What the internet node needs to reach its devices ([`contact_devices`]): the devices of the manifest
+    /// here, and the address key of the set that stands.
+    devices: Vec<([u8; 16], hp_crypto::Ed25519PublicKey)>,
+    addr_key: Option<SecretBytes<32>>,
+}
+
+/// Which contacts have changed ([`Engine::refresh`]).
+#[derive(Default)]
+struct Changed {
+    /// Any of them, or more than their devices.
+    all: bool,
+    /// These have a new manifest or prekey record, and nothing else about them is new.
+    devices: BTreeSet<[u8; 32]>,
 }
 
 /// M1b §6.7: what decides whether a contact's new set is acted on at once. A contact can send sets
@@ -531,7 +556,9 @@ struct Live {
     last_net_tags_ms: u64,
     /// M4 §15.16: give them at the next tick, not at the next 2-s round (an invite was opened).
     net_tags_now: bool,
-    net_tags: Vec<[u8; 8]>,
+    net_tags: (Vec<[u8; 8]>, Vec<[u8; 8]>),
+    /// See `contacts_among`: when, for which tags, and those of them that are a contact's.
+    seek_known: (u64, BTreeSet<[u8; 8]>, BTreeSet<[u8; 8]>),
     /// M4 §6.2: links to this device's anchors (private tags are shown on them only).
     anchor_links: Vec<u64>,
     /// M4 §6.2 tap: the link each received bundle came on (or the anchor it was handed to, for a
@@ -789,6 +816,9 @@ struct Live {
     exchange: exchange::Exchange,
     /// Links whose contact keeps asking for more than the token bucket gives.
     flooded: Vec<u64>,
+    /// Bundles handed over by case D, each with its link and tags: a relay's clients may wait for word
+    /// (M4 §6.1).
+    handed_over: Vec<(u64, [[u8; 8]; 4])>,
 }
 
 /// The `outbox.kind` of the newest `AksUpdate` to an own device that is behind the own address key
@@ -862,10 +892,6 @@ type DevKey = ([u8; 32], [u8; 16]);
 /// contacts with an address key set and a manifest, one entry per manifest device. Sent with
 /// `SetContacts`, and in `NetConfig::contacts` at start (§15.35).
 fn contact_devices(live: &Live) -> Vec<hp_net::node::ContactDevice> {
-    let latest_aks = |acc: &[u8; 32]| {
-        // step 6a: the current set ranks by (manifest_version, aks_version)
-        account::current_aks(&live.store, acc).ok().flatten()
-    };
     let mut devs = Vec::new();
     let (mut n_ann, mut n_aks, mut n_man) = (0, 0, 0);
     for (acc, c) in &live.contacts {
@@ -873,15 +899,10 @@ fn contact_devices(live: &Live) -> Vec<hp_net::node::ContactDevice> {
             continue;
         }
         n_ann += 1;
-        let aks = latest_aks(acc);
-        let man = account::load_manifest(&live.store, acc);
-        n_aks += usize::from(aks.is_some());
-        n_man += usize::from(matches!(man, Ok(Some(_))));
-        let (Some(aks), Ok(Some((m, _)))) = (aks, man) else { continue };
-        for d in &m.devices {
-            let Ok(vk) = hp_crypto::HybridVerifyingKey::from_bytes(&d.dsk_pub) else { continue };
-            devs.push(hp_net::node::ContactDevice { account: *acc, device_id: d.device_id, a: vk.ed25519(), addr_key: SecretBytes::from_array(*aks.addr_key.expose_secret()) });
-        }
+        n_aks += usize::from(c.addr_key.is_some());
+        n_man += usize::from(!c.devices.is_empty());
+        let Some(addr_key) = &c.addr_key else { continue };
+        devs.extend(c.devices.iter().map(|(d, a)| hp_net::node::ContactDevice { account: *acc, device_id: *d, a: *a, addr_key: SecretBytes::from_array(*addr_key.expose_secret()) }));
     }
     // M5a 6c (orch, for 6b's repair trigger): the own other devices too, from the own manifest
     // with the own address key set, so a link to one of them counts as a link coming up
@@ -1082,6 +1103,8 @@ pub(crate) struct Engine {
     left: bool,
     /// Engine time spent in iterations, µs (benchmarks).
     busy_us: u64,
+    /// See [`Engine::heard`]; `None` while nobody runs the engine's queue (tests).
+    heard_to: Option<u64>,
     /// Tests only (`SimCpu`): the current iteration's start, the part of its work already
     /// stretched, and the time slept for it (`sim_catch_up`).
     sim_t0: Option<std::time::Instant>,
@@ -1136,6 +1159,8 @@ const REQUEST_FRAGMENTS_CHECKED: u8 = 32;
 
 /// M4 §6.4: how often a pending (batched) address-key-set rotation is checked.
 const ROTATION_CHECK_MS: u64 = 60_000;
+/// See [`Engine::heard`]. *Provisional, for orch.*
+const HEARD_MAX_MS: u64 = 60_000;
 /// How long a new contact's other devices have to set a session up themselves (M5a §6.3 step 5).
 const MET_WAIT_MS: u64 = hp_wire::consts::SETUP_RESEND.as_millis() as u64;
 
@@ -1227,7 +1252,7 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, left: false, crash_n: [0; 11], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default(), steps: Default::default() }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, left: false, crash_n: [0; 11], crashed: false, busy_us: 0, heard_to: None, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default(), steps: Default::default() }
     }
 
     pub(crate) fn steps(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
@@ -1277,6 +1302,16 @@ impl Engine {
         self.plat.clock.now_ms()
     }
 
+    /// Whatever came before this time has been taken in when a tick runs, which is the last of its round
+    /// ([`one_tick`]): the time at which the queue was empty last. A wait for an answer that ends by `now`
+    /// alone blames the other end for what lies here; on a slow device one round can take seconds.
+    /// At most [`HEARD_MAX_MS`] ago, so that a queue that never gets empty doesn't keep a wait for good. An
+    /// engine that is further behind blames others again, as it did for every delay before; it only waits
+    /// that minute longer. What a restore's pull loses so is read again (`beacon::State::missed`).
+    fn heard(&self, now: u64) -> u64 {
+        self.heard_to.map_or(now, |t| t.min(now).max(now.saturating_sub(HEARD_MAX_MS)))
+    }
+
     /// The engine thread: start, then process inputs until `Shutdown`.
     pub(crate) fn run(mut self, mut rx: mpsc::UnboundedReceiver<EngineInput>) {
         let has = self.cfg.dir.join(hp_store::MAIN_DB).exists();
@@ -1319,9 +1354,13 @@ impl Engine {
             while batch.len() < 256 {
                 match rx.try_recv() {
                     Ok(i) => batch.push(i),
-                    Err(_) => break,
+                    Err(_) => {
+                        self.heard_to = Some(self.now());
+                        break;
+                    }
                 }
             }
+            one_tick(&mut batch);
             let mut stop = false;
             let t0 = std::time::Instant::now();
             self.sim_t0 = Some(t0);
@@ -1497,7 +1536,8 @@ impl Engine {
             last_diag_ms: 0,
             last_net_tags_ms: 0,
             net_tags_now: false,
-            net_tags: Vec::new(),
+            net_tags: Default::default(),
+            seek_known: Default::default(),
             anchor_links: Vec::new(),
             recv_link: BTreeMap::new(),
             own_off_anchor: 0,
@@ -1653,6 +1693,7 @@ impl Engine {
             checkpoint_told: false,
             exchange: Default::default(),
             flooded: Vec::new(),
+            handed_over: Vec::new(),
         });
         self.refresh_contacts();
         self.refresh_extra_tags();
@@ -1865,23 +1906,45 @@ impl Engine {
     }
 
     fn refresh_contacts(&mut self) {
+        self.refresh(None);
+    }
+
+    /// The same for the contacts `only`, of whom nothing but the manifest and the prekey records is new. All
+    /// of them take long with many contacts, and in a restore's pull each contact changes once: with 401 of
+    /// them that was 109 ms on a PC every time, and a slow phone lost the answers that came meanwhile.
+    ///
+    /// Whether one of them has another tag key than before: then `refresh_extra_tags` is due as well.
+    fn refresh(&mut self, only: Option<&BTreeSet<[u8; 32]>>) -> bool {
         let now = self.now();
-        let Some(live) = self.live.as_mut() else { return };
-        live.push.contacts_changed();
+        let Some(live) = self.live.as_mut() else { return false };
+        if only.is_none() {
+            live.push.contacts_changed();
+        }
         live.follow_claims();
         for (account, proven) in std::mem::take(&mut live.claims_told) {
             let _ = self.ev.send(Event::ClaimSettled { conv: ConvId(conv_of(&account)), proven });
         }
         let rows: Vec<(Vec<u8>, String, i64)> = {
-            let Ok(mut st) = live.store.conn().prepare("SELECT account_id, display_name, provisional FROM contact") else { return };
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+            let Ok(mut st) = live.store.conn().prepare_cached(if only.is_some() { "SELECT account_id, display_name, provisional FROM contact WHERE account_id = ?1" } else { "SELECT account_id, display_name, provisional FROM contact WHERE ?1 IS NULL" }) else { return false };
+            let mut read = |a: Option<&[u8]>| -> Vec<(Vec<u8>, String, i64)> { st.query_map([a], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default() };
+            match only {
+                Some(s) => s.iter().flat_map(|a| read(Some(a))).collect(),
+                None => read(None),
+            }
         };
-        let again = std::mem::take(&mut live.take_back);
+        let again: BTreeSet<[u8; 32]> = match only {
+            Some(s) => s.iter().filter(|a| live.take_back.remove(*a)).copied().collect(),
+            None => std::mem::take(&mut live.take_back),
+        };
+        let (mut other_key, mut other_devices) = (false, false);
         for (acc, name, prov) in rows {
             let Ok(acc) = <[u8; 32]>::try_from(acc.as_slice()) else { continue };
             let set = account::current_aks(&live.store, &acc).ok().flatten();
             let manifest = set.as_ref().map_or(0, |a| a.manifest_version);
-            let tag_key = set.map(|a| SecretBytes::from_array(*a.tag_key.expose_secret()));
+            let tag_key = set.as_ref().map(|a| SecretBytes::from_array(*a.tag_key.expose_secret()));
+            let addr_key = set.map(|a| SecretBytes::from_array(*a.addr_key.expose_secret()));
+            let devices = dialed_devices(&live.store, &acc);
+            other_devices |= live.contacts.get(&acc).is_none_or(|c| c.devices != devices);
             let route_tag: Option<[u8; 8]> = live.store.conn().query_row("SELECT tag FROM contact_route WHERE account_id = ?1", [&acc[..]], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.try_into().ok());
             let announced = live.contacts.get(&acc).is_some_and(|c| c.announced);
             // a set with other tags since the last look, or the first look after a start
@@ -1891,11 +1954,12 @@ impl Engine {
                 let had = live.contacts.get(&acc).and_then(|c| c.tag_key.as_ref());
                 let first = had.is_none();
                 let new = had.is_none_or(|h| !bool::from(subtle::ConstantTimeEq::ct_eq(&h.expose_secret()[..], &k.expose_secret()[..])));
+                other_key |= new;
                 if new || again.contains(&acc) {
                     live.new_set(&acc, k, (first, new, manifest), now, &mut *self.plat.rng);
                 }
             }
-            let c = Contact { name: name.clone(), tag_key, route_tag, announced };
+            let c = Contact { name: name.clone(), tag_key, route_tag, announced, devices, addr_key };
             if prov == 0 && c.tag_key.is_some() && !c.announced {
                 let _ = self.ev.send(Event::ContactAdded { conv: ConvId(conv_of(&acc)), display_name: name });
             }
@@ -1911,20 +1975,27 @@ impl Engine {
             live.poster.look();
         }
         // joiners: the inviter as known from its bundle until its manifest arrives
-        let joins: Vec<Vec<u8>> = {
-            let Ok(mut st) = live.store.conn().prepare("SELECT inviter_account FROM joining WHERE bundle IS NOT NULL") else { return };
+        let joins: Vec<Vec<u8>> = if only.is_some() {
+            Vec::new()
+        } else {
+            let Ok(mut st) = live.store.conn().prepare("SELECT inviter_account FROM joining WHERE bundle IS NOT NULL") else { return false };
             st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect()).unwrap_or_default()
         };
         for acc in joins {
             let Ok(acc) = <[u8; 32]>::try_from(acc.as_slice()) else { continue };
             let route_tag: Option<[u8; 8]> = live.store.conn().query_row("SELECT tag FROM contact_route WHERE account_id = ?1", [&acc[..]], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.try_into().ok());
-            let c = live.contacts.entry(acc).or_insert(Contact { name: String::new(), tag_key: None, route_tag: None, announced: false });
+            let c = live.contacts.entry(acc).or_insert(Contact { name: String::new(), tag_key: None, route_tag: None, announced: false, devices: Vec::new(), addr_key: None });
             if c.tag_key.is_none() {
                 c.route_tag = route_tag;
             }
         }
-        live.dev.known = known_devices(&live.store, &live.account.account_id, &live.dev);
-        live.dev.no_manifest = no_manifest(&live.store);
+        match only {
+            None => {
+                live.dev.known = known_devices(&live.store, &live.account.account_id, &live.dev);
+                live.dev.no_manifest = no_manifest(&live.store);
+            }
+            Some(s) => live.follow_devices(s),
+        }
         live.dev.link_devices = crate::forward::link_devices(live.store.conn(), now);
         // M1a §6.9: what sessions brought before their claim was proven, now that it is, and
         // envelopes that found no room to be kept then
@@ -1955,7 +2026,32 @@ impl Engine {
                 live.pending_session(opened, now);
             }
         }
-        self.net_sync();
+        if only.is_none() {
+            self.net_sync();
+        } else if other_devices || other_key {
+            // of all that `net_sync` tells the internet node, a contact's manifest changes this alone
+            if let (Some(n), Some(live)) = (&self.net, self.live.as_ref()) {
+                n.send(hp_net::node::NetCmd::SetContacts(contact_devices(live)));
+            }
+        }
+        #[cfg(debug_assertions)]
+        if let Some(live) = self.live.as_ref().filter(|_| only.is_some()) {
+            live.as_a_full_refresh();
+        }
+        other_key
+    }
+
+    /// The contacts have changed as `c` says, by the identity work of a step.
+    fn refresh_changed(&mut self, c: &Changed) {
+        let tags = if c.all {
+            self.refresh_contacts();
+            true
+        } else {
+            !c.devices.is_empty() && self.refresh(Some(&c.devices))
+        };
+        if tags {
+            self.refresh_extra_tags();
+        }
     }
 
     /// M4: gives the internet node this device's presence material and the contact devices to
@@ -2148,8 +2244,13 @@ impl Engine {
                 }
                 // M4 §6.2: the anchor links changed; private tags follow them
                 if let hp_net::node::NetEvent::AnchorLinks(v) = &e {
+                    // M4 §6.1: they take own bundles to the recipients' anchors. A relay goes itself
+                    let relay = self.cfg.internet.as_ref().is_some_and(|i| i.relay);
                     if let Some(live) = self.live.as_mut() {
                         live.anchor_links = v.clone();
+                        let couriers = if relay { Vec::new() } else { v.clone() };
+                        let outs = live.router.step(RIn::SetCouriers(couriers), now, &mut *self.plat.rng);
+                        live.handle_router(outs, now, &mut *self.plat.rng);
                     }
                     self.set_private_tags();
                 }
@@ -2585,19 +2686,20 @@ impl Engine {
         {
             live.last_net_tags_ms = now;
             live.net_tags_now = false;
-            let mine = anchor_tags(&live.router);
+            let (own, mine) = live.own_and_anchor_tags();
             if mine != live.net_tags {
                 live.net_tags = mine.clone();
-                n.send(hp_net::node::NetCmd::SetMyTags(hp_net::tagdir::Tags(mine)));
+                let tags = hp_net::tagdir::Tags;
+                n.send(hp_net::node::NetCmd::SetMyTags { tags: tags(mine.0), held: tags(mine.1) });
             }
             // the holders of the own set's tags alone are asked for, and of none while somebody who
             // was blocked knows that set: whoever is announced there gets a visit
-            let known = account::own_set_is_known_outside(&live.store, &live.account.account_id).unwrap_or(true);
-            let ask = if known { Vec::new() } else { live.router.own_set_tags() };
-            n.send(hp_net::node::NetCmd::AskHoldersOf(hp_net::tagdir::Tags(ask)));
+            n.send(hp_net::node::NetCmd::AskHoldersOf(hp_net::tagdir::Tags(own)));
             let seek = live.router.own_unlinked_tags();
             if !seek.is_empty() {
-                n.send(hp_net::node::NetCmd::SeekTags(hp_net::tagdir::Tags(seek)));
+                // which of them are a contact's matters only while no anchor can go there
+                let (contacts, others) = if live.anchor_links.is_empty() { live.contacts_among(seek, now) } else { (Vec::new(), seek) };
+                n.send(hp_net::node::NetCmd::SeekTags { contacts: hp_net::tagdir::Tags(contacts), others: hp_net::tagdir::Tags(others) });
             }
             // M4 §6.2 (joiner): invite tags of joins whose bundle is still missing
             let joins: Vec<Vec<u8>> = live.store.conn().prepare("SELECT link_sealed FROM joining WHERE state = 1").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
@@ -2737,7 +2839,7 @@ impl Engine {
         }
         // M5a §3.4: once its manifest is stored, a leaving device only shows what it has: what it
         // made or changed now would be lost with it
-        if self.live.as_ref().is_some_and(|l| l.leave.is_some()) && !matches!(c, Command::RevokeDevice { .. } | Command::EraseNow { .. } | Command::ShowPhrase | Command::ListConversations | Command::LoadMessages { .. } | Command::Stats) {
+        if self.live.as_ref().is_some_and(|l| l.leave.is_some()) && !matches!(c, Command::RevokeDevice { .. } | Command::EraseNow { .. } | Command::ShowPhrase { .. } | Command::ListConversations | Command::ShowSafetyCode { .. } | Command::LoadMessages { .. } | Command::Stats) {
             return err(&self.ev, Some(id), ErrorKind::NotAllowed, "this device is leaving the account");
         }
         if self.link_command(id, &c, now) {
@@ -2905,6 +3007,11 @@ impl Engine {
                     return err(&self.ev, Some(id), ErrorKind::Invalid, "own account");
                 }
                 let join = live.joins_under_way();
+                // M5a §5.3: what waits for it goes with the block
+                let waiting = match account::waiting_rows(live.store.conn(), &peer) {
+                    Ok(w) => w,
+                    Err(e) => return err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}")),
+                };
                 // M5a §4.2: the own other devices block it too, by the op made in the block's own
                 // transaction (Stand-in's review of 6b, point 3)
                 if let Err(e) = hp_identity::syncstore::block_with_op(&mut live.store, live.repair.key(), &live.account, &peer, BLOCK_SOURCE_CONTACT, now, rng) {
@@ -2912,6 +3019,7 @@ impl Engine {
                 }
                 live.dev.block(peer);
                 live.end_join(&peer, &join, now, rng);
+                live.stop_sending(&peer, waiting, now, rng);
                 live.dev.link_devices.retain(|(a, _)| *a != peer);
                 live.backup_changed();
                 live.contacts.remove(&peer);
@@ -2978,15 +3086,19 @@ impl Engine {
                 self.leave_tick(now);
                 return;
             }
-            Command::ShowPhrase => match live.account.root_seed(&live.store, &mut *self.plat.vault, &mut *self.plat.auth) {
-                Ok(seed) => {
-                    let m = hp_crypto::mnemonic_from_seed(&seed);
-                    let _ = self.ev.send(Event::Phrase(crate::api::Phrase::new(m.expose_secret().to_string())));
-                    // M5a §6.3 step 1: this unlock also serves a restored blob that waits for one
-                    self.unlocked(&seed, now);
+            Command::ShowPhrase { auth } => {
+                // the command's own passphrase, never the one given at the start (M3 §7.3)
+                let mut a = auth.with_secret(hp_platform::FixedAuth::new);
+                match live.account.root_seed(&live.store, &mut *self.plat.vault, &mut a) {
+                    Ok(seed) => {
+                        let m = hp_crypto::mnemonic_from_seed(&seed);
+                        let _ = self.ev.send(Event::Phrase(crate::api::Phrase::new(m.expose_secret().to_string())));
+                        // M5a §6.3 step 1: this unlock also serves a restored blob that waits for one
+                        self.unlocked(&seed, now);
+                    }
+                    Err(_) => err(&self.ev, Some(id), ErrorKind::NotAllowed, "user authentication failed"),
                 }
-                Err(e) => err(&self.ev, Some(id), ErrorKind::NotAllowed, &format!("{e:?}")),
-            },
+            }
             Command::Unblock { conv } => {
                 // the inviter of a join that the block ended may have left nothing but the block
                 let Some(peer) = live.peer_of(&conv.0).or_else(|| live.dev.blocked.iter().find(|a| conv_of(a) == conv.0).copied()) else {
@@ -3188,7 +3300,7 @@ impl Engine {
                 let items = live.messages(&conv.0, limit);
                 let _ = self.ev.send(Event::Messages { conv, items });
             }
-            c @ (Command::ListOwnDevices | Command::ListMailboxes | Command::ExcludeMailbox { .. }) => live.app_command(id, &c, &self.ev, now, rng),
+            c @ (Command::ListOwnDevices | Command::ListMailboxes | Command::ExcludeMailbox { .. } | Command::ShowSafetyCode { .. } | Command::SetVerified { .. } | Command::SetNickname { .. }) => live.app_command(id, &c, &self.ev, now, rng),
             _ => err(&self.ev, Some(id), ErrorKind::NotYet, "not in M3"),
         }
         if keys_changed {
@@ -3283,6 +3395,13 @@ impl Engine {
         // dropped is a stranger's from here on, before any frame of the step goes out
         if let Some(live) = self.live.as_mut() {
             live.drop_stale_bindings(now, &mut *self.plat.rng);
+            // M4 §6.1: a relay's clients may wait for word of these
+            let handed = std::mem::take(&mut live.handed_over);
+            if let Some(n) = self.net.as_ref().filter(|_| self.cfg.internet.as_ref().is_some_and(|i| i.relay)) {
+                for (link, tags) in handed {
+                    n.send(hp_net::node::NetCmd::HandedOver { link, tags: hp_net::tagdir::Tags(tags.to_vec()) });
+                }
+            }
         }
         let idle = self.live.as_ref().is_some_and(|live| !live.dirty && live.out.is_empty() && live.arrivals.is_empty() && live.built_rows.is_empty() && live.purged.is_empty() && live.carried.is_empty() && live.ops_after.is_empty() && live.sends_due.is_empty() && live.join_sent.is_empty());
         if idle && full {
@@ -3768,16 +3887,13 @@ impl Engine {
                 n.send(hp_net::node::NetCmd::ContactBound { link, account, device_id });
             }
         }
-        let Some(mut refresh) = self.run_ops(now) else { return };
+        let Some(mut changed) = self.run_ops(now) else { return };
         let Some(live) = self.live.as_mut() else { return };
         // M5a §4.4: the own devices' `SYNC`s heard, the waiting ops, the digests
-        refresh |= live.repair_step(now, &mut *self.plat.rng, &self.ev);
+        changed.all |= live.repair_step(now, &mut *self.plat.rng, &self.ev);
         // M5a §5.3: the contacts seen in this iteration (their presence rings, the served owners)
         live.record_sightings(self.plat.power.snapshot().metered, now, &mut *self.plat.rng);
-        if refresh {
-            self.refresh_contacts();
-            self.refresh_extra_tags();
-        }
+        self.refresh_changed(&changed);
         // M4 §15.15: the devices that the identity work of this step dropped (a manifest, a
         // contact that failed its check, an own other device's op), before anything is built
         if let Some(live) = self.live.as_mut() {
@@ -3796,13 +3912,13 @@ impl Engine {
     }
 
     /// The identity ops of what the last commit stored (M5a §7.7), each in a transaction of its own.
-    /// Whether the contacts changed; `None`: a test stopped the node here.
-    fn run_ops(&mut self, now: u64) -> Option<bool> {
+    /// Which contacts changed; `None`: a test stopped the node here.
+    fn run_ops(&mut self, now: u64) -> Option<Changed> {
         let live = self.live.as_mut()?;
         let ops = std::mem::take(&mut live.ops_after);
         let refused = std::mem::take(&mut live.ops_refused);
         // those that the storage refused came first
-        let mut refresh = !refused.is_empty() && self.replay_identity(Some(&refused));
+        let mut changed = Changed { all: !refused.is_empty() && self.replay_identity(Some(&refused)), devices: BTreeSet::new() };
         for (op, row) in ops {
             // tests only: a stop between the main commit and this op (M5a §7.7)
             let mailbox = matches!(op, IdOp::Mailbox(..));
@@ -3816,14 +3932,23 @@ impl Engine {
             }
             let live = self.live.as_mut()?;
             let due = live.sends_due.len() + live.id_sent.len();
-            refresh |= live.identity_op(op, row, now, &mut *self.plat.rng, &self.ev);
+            let only = match &op {
+                IdOp::Control(peer, ctype::MANIFEST | ctype::PREKEY, ..) if live.only_devices(peer) => Some(*peer),
+                _ => None,
+            };
+            if live.identity_op(op, row, now, &mut *self.plat.rng, &self.ev) {
+                match only.filter(|a| live.only_devices(a)) {
+                    Some(a) => drop(changed.devices.insert(a)),
+                    None => changed.all = true,
+                }
+            }
             // tests only: a stop after the op, before the commit that carries its sends (what a
             // proven claim sends has marks of its own, `identity_due`)
             if (mailbox || live.sends_due.len() + live.id_sent.len() > due) && self.crash_here(if mailbox { 8 } else { 5 }) {
                 return None;
             }
         }
-        Some(refresh)
+        Some(changed)
     }
 
     /// M5a §3.2, R1: the revoking manifest signed off the engine thread: the revocation's one
@@ -4860,6 +4985,11 @@ fn ids_payload(ids: &[[u8; 8]]) -> Vec<u8> {
     p
 }
 
+/// The devices of the own account's stored manifest.
+fn own_device_ids(store: &Store, own: &[u8; 32]) -> Vec<[u8; 16]> {
+    account::load_manifest(store, own).ok().flatten().map_or_else(Vec::new, |(m, _)| m.devices.iter().map(|d| d.device_id).collect())
+}
+
 /// Whether an own manifest sent straight to this device may be applied (M1a §5.3 still decides
 /// whether it is newer): from a current own device, and still listing this device. A manifest
 /// that drops this device is the account beacon watch's to report (§3.6), never applied here.
@@ -5043,6 +5173,12 @@ fn contact_setups(store: &Store, own: &[u8; 32], dev: &mut Device, accounts: &[[
     out
 }
 
+/// The devices of `acc`'s manifest here, for [`Contact::devices`].
+fn dialed_devices(store: &Store, acc: &[u8; 32]) -> Vec<([u8; 16], hp_crypto::Ed25519PublicKey)> {
+    let Ok(Some((m, _))) = account::load_manifest(store, acc) else { return Vec::new() };
+    m.devices.iter().filter_map(|d| Some((d.device_id, hp_crypto::HybridVerifyingKey::from_bytes(&d.dsk_pub).ok()?.ed25519()))).collect()
+}
+
 /// The contacts without a manifest here (`Device::no_manifest`).
 fn no_manifest(store: &Store) -> BTreeSet<[u8; 32]> {
     let rows: Vec<Vec<u8>> = store
@@ -5100,6 +5236,8 @@ fn known_from_manifest(store: &Store, acc: &[u8; 32]) -> Vec<Known> {
     }
     v
 }
+
+type TagList = Vec<[u8; 8]>;
 
 /// M4 §6.1, M5a §5.4 (orch, §6.4): the tags the internet node registers at this device's
 /// anchors (`SetMyTags`). Only this device's own: registering the mailbox tags of an owner it
@@ -5239,6 +5377,45 @@ impl Live {
     /// The tag to address a device (or its account, for chunks): `address_of`.
     fn address(&self, acc: &[u8; 32], dev: Option<[u8; 16]>, now: u64) -> Option<[u8; 8]> {
         address_of(&self.store, &self.account, &self.contacts, acc, dev, now)
+    }
+
+    /// M4 §6.1: the tags of the own set that only contacts and own devices know, none while somebody who
+    /// was blocked knows that set (until its keys have changed); and what goes to the anchors: all tags,
+    /// and those with the mark *held*, which are all but the first. By a tag without it whoever knows
+    /// it sees in the DHT when this device is on.
+    fn own_and_anchor_tags(&self) -> (TagList, (TagList, TagList)) {
+        let known = account::own_set_is_known_outside(&self.store, &self.account.account_id).unwrap_or(true);
+        let own = if known { Vec::new() } else { self.router.own_set_tags() };
+        let mine = anchor_tags(&self.router);
+        let held = mine.iter().filter(|t| !own.contains(t)).copied().collect();
+        (own, (mine, held))
+    }
+
+    /// M4 §6.1: which of `tags` are a contact's or the own account's, and the others. All contacts' tags
+    /// are worked out only when a tag comes that wasn't asked for before, and once a minute: this
+    /// goes on for as long as there is no anchor, and with many contacts it is much for a slow phone.
+    fn contacts_among(&mut self, tags: Vec<[u8; 8]>, now: u64) -> (Vec<[u8; 8]>, Vec<[u8; 8]>) {
+        let (at, asked, _) = &self.seek_known;
+        if now >= at + 60_000 || now < *at || tags.iter().any(|t| !asked.contains(t)) {
+            let known = self.contact_tags(now);
+            self.seek_known = (now, tags.iter().copied().collect(), tags.iter().copied().filter(|t| known.contains(t)).collect());
+        }
+        let known = &self.seek_known.2;
+        tags.into_iter().partition(|t| known.contains(t))
+    }
+
+    /// M4 §6.1: the tags of yesterday, today and tomorrow under which what waits goes to contacts and to
+    /// the own account. Not a newcomer's, before its manifest has proven who it is.
+    fn contact_tags(&self, now: u64) -> BTreeSet<[u8; 8]> {
+        let own = self.account.account_id;
+        let known = |a: &[u8; 32]| *a == own || self.contacts.get(a).is_some_and(|c| c.announced && c.tag_key.is_some());
+        let mut to: BTreeSet<([u8; 32], Option<[u8; 16]>)> = self.contacts.keys().chain([&own]).map(|a| (*a, None)).collect();
+        let rows = self.store.conn().prepare_cached("SELECT DISTINCT to_account, to_device FROM outbox WHERE bundle IS NOT NULL AND to_account IS NOT NULL AND to_device IS NOT NULL");
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = rows.and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect())).unwrap_or_default();
+        to.extend(rows.into_iter().filter_map(|(a, d)| Some((a.try_into().ok()?, Some(d.try_into().ok()?)))));
+        let day = hp_wire::consts::TAG_EPOCH.as_millis() as u64;
+        let days = [now.saturating_sub(day), now, now.saturating_add(day)];
+        to.into_iter().filter(|(a, _)| known(a)).flat_map(|(a, d)| days.map(|at| self.address(&a, d, at))).flatten().collect()
     }
 
     /// M5a §5.3 (orch, issue #1, 7994988137): before a link comes up, each own bundle that nobody can
@@ -5547,6 +5724,48 @@ impl Live {
         }
     }
 
+    /// A new manifest or prekey record of `acc` changes what is known of its devices and nothing else: it is
+    /// a final contact with a key set, this device doesn't serve it as a mailbox, and no claim to be it, or by
+    /// it, has just been settled.
+    fn only_devices(&self, acc: &[u8; 32]) -> bool {
+        let quiet = self.claims_told.is_empty() && !self.claims_proven;
+        quiet && *acc != self.account.account_id && !self.dev.unproven().contains_key(acc) && self.contacts.get(acc).is_some_and(|c| c.announced) && !crate::duty::serves(&self.store, acc)
+    }
+
+    /// `dev.known` and `dev.no_manifest` for the contacts `accounts`, by their manifests here.
+    fn follow_devices(&mut self, accounts: &BTreeSet<[u8; 32]>) {
+        for a in accounts {
+            let now = known_from_manifest(&self.store, a);
+            if now.is_empty() {
+                // gone, or known by an invite's bundle: not only its devices are new
+                self.dev.known = known_devices(&self.store, &self.account.account_id, &self.dev);
+                self.dev.no_manifest = no_manifest(&self.store);
+                return;
+            }
+            self.dev.no_manifest.remove(a);
+            let known = &mut self.dev.known;
+            let at = known.iter().position(|k| k.account == *a);
+            known.retain(|k| k.account != *a);
+            // (nothing depends on their order; it stays as after a full look)
+            let at = at.unwrap_or(known.len()).min(known.len());
+            known.splice(at..at, now);
+        }
+    }
+
+    /// Debug builds: [`Engine::refresh`] of some contacts leaves what a look at all of them would.
+    #[cfg(debug_assertions)]
+    fn as_a_full_refresh(&self) {
+        let known = |v: &[Known]| -> BTreeSet<([u8; 32], [u8; 16], u32)> { v.iter().map(|k| (k.account, k.device_id, k.spk_id)).collect() };
+        assert_eq!(known(&self.dev.known), known(&known_devices(&self.store, &self.account.account_id, &self.dev)), "the known devices");
+        assert_eq!(self.dev.no_manifest, no_manifest(&self.store), "the contacts without a manifest");
+        for (a, c) in &self.contacts {
+            let set = account::current_aks(&self.store, a).ok().flatten();
+            let same = |x: &Option<SecretBytes<32>>, y: Option<&[u8; 32]>| x.as_ref().map(|k| k.expose_secret()) == y;
+            assert!(c.devices == dialed_devices(&self.store, a), "a contact's devices");
+            assert!(same(&c.tag_key, set.as_ref().map(|s| s.tag_key.expose_secret())) && same(&c.addr_key, set.as_ref().map(|s| s.addr_key.expose_secret())), "a contact's keys");
+        }
+    }
+
     /// The router's copy of the bound links, as [`Self::share_bound`] for the internet node: which
     /// device each one is to, for the mailbox hand-overs (M5a §5.4), and which take bundles without
     /// postage. Both change together, also when a binding ends: a hand-over to a device that is no
@@ -5650,6 +5869,10 @@ impl Live {
         // itself: a new address key set goes to every contact, and would read every beacon
         if hp_session::device::peer_may_send(ct) && evs.iter().any(|e| matches!(e, SEv::Msg { .. })) {
             self.beacon.wrote(peer, now);
+        }
+        // it goes nowhere while no device of the contact is known here
+        if hp_session::device::peer_may_send(ct) && !self.dev.known.iter().any(|k| k.account == *peer) {
+            self.beacon.needed(peer, now);
         }
         self.emit_rows(peer, evs)
     }
@@ -5902,8 +6125,13 @@ impl Live {
                     self.send_gaps(now, rng);
                     self.deliver_link = None;
                 }
-                ROut::Event(RouteEvent::Transfer { bundle_id, link, .. }) => {
+                ROut::Event(RouteEvent::Transfer { bundle_id, link, case, .. }) => {
                     self.carried.push(bundle_id);
+                    if case == hp_route::Case::D
+                        && let Some(tags) = self.router.tags_of(&bundle_id)
+                    {
+                        self.handed_over.push((link, tags));
+                    }
                     // M4 §6.2: a cloaked own bundle reaches the session right after its hand-over
                     // to an anchor; it counts as having come through that anchor
                     if self.anchor_links.contains(&link) && self.recv_link.contains_key(&bundle_id) {
@@ -6605,12 +6833,15 @@ impl Live {
             }
             if let hp_identity::syncstore::Effect::Blocked(acc) = &f {
                 self.end_join(acc, &joins, now, rng);
+                self.stop_sending(acc, Default::default(), now, rng);
             }
-            refresh |= self.sync_effect(f, ev, rng);
+            refresh |= self.sync_effect(f, ev, now, rng);
         }
         if !set_up.is_empty() {
             self.set_up_contacts(&set_up, now, rng);
         }
+        // M5a §5.3: and what waited for a blocked account
+        self.dropped(step.waiting, now, rng);
         // the duties first: a received set below gives the router the same whole set
         self.duty_out(duty, now, rng);
         // another own device's address key set stands here now (M5a §4.3): the router listens on
@@ -6744,8 +6975,19 @@ impl Live {
         self.dropped(r, now, rng);
     }
 
-    /// Outbox rows for own devices were dropped, or are to be built once more: what this run holds
-    /// of them goes too, in the router and of builds under way.
+    /// M5a §5.3: `acc` was blocked, and its outbox rows `waiting` went in the block's transaction.
+    /// What this run holds for it goes too: rows of this step that aren't in the outbox yet, bundles
+    /// in the router and builds under way.
+    fn stop_sending(&mut self, acc: &[u8; 32], waiting: hp_identity::own_again::Dropped, now: u64, rng: &mut dyn CryptoRng) {
+        for rows in [&mut self.out, &mut self.setup_rows, &mut self.manifest_rows, &mut self.link_rows] {
+            rows.retain(|r| r.to_account.as_ref() != Some(acc));
+        }
+        self.first_ids.remove(acc);
+        self.dropped(waiting, now, rng);
+    }
+
+    /// Outbox rows were dropped (for own devices, or for a blocked account), or are to be built once
+    /// more: what this run holds of them goes too, in the router and of builds under way.
     fn dropped(&mut self, r: hp_identity::own_again::Dropped, now: u64, rng: &mut dyn CryptoRng) {
         if r.rows.is_empty() {
             return;
@@ -6994,7 +7236,7 @@ impl Live {
     /// What an own device's op changed in the tables, in memory (as the matching command does
     /// here, but without rotating keys: the device that made the op rotates them, and the new set
     /// comes by its own op).
-    fn sync_effect(&mut self, f: hp_identity::syncstore::Effect, ev: &mpsc::UnboundedSender<Event>, rng: &mut dyn CryptoRng) -> bool {
+    fn sync_effect(&mut self, f: hp_identity::syncstore::Effect, ev: &mpsc::UnboundedSender<Event>, now: u64, rng: &mut dyn CryptoRng) -> bool {
         use hp_identity::syncstore::Effect as S;
         match f {
             S::Blocked(acc) => {
@@ -7020,8 +7262,11 @@ impl Live {
                 self.backup_changed();
                 true
             }
-            S::ContactChanged(_) => {
+            S::ContactChanged(acc) => {
                 self.backup_changed();
+                if let Ok(Some((nickname, verified))) = app_commands::contact_marks(&self.store, &acc) {
+                    let _ = ev.send(Event::ContactChanged { conv: ConvId(conv_of(&acc)), nickname, verified });
+                }
                 true
             }
             // a contact added on another own device (opkinds): the contact list is read again
@@ -7038,7 +7283,7 @@ impl Live {
             // an invite another own device made or changed (opkinds): a reusable one's bundle is
             // sealed here with this account, and the invite tags are refreshed
             S::InviteChanged(tag) => {
-                if let Err(e) = account::reseal_invite(&mut self.store, &self.account, &tag, rng) {
+                if let Err(e) = account::reseal_invite(&mut self.store, &self.account, &tag, now, rng) {
                     trace(format_args!("sync: invite bundle: {e:?}"));
                 }
                 self.backup_changed();
@@ -7071,6 +7316,19 @@ impl Live {
             }
             // serving an owner: the router gets the whole duty set again (`repair_step`)
             S::DutyChanged(_) => false,
+            // M5c §3.2: the list behind the personal link, made on another own device
+            S::DoorList => {
+                if let Err(e) = account::reseal_links(&mut self.store, &self.account, now, rng) {
+                    trace(format_args!("sync: the list behind the link: {e:?}"));
+                }
+                self.backup_dirty = true;
+                true
+            }
+            // M5c §2.2: who has blocked this account; shown by piece 3
+            S::BlockedBy(_) => {
+                self.backup_dirty = true;
+                false
+            }
             S::Other => false,
         }
     }
@@ -8603,6 +8861,8 @@ impl Live {
                     let queued = queued_bundles(&self.store, &peer);
                     let own_set = |live: &Live| (peer == live.account.account_id).then(|| account::own_aks(&live.store, &live.account).ok()).flatten();
                     let stood = own_set(self);
+                    // M5a §8: the devices that another own device's manifest adds are named to the app
+                    let had = (peer == self.account.account_id).then(|| own_device_ids(&self.store, &peer));
                     // M5a §6.1: an own manifest is another own device's change of the
                     // backup, which that device posts
                     let before = from.filter(|_| peer == self.account.account_id).and_then(|d| Some((d, posting::digests(&self.store, &self.account).ok()?)));
@@ -8613,6 +8873,9 @@ impl Live {
                         None => account::accept_manifest_in(&mut self.store, bytes, Some(&peer), now, done),
                     };
                     refused(crate::duty::refused(&r));
+                    if let (Ok((ManifestDecision::Store { removed }, _)), Some(had)) = (&r, &had) {
+                        self.own_devices_changed(had, removed, ev);
+                    }
                     if let Ok((decision, ev)) = r {
                         // (one that left posts no more: its change is this device's to post)
                         if let (Some((maker, before)), ManifestDecision::Store { .. }, None) = (before, &decision, &leaver) {
@@ -8844,6 +9107,7 @@ impl Live {
             reply_key: *reply.1.expose_secret(),
             access_mac: None,
             tokens: if reusable { hp_identity::lanes::make_tokens(&[], &self.account.account_id, &link.account_id, rng) } else { Vec::new() },
+            word: link.word.map(|w| w.word),
         };
         let Ok(body) = body.encode(link.kind) else { return };
         let Ok(body_arr) = <[u8; hp_wire::consts::REQUEST_BODY_LEN]>::try_from(body.as_slice()) else { return };
@@ -9009,7 +9273,8 @@ impl Live {
             let sql = format!("SELECT coalesce((SELECT max(sent_ms) FROM message WHERE conv_id = ?1 AND {}), (SELECT added_ms FROM contact WHERE account_id = ?2), 0)", hp_identity::backup::SHOWN_ROW);
             let last: i64 = self.store.conn().query_row(&sql, params![&conv[..], &acc[..]], |r| r.get(0)).unwrap_or(0);
             let ds: Option<i64> = self.store.conn().query_row("SELECT disappearing_s FROM conversation WHERE conv_id = ?1", [&conv[..]], |r| r.get(0)).ok().flatten();
-            v.push(ConversationItem { conv: ConvId(conv), display_name: c.name.clone(), disappear_s: ds.unwrap_or(0) as u32, last_ms: last as u64 });
+            let (nickname, verified) = app_commands::contact_marks(&self.store, acc).ok().flatten().unwrap_or_default();
+            v.push(ConversationItem { conv: ConvId(conv), display_name: c.name.clone(), nickname, verified, disappear_s: ds.unwrap_or(0) as u32, last_ms: last as u64 });
         }
         v
     }
@@ -9195,12 +9460,19 @@ mod binding_step_tests {
         live.dirty = true;
     }
 
-    /// M5a §5.3: what is written to a contact who is off, built and stamped, goes with a block.
+    /// M5a §5.3: what is written to a contact who is off, built and stamped, goes with a block:
+    /// one made here, or on another own device. So does what is being built, and what is not in the
+    /// outbox yet.
     #[test]
-    #[ignore = "an open fault: docs/reports/spec-audit.md, 6"]
     fn a_block_drops_what_waits_for_the_blocked_contact() {
+        for (by_op, name, seed) in [(false, "block-waiting", 970), (true, "block-waiting-op", 971)] {
+            block_with_a_message_waiting(by_op, name, seed);
+        }
+    }
+
+    fn block_with_a_message_waiting(by_op: bool, name: &str, seed: u64) {
         const TAG: [u8; 8] = [0xBB; 8];
-        let mut w = world("block-waiting", 970);
+        let mut w = world(name, seed);
         let own = w.o.e.account_id;
         let c = ContentObject { ctype: ctype::TEXT, sent_ms: T0, parents: vec![], payload: b"only for you".to_vec() };
         let evs = w.o.dev_e.send_content(&B, &c, T0, &mut w.o.rng).unwrap();
@@ -9211,6 +9483,11 @@ mod binding_step_tests {
             let b = crate::outbound::build(&env.try_into().unwrap(), TAG, &crate::outbound::any_cover(), None, NOW + 86_400_000, POSTAGE_BITS_MSG, 3, &mut w.o.rng).unwrap();
             w.o.store_e.conn().execute("UPDATE outbox SET bundle = ?1, bundle_id = ?2 WHERE out_id = ?3", params![b.encode().to_vec(), &b.bundle_id()[..], row]).unwrap();
         }
+        let b_dev = w.o.dev_e.known.iter().find(|k| k.account == B).unwrap().clone();
+        // N blocks B at the same time
+        hp_identity::syncstore::block_with_op(&mut w.o.store_n, None, &w.o.n, &B, 1, T0 + 10, &mut w.o.rng).unwrap();
+        let ops: Vec<Vec<u8>> = hp_identity::syncstore::waiting(&w.o.store_n, &w.o.e.device.device_id).unwrap().into_iter().map(|x| x.op.expect("rebuilt").encode().unwrap().to_vec()).collect();
+        assert!(!ops.is_empty());
         let vault = std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1)));
         let (mut eng, rt, _mer, _) = start(&w.o.dirs[0], Box::new(vault), NOW, 3);
         eng.refresh_contacts();
@@ -9223,12 +9500,33 @@ mod binding_step_tests {
             (outbox(&live.store).into_iter().filter(|r| r.1.as_deref() == Some(&B[..])).count(), live.router.own_unlinked_tags().contains(&TAG))
         };
         assert_eq!(waits(&eng), (1, true), "control: the message waits");
-        eng.input(EngineInput::Command(2, Command::Block { conv: ConvId(conv_of(&B)) }));
+        let live = eng.live.as_mut().unwrap();
+        // a second message: its row waits for the step's commit
+        live.dev.known.push(b_dev.clone());
+        let evs = live.dev.send_content(&B, &ContentObject { ctype: ctype::TEXT, sent_ms: NOW, parents: vec![], payload: b"and this".to_vec() }, NOW, &mut TestRng::seeded(3)).unwrap();
+        live.emit_rows(&B, evs);
+        assert!(live.out.iter().any(|r| r.to_account == Some(B)));
+        let row: i64 = live.store.conn().query_row("SELECT out_id FROM outbox WHERE to_account = ?1", [&B[..]], |r| r.get(0)).unwrap();
+        live.stamping.insert(row);
+        if by_op {
+            let ev = eng.ev.clone();
+            for op in ops {
+                live.repair.heard(w.o.n.device.device_id, op);
+            }
+            assert!(live.repair_step(NOW, &mut TestRng::seeded(4), &ev), "the contacts changed");
+            eng.refresh_contacts();
+            eng.live.as_mut().unwrap().dirty = true;
+        } else {
+            eng.input(EngineInput::Command(2, Command::Block { conv: ConvId(conv_of(&B)) }));
+        }
+        let live = eng.live.as_ref().unwrap();
+        assert!(!live.out.iter().chain(&live.setup_rows).any(|r| r.to_account == Some(B)), "nothing of this step goes to it");
+        assert!(!live.stamping.contains(&row));
         eng.commit_and_release();
         assert!(account::blocked(&eng.live.as_ref().unwrap().store, &B).unwrap());
         let after = waits(&eng);
         end(w, eng, rt);
-        assert_eq!(after, (0, false), "it still goes to the blocked contact");
+        assert_eq!(after, (0, false), "it still goes to the blocked contact (by an op: {by_op})");
     }
 
     /// The link bindings E sent that B had not read yet.
@@ -9454,7 +9752,7 @@ mod binding_step_tests {
                 for t in ["contact", "manifest"] {
                     live.store.conn().execute(&format!("DELETE FROM {t} WHERE account_id = ?1"), params![&c[..]]).unwrap();
                 }
-                assert!(live.sync_effect(SyncEffect::ContactRemoved(c), &ev, &mut TestRng::seeded(5)));
+                assert!(live.sync_effect(SyncEffect::ContactRemoved(c), &ev, T0, &mut TestRng::seeded(5)));
                 eng.refresh_contacts();
             }
             eng.commit_and_release();
@@ -10303,7 +10601,7 @@ mod own_delivery_tests {
         assert_eq!(address_of(&store, &acc, &contacts, &own, None, now), Some(hp_crypto::tag(&k, hp_crypto::TagKind::Account, crate::outbound::epoch_of(now))));
         assert_eq!(address_of(&store, &acc, &contacts, &own, Some(acc.device.device_id), now), None, "this device is never addressed");
         let kb = SecretBytes::from_array([7; 32]);
-        contacts.insert(B, Contact { name: "B".into(), tag_key: Some(SecretBytes::from_array([7; 32])), route_tag: None, announced: true });
+        contacts.insert(B, Contact { name: "B".into(), tag_key: Some(SecretBytes::from_array([7; 32])), route_tag: None, announced: true, devices: Vec::new(), addr_key: None });
         assert_eq!(address_of(&store, &acc, &contacts, &B, Some(other), now), Some(crate::outbound::device_tag(&kb, &other, now)));
         assert_eq!(address_of(&store, &acc, &contacts, &[0xC; 32], Some(other), now), None, "an unknown account gets no tag");
         drop(store);
@@ -10937,7 +11235,7 @@ mod repair_tests {
         let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
         assert!(re.has_key() && rn.has_key(), "linking gave N the hash key");
         re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: true }, T0 + 1, &mut o.rng);
-        re.made(&mut o.store_e, &o.e, SyncBody::Block { account_id: X, blocked_ms: T0 + 2, source: 1 }, T0 + 2, &mut o.rng);
+        re.made(&mut o.store_e, &o.e, crate::repair::a_block(X, T0 + 2), T0 + 2, &mut o.rng);
         assert_eq!((nickname(&o.store_e).as_deref(), account::blocked(&o.store_e, &X).unwrap()), (Some("Bee"), true));
         assert_eq!(pending(&o.store_e, &nd), 2);
         // both leave E with the next step, and are lost on the way
@@ -10972,7 +11270,7 @@ mod repair_tests {
         let mut o = linked("rp-unblock", 72);
         let own = o.e.account_id;
         let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
-        re.made(&mut o.store_e, &o.e, SyncBody::Block { account_id: X, blocked_ms: T0 + 1, source: 1 }, T0 + 1, &mut o.rng);
+        re.made(&mut o.store_e, &o.e, crate::repair::a_block(X, T0 + 1), T0 + 1, &mut o.rng);
         let (b1, _) = lww(&o.store_e, sync_kind::BLOCK, &X).unwrap();
         let body = syncstore::unblock_bodies(o.store_e.conn(), &X).unwrap().pop().unwrap();
         re.made(&mut o.store_e, &o.e, body, T0 + 2, &mut o.rng);
@@ -10981,7 +11279,7 @@ mod repair_tests {
         assert!(!account::blocked(&o.store_e, &X).unwrap());
         // N blocks X again, and its op reaches E before E's waiting ops leave
         o.store_n.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET counter = excluded.counter", [u1.counter as i64]).unwrap();
-        rn.made(&mut o.store_n, &o.n, SyncBody::Block { account_id: X, blocked_ms: T0 + 3, source: 1 }, T0 + 3, &mut o.rng);
+        rn.made(&mut o.store_n, &o.n, crate::repair::a_block(X, T0 + 3), T0 + 3, &mut o.rng);
         let (b2, _) = lww(&o.store_n, sync_kind::BLOCK, &X).unwrap();
         assert!(b2 > u1);
         let sn = rn.step(&mut o.store_n, &o.n, &mut o.dev_n, false, T0 + 4, &mut o.rng);
@@ -11204,7 +11502,7 @@ mod repair_tests {
     fn a_contacts_sync_is_never_heard() {
         let mut o = linked("rp-contact", 73);
         let own = o.e.account_id;
-        let op = SyncOp { id: OpId { counter: 5, device_id: BD }, body: SyncBody::Block { account_id: X, blocked_ms: T0, source: 1 } };
+        let op = SyncOp { id: OpId { counter: 5, device_id: BD }, body: crate::repair::a_block(X, T0) };
         let payload = ControlPayload(zeroize::Zeroizing::new(op.encode().unwrap().to_vec()));
         assert!(own_sync(&own, &B, BD, &payload).is_none(), "a SYNC from a contact goes nowhere");
         assert!(own_sync(&own, &own, o.n.device.device_id, &payload).is_some());
@@ -11234,7 +11532,7 @@ mod repair_tests {
         for i in 0..1_000u64 {
             let mut a = [7; 32];
             a[..8].copy_from_slice(&i.to_be_bytes());
-            r.heard(e_id, op(i + 1, SyncBody::Block { account_id: a, blocked_ms: T0, source: 1 }));
+            r.heard(e_id, op(i + 1, crate::repair::a_block(a, T0)));
         }
         let step = |r: &mut Repair, o: &mut Own| r.step(&mut o.store_n, &o.n, &mut o.dev_n, false, T0 + 1, &mut o.rng);
         let out = step(&mut r, &mut o);
@@ -11727,7 +12025,7 @@ mod linkonly_tests {
         let Own { dirs, vault_e, mut store_e, e, mut dev_e, mut store_n, n, mut dev_n, mut rng, .. } = o;
         let (own, ed, nd) = (e.account_id, e.device.device_id, n.device.device_id);
         // E blocked X and the op was lost on the way to N: their block digests differ
-        Repair::new(&store_e, T0).made(&mut store_e, &e, SyncBody::Block { account_id: X, blocked_ms: T0, source: 1 }, T0, &mut rng);
+        Repair::new(&store_e, T0).made(&mut store_e, &e, crate::repair::a_block(X, T0), T0, &mut rng);
         store_e.conn().execute("DELETE FROM sync_pending", []).unwrap();
         store_n.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET counter = max(counter, 1)", []).unwrap();
         hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
@@ -12508,6 +12806,7 @@ mod forget_hold_tests {
             mbox_count: 0,
             mbox_first_epoch: 0,
             mbox_tags: Box::new([[[0; 8]; 5]; 8]),
+            marks: None,
         };
         s.conn()
             .execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, bundle, created_ms) VALUES (?1, x'00', zeroblob(8), 4, ?2, ?3)", params![&d.account[..], b.encode().unwrap(), T0 as i64])
@@ -13048,7 +13347,7 @@ mod forget_hold_tests {
                 }
 
                 if by_op {
-                    op_on_n(&mut eng, &mut n, SyncBody::Block { account_id: pa, blocked_ms: at, source: 1 }, at, &mut rng);
+                    op_on_n(&mut eng, &mut n, crate::repair::a_block(pa, at), at, &mut rng);
                 } else {
                     eng.command(3, Command::Block { conv });
                     eng.commit_and_release();
@@ -14715,6 +15014,23 @@ mod mailbox_seam_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// M5a §6.1: what is held of somebody's backup goes 90 days after its week, and not only its tag.
+    #[test]
+    fn a_backup_whose_time_is_over_is_deleted() {
+        let (mut eng, rt, dir) = engine("mbox-over");
+        let _g = rt.enter();
+        let live = eng.live.as_mut().unwrap();
+        let end = T0 + 90 * 86_400_000;
+        assert!(live.store.relay().store_set(&[0x61; 32], 1 << 20, hp_identity::backup::week_of(T0), T0, &[1; 16], &[([7; 8], vec![7; 50])], T0, end).unwrap().0);
+        assert!(live.kept_pieces(end - 1).is_some(), "told of it");
+        // whether it is held at all, whatever the time
+        assert_eq!(live.store.relay().recovery_tags(0).unwrap().len(), 1);
+        assert!(live.kept_pieces(end + 86_400_000).is_some(), "told that it's gone");
+        assert_eq!(live.store.relay().recovery_tags(0).unwrap(), vec![]);
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A mailbox with no live bound link gets nothing, and no own device is told of a post. An
     /// answer about no post is not taken.
     #[test]
@@ -15591,7 +15907,7 @@ mod duty_tests {
             Command::Block { .. } => false,
             Command::CreateAccount { .. }
             | Command::RestoreAccount { .. }
-            | Command::ShowPhrase
+            | Command::ShowPhrase { .. }
             | Command::CreateInvite { .. }
             | Command::RevokeInvite { .. }
             | Command::OpenInvite { .. }
@@ -15613,6 +15929,9 @@ mod duty_tests {
             | Command::ListMailboxes
             // who holds this account's own bundles, not whom it serves
             | Command::ExcludeMailbox { .. }
+            | Command::ShowSafetyCode { .. }
+            | Command::SetVerified { .. }
+            | Command::SetNickname { .. }
             | Command::EraseNow { .. }
             | Command::LinkDevice
             | Command::JoinWithCode { .. }
@@ -21425,5 +21744,23 @@ mod typing_step_tests {
         assert_eq!(flows(&mut eng), 1, "control");
         drop((eng, rt));
         w.o.cleanup();
+    }
+}
+
+#[cfg(test)]
+mod one_tick_tests {
+    use super::*;
+
+    /// A round takes one tick, after everything else, however many were sent meanwhile; and none if none was.
+    #[test]
+    fn a_round_has_one_tick_and_it_comes_last() {
+        let other = |i: u64| EngineInput::Command(i, Command::Stats);
+        let order = |v: &[EngineInput]| -> Vec<Option<u64>> { v.iter().map(|i| if let EngineInput::Command(c, _) = i { Some(*c) } else { None }).collect() };
+        let mut v = vec![EngineInput::Tick, other(1), EngineInput::Tick, EngineInput::Tick, other(2)];
+        one_tick(&mut v);
+        assert_eq!(order(&v), [Some(1), Some(2), None]);
+        let mut v = vec![other(1), other(2)];
+        one_tick(&mut v);
+        assert_eq!(order(&v), [Some(1), Some(2)]);
     }
 }

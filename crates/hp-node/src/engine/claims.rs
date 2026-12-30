@@ -255,6 +255,7 @@ impl Asks {
             reply_key: REPLY,
             access_mac: None,
             tokens: if reusable { hp_identity::lanes::make_tokens(&[], &self.name, &link.account_id, &mut rng) } else { vec![] },
+            word: link.word.map(|w| w.word),
         };
         let body: [u8; hp_wire::consts::REQUEST_BODY_LEN] = body.encode(link.kind).unwrap().try_into().unwrap();
         let spk = XwhPublicKey::from_bytes(&ob.bundle.prekey_pub).unwrap();

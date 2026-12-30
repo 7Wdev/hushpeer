@@ -78,6 +78,8 @@ pub(crate) struct Step {
     /// What an own device's `ContactAdded` took from what this device had of a contact
     /// (`Answer::contact`): the sessions, rows and bundles this run holds of it go too.
     pub contacts: Vec<ContactNews>,
+    /// The outbox rows that own devices' `Block`s took (`Answer::waiting`, M5a §5.3).
+    pub waiting: hp_identity::own_again::Dropped,
     /// M5a §6.1: an own device's `SYNC` was heard that can matter to the backup's posting (a
     /// change of its contents, or a post).
     pub backup: bool,
@@ -113,10 +115,23 @@ impl Step {
 /// What a send of `op` carries: the op at its key, or a digest or list of the repair, which has
 /// none (a new round takes its place).
 pub(crate) fn op_ref(op: &SyncOp, own: &[u8; 32]) -> OwnRef {
-    match syncstore::key_of(&op.id, &op.body, own) {
+    match syncstore::key_of(op, own) {
         Some(key) => OwnRef::Op { kind: op.body.kind(), key },
         None => OwnRef::Round,
     }
+}
+
+/// A `Block` as another own device makes it, for the tests.
+#[cfg(test)]
+pub(crate) fn a_block(account_id: [u8; 32], blocked_ms: u64) -> hp_wire::sync::SyncBody {
+    hp_wire::sync::SyncBody::Block(hp_wire::sync::BlockOp { account_id, blocked_ms, source: 1, again: false, secret: hp_wire::SecretKey32::from_bytes([0x5e; 32]), told: vec![] })
+}
+
+/// The same in a backup.
+#[cfg(test)]
+pub(crate) fn a_kept_block(account_id: [u8; 32], blocked_ms: u64) -> hp_wire::backup::BackupBlock {
+    let id = hp_wire::sync::OpId { counter: 1, device_id: [3; 16] };
+    hp_wire::backup::BackupBlock { account_id, blocked_ms, source: 1, id, again: false, secret: hp_wire::SecretKey32::from_bytes([0x5e; 32]) }
 }
 
 /// One send of the newest `AksUpdate` to an own device that is behind the own set.
@@ -547,6 +562,8 @@ impl Repair {
             out.effects.extend(a.effects);
             out.mailbox.push(a.mailbox);
             out.contacts.extend(a.contact);
+            out.waiting.rows.extend(a.waiting.rows);
+            out.waiting.bundles.extend(a.waiting.bundles);
             if a.confirm {
                 self.confirm.insert(peer);
             }

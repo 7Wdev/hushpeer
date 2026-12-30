@@ -527,7 +527,7 @@ fn nothing_is_posted_while_a_restore_searches_nor_without_the_keys() {
     d.p.look();
     d.step(t, &mut b);
     assert!(b.got(1).is_empty());
-    restore::end_search(&mut d.store, t + 1).unwrap();
+    restore::end_search(&mut d.store, t + 1, &mut d.rng).unwrap();
     d.p.look();
     d.p.step(&mut d.store, &d.account, None, t + 1, &mut d.rng, &mut b).unwrap();
     assert!(b.got(1).is_empty(), "the account slot was not unlocked yet");
@@ -1214,7 +1214,7 @@ fn a_device_linked_during_a_search_waits_for_longer_than_it_lasts() {
         n.step(t, &mut b);
         assert!(b.got(1).is_empty());
     }
-    restore::end_search(&mut e.store, T0 + search).unwrap();
+    restore::end_search(&mut e.store, T0 + search, &mut e.rng).unwrap();
     e.p.look();
     let t = T0 + search;
     e.step(t, &mut b);

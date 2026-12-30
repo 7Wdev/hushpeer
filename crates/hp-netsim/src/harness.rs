@@ -11,7 +11,7 @@ use hp_wire::net::CHANNEL_NET;
 use hp_wire::{Frame, FrameSize};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
-use crate::dht::{SimDht, SimDhtStore};
+use crate::dht::{DhtTiming, SimDht, SimDhtStore};
 use crate::net::{HostId, World};
 use crate::net6::World6;
 
@@ -35,14 +35,22 @@ impl SimNode {
     }
 
     /// As `start`, with an IPv6 address on `world6` too (its socket on `NODE_PORT`).
-    pub fn start_v6(world: &World, store: &SimDhtStore, h: HostId, v6: Option<(&World6, std::net::Ipv6Addr)>, mut cfg: NetConfig, _seed: u64) -> Self {
+    pub fn start_v6(world: &World, store: &SimDhtStore, h: HostId, v6: Option<(&World6, std::net::Ipv6Addr)>, cfg: NetConfig, _seed: u64) -> Self {
+        Self::start_dht(world, SimDht::new(world, h, NODE_PORT, store), h, v6, cfg)
+    }
+
+    /// As `start`, on a DHT that takes `timing`, drawn from `seed`, whatever `HP_NETSIM_DHT` says.
+    pub fn start_timed(world: &World, store: &SimDhtStore, h: HostId, cfg: NetConfig, timing: DhtTiming, seed: u64) -> Self {
+        Self::start_dht(world, SimDht::new(world, h, NODE_PORT, store).with_timing(timing, seed), h, None, cfg)
+    }
+
+    fn start_dht(world: &World, dht: SimDht, h: HostId, v6: Option<(&World6, std::net::Ipv6Addr)>, mut cfg: NetConfig) -> Self {
         let mut mc = ManagerConfig::lan(Vec::new());
         mc.bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
         mc.discovery = false;
         mc.rotation = Duration::from_secs(3600);
         let (links, lrx) = LinkManager::start(mc, Box::new(hp_link::rng::OsRng), 0).expect("link manager");
         let sock = world.bind(h, NODE_PORT);
-        let dht = SimDht::new(world, h, NODE_PORT, store);
         let (etx, events) = mpsc::unbounded_channel::<NetEvent>();
         cfg.port = NODE_PORT;
         let v6 = v6.map(|(w6, ip)| {

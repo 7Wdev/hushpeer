@@ -39,6 +39,8 @@ pub(crate) struct Linking {
     pub(crate) again: Option<(SecretBytes<32>, u16)>,
     /// The link manager holds this device's LAN identity (`Engine::sync_lan_hold`).
     lan_held: bool,
+    /// The links that are up and are the LAN's: the only ones on which E hears a new device (V9).
+    lan: BTreeSet<u64>,
 }
 
 impl Linking {
@@ -255,7 +257,7 @@ impl Engine {
                 };
                 self.dl_outs(outs, now);
             }
-            Command::ConfirmLink { digits, copy_history } => {
+            Command::ConfirmLink { digits, copy_history, auth } => {
                 let Some(live) = self.live.as_ref() else {
                     err(&self.ev, Some(id), ErrorKind::NoAccount, "no account");
                     return true;
@@ -264,7 +266,16 @@ impl Engine {
                     err(&self.ev, Some(id), ErrorKind::NotFound, "no link under way");
                     return true;
                 }
-                let outs = self.linking.e.confirm(*digits, *copy_history, &live.store, &live.account, &mut *self.plat.vault, &mut *self.plat.auth, now);
+                // §3.5: the command's own passphrase, before a try of the digits is used up
+                let mut a = auth.with_secret(hp_platform::FixedAuth::new);
+                let root = match live.account.root_seed(&live.store, &mut *self.plat.vault, &mut a) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        err(&self.ev, Some(id), ErrorKind::NotAllowed, "user authentication failed");
+                        return true;
+                    }
+                };
+                let outs = self.linking.e.confirm(*digits, *copy_history, &live.store, &live.account, root, now);
                 self.dl_outs(outs, now);
             }
             #[cfg(feature = "sim")]
@@ -351,6 +362,9 @@ impl Engine {
     pub(super) fn devlink_link_event(&mut self, e: &LinkEvent, now: u64) -> bool {
         match e {
             LinkEvent::Up { id, peer, kind, dialed, .. } => {
+                if *kind == hp_link::LinkKind::Lan {
+                    self.linking.lan.insert(*id);
+                }
                 let outs = match self.linking.n.as_mut() {
                     Some(n) => n.on_link_up(*id, peer, *kind == hp_link::LinkKind::Lan, *dialed, now, &mut *self.plat.rng),
                     None => Vec::new(),
@@ -359,6 +373,7 @@ impl Engine {
                 false
             }
             LinkEvent::Down { id, .. } => {
+                self.linking.lan.remove(id);
                 let mut outs = self.linking.e.on_link_down(*id, now);
                 if let Some(n) = self.linking.n.as_mut() {
                     outs.extend(n.on_link_down(*id, now));
@@ -378,6 +393,8 @@ impl Engine {
                     outs.extend(n.on_frame(*id, &body, store, &mut *self.plat.vault, &mut *self.plat.auth, now, &mut *self.plat.rng));
                 } else if let Some(live) = self.live.as_mut()
                     && self.linking.e.listening()
+                    // V9, §2.9: on the LAN only. From anywhere else no answer, and no wrong proof counted
+                    && self.linking.lan.contains(id)
                 {
                     outs.extend(self.linking.e.on_frame(*id, &body, &mut live.store, &live.account, now, &mut *self.plat.rng));
                 }
@@ -976,6 +993,22 @@ mod lan_hold_tests {
         /// N's final ack, at `Copy`.
         ack: Vec<Vec<u8>>,
         device: [u8; 16],
+        /// What N shows, from `Digits` on.
+        digits: u32,
+    }
+
+    /// A link that another device made comes up.
+    pub(super) fn up(id: u64, kind: hp_link::LinkKind) -> EngineInput {
+        EngineInput::Link(LinkEvent::Up { id, peer: [0x55; 32], link_secret: [3; 32], rtt_ms: 40, metered: false, kind, dialed: false, whose: Vec::new() })
+    }
+
+    /// A device-link body that comes on link `id`.
+    fn on(id: u64, body: &[u8]) -> EngineInput {
+        EngineInput::Link(LinkEvent::Frame { id, plain: Frame::Control(body.to_vec()).encode(FrameSize::M).unwrap().into_boxed_slice().try_into().unwrap() })
+    }
+
+    fn bodies(outs: Vec<DlOut>) -> Vec<Vec<u8>> {
+        outs.into_iter().filter_map(|o| if let DlOut::Frame { body, .. } = o { Some(body) } else { None }).collect()
     }
 
     fn e_at(stage: Stage, rt: &tokio::runtime::Runtime, rotation: Duration) -> E {
@@ -986,6 +1019,7 @@ mod lan_hold_tests {
             Stage::Copy => p.confirm_but_the_final_ack(),
         }
         let device = p.e_ev.iter().find_map(|e| if let DlEvent::DeviceAdded { device, .. } = e { Some(*device) } else { None }).unwrap_or_default();
+        let digits = p.n_ev.iter().find_map(|e| if let DlEvent::Digits(d) = e { Some(*d) } else { None }).unwrap_or_default();
         let (now, link) = (p.now, p.up.map_or(0, |(e, _)| e));
         let Pair { e, es, evault, lost, .. } = p;
         let (mut eng, rx) = engine(es.dir(), evault, now, rt, rotation);
@@ -994,8 +1028,9 @@ mod lan_hold_tests {
         assert!(eng.link_command(1, &Command::LinkDevice, now));
         if stage != Stage::Code {
             eng.linking.e = e;
+            eng.input(up(link, hp_link::LinkKind::Lan));
         }
-        E { eng, rx, now, link, ack: lost, device }
+        E { eng, rx, now, link, ack: lost, device, digits }
     }
 
     fn lan(eng: &Engine) -> Vec<std::net::SocketAddr> {
@@ -1049,6 +1084,77 @@ mod lan_hold_tests {
         }
     }
 
+    /// A vault whose account slot opens for the passphrase "right" alone.
+    struct Asks(Box<dyn hp_platform::KeyVault + Send>);
+    impl hp_platform::KeyVault for Asks {
+        fn kind(&self) -> hp_platform::VaultKind {
+            self.0.kind()
+        }
+        fn wrap(&mut self, slot: hp_platform::VaultSlot, key: &SecretBytes<32>, auth: &mut dyn hp_platform::UserAuth, rng: &mut dyn CryptoRng) -> Result<Vec<u8>, hp_platform::VaultError> {
+            self.0.wrap(slot, key, auth, rng)
+        }
+        fn unwrap(&mut self, slot: hp_platform::VaultSlot, blob: &[u8], auth: &mut dyn hp_platform::UserAuth) -> Result<SecretBytes<32>, hp_platform::VaultError> {
+            if slot == hp_platform::VaultSlot::Account && auth.passphrase(hp_platform::AuthPurpose::UnlockAccount)?.expose_secret() != b"right" {
+                return Err(hp_platform::VaultError::AuthFailed);
+            }
+            self.0.unwrap(slot, blob, auth)
+        }
+    }
+
+    /// §3.5: `ConfirmLink` unlocks the account slot with its own passphrase, never with the one given
+    /// at the start. A wrong one is told and changes nothing: the link goes on, and none of the three
+    /// tries of the digits is used up.
+    #[test]
+    fn a_link_is_confirmed_with_the_commands_own_passphrase_only() {
+        let rt = runtime();
+        let mut e = e_at(Stage::Digits, &rt, NEVER);
+        let none = Box::new(hp_platform::InMemoryVault::new(&mut hp_crypto::test_rng::TestRng::seeded(1)));
+        e.eng.plat.vault = Box::new(Asks(std::mem::replace(&mut e.eng.plat.vault, none)));
+        // what the node was started with is right, and doesn't count
+        e.eng.plat.auth = Box::new(hp_platform::FixedAuth::new("right"));
+        let digits = e.digits;
+        let mut n = 10;
+        let mut said = |e: &mut E, digits: u32, auth: &str| -> Vec<Event> {
+            while e.rx.try_recv().is_ok() {}
+            n += 1;
+            assert!(e.eng.link_command(n, &Command::ConfirmLink { digits, copy_history: false, auth: crate::api::Secret::new(auth.into()) }, e.now));
+            std::iter::from_fn(|| e.rx.try_recv().ok()).collect()
+        };
+        for wrong in ["wrong", "", "right ", "Right"] {
+            for d in [digits, 1_000_000] {
+                let got = said(&mut e, d, wrong);
+                assert!(matches!(&got[..], [Event::Error { command: Some(_), kind: ErrorKind::NotAllowed, .. }]), "{got:?}");
+                assert!(e.eng.linking.e.busy(), "the link goes on");
+            }
+        }
+        let got = said(&mut e, 1_000_000, "right");
+        assert!(matches!(&got[..], [Event::LinkWrongDigits { left: 2 }]), "all three tries were left: {got:?}");
+        assert_eq!(said(&mut e, digits, "right"), []);
+        assert!(e.eng.linking.e.busy());
+        assert_eq!(said(&mut e, 1_000_000, "right"), [], "the digits were taken: they are asked for no more");
+    }
+
+    /// M3 §7.3: the 24 words are shown for the command's own passphrase, not for the one given at the
+    /// start; and a right one doesn't serve the next command.
+    #[test]
+    fn the_words_are_shown_for_the_commands_own_passphrase_only() {
+        let rt = runtime();
+        let mut e = e_at(Stage::Code, &rt, NEVER);
+        let none = Box::new(hp_platform::InMemoryVault::new(&mut hp_crypto::test_rng::TestRng::seeded(1)));
+        e.eng.plat.vault = Box::new(Asks(std::mem::replace(&mut e.eng.plat.vault, none)));
+        e.eng.plat.auth = Box::new(hp_platform::FixedAuth::new("right"));
+        for (n, auth) in ["wrong", "", "right ", "Right", "right", "wrong"].into_iter().enumerate() {
+            while e.rx.try_recv().is_ok() {}
+            e.eng.command(20 + n as u64, Command::ShowPhrase { auth: crate::api::Secret::new(auth.into()) });
+            let got: Vec<Event> = std::iter::from_fn(|| e.rx.try_recv().ok()).collect();
+            match &got[..] {
+                [Event::Phrase(p)] => assert!(auth == "right" && p.word_count() == 24, "{auth:?}"),
+                [Event::Error { command: Some(_), kind: ErrorKind::NotAllowed, .. }] => assert_ne!(auth, "right"),
+                _ => panic!("{auth:?}: {got:?}"),
+            }
+        }
+    }
+
     /// Every way a link can end on E: the identity changes at once, not when 15 min are over.
     #[test]
     fn e_changes_its_lan_identity_at_once_when_the_link_is_over() {
@@ -1068,7 +1174,7 @@ mod lan_hold_tests {
                 Stage::Digits,
                 Box::new(|e| {
                     for i in 0..3 {
-                        assert!(e.eng.link_command(2 + i, &Command::ConfirmLink { digits: 1_000_000 + i as u32, copy_history: false }, e.now));
+                        assert!(e.eng.link_command(2 + i, &Command::ConfirmLink { digits: 1_000_000 + i as u32, copy_history: false, auth: crate::api::Secret::new("any".into()) }, e.now));
                     }
                 }),
             ),
@@ -1147,7 +1253,6 @@ mod lan_hold_tests {
 
     /// M5a V9, §2.9: a new device that isn't on the LAN says hello with the code.
     #[test]
-    #[ignore = "an open fault: docs/reports/spec-audit.md, 4"]
     fn the_old_device_takes_a_hello_on_the_lan_only() {
         let rt = runtime();
         for kind in [hp_link::LinkKind::Lan, hp_link::LinkKind::Internet, hp_link::LinkKind::PeerRelay] {
@@ -1163,18 +1268,50 @@ mod lan_hold_tests {
             let (mut n, outs) = crate::devlink::NLink::with_txn(&dir, &text.expect("a code"), e.now, HISTORY_TXN_RECORDS);
             drop(outs);
             // a changed client takes any link for one of the LAN's; the code names E's node key
-            let mut hello = Vec::new();
-            for o in n.on_link_up(501, &[0xE0; 32], true, true, e.now, &mut rng) {
-                if let DlOut::Frame { body, .. } = o {
-                    hello.push(body);
-                }
-            }
-            e.eng.input(EngineInput::Link(LinkEvent::Up { id: 900, peer: [0x55; 32], link_secret: [3; 32], rtt_ms: 40, metered: false, kind, dialed: false, whose: Vec::new() }));
-            for b in &hello {
-                e.eng.input(EngineInput::Link(LinkEvent::Frame { id: 900, plain: Frame::Control(b.clone()).encode(FrameSize::M).unwrap().into_boxed_slice().try_into().unwrap() }));
-            }
+            let hello = bodies(n.on_link_up(501, &[0xE0; 32], true, true, e.now, &mut rng));
             assert!(!hello.is_empty(), "control");
-            assert_eq!(e.eng.linking.e.in_session(), kind == hp_link::LinkKind::Lan, "{kind:?}: whether the old device answers");
+            let here = kind == hp_link::LinkKind::Lan;
+            e.eng.input(up(900, kind));
+            // as many wrong ones as `LinkCodeAttacked` takes, each on its link: nobody far away sets it off
+            let mut wrong = hello.clone();
+            *wrong.last_mut().and_then(|b| b.last_mut()).unwrap() ^= 1;
+            for k in 1..=u64::from(hp_wire::consts::LINK_BAD_HELLO_MAX) {
+                e.eng.input(up(700 + k, kind));
+                wrong.iter().for_each(|b| e.eng.input(on(700 + k, b)));
+            }
+            let told = std::iter::from_fn(|| e.rx.try_recv().ok()).any(|ev| matches!(ev, Event::LinkCodeAttacked));
+            assert_eq!(told, here, "{kind:?}: whether the user hears of wrong proofs");
+            let say = |eng: &mut Engine, id: u64| hello.iter().for_each(|b| eng.input(on(id, b)));
+            say(&mut e.eng, 900);
+            assert_eq!(e.eng.linking.e.in_session(), here, "{kind:?}: whether the old device answers");
+            if !here {
+                // the code is as good as before for the device that is here
+                e.eng.input(up(901, hp_link::LinkKind::Lan));
+                say(&mut e.eng, 901);
+                assert!(e.eng.linking.e.in_session(), "{kind:?}: the code still works on the LAN");
+            }
+        }
+    }
+
+    /// The same for a history copy that goes on after its link was lost (§2.7).
+    #[test]
+    fn the_old_device_goes_on_with_a_copy_on_the_lan_only() {
+        let rt = runtime();
+        for kind in [hp_link::LinkKind::Lan, hp_link::LinkKind::Internet, hp_link::LinkKind::PeerRelay] {
+            let mut p = Pair::new(400, 2_000, 50);
+            p.confirm_and_lose_the_link_in_the_copy();
+            let Pair { e, mut n, es, evault, now, .. } = p;
+            let mut rng = hp_crypto::test_rng::TestRng::seeded(78);
+            let hello = bodies(n.on_link_up(501, &[0xE0; 32], true, true, now, &mut rng));
+            assert!(!hello.is_empty(), "control: the new device asks to go on");
+            let (mut eng, _rx) = engine(es.dir(), evault, now, &rt, NEVER);
+            eng.load(es).unwrap();
+            eng.after_account();
+            eng.linking.e = e;
+            assert!(eng.linking.e.in_session() && eng.linking.e.links().is_empty(), "control: a copy without a link");
+            eng.input(up(900, kind));
+            hello.iter().for_each(|b| eng.input(on(900, b)));
+            assert_eq!(eng.linking.e.links().contains(&900), kind == hp_link::LinkKind::Lan, "{kind:?}: whether the copy goes on");
         }
     }
 
@@ -1185,7 +1322,7 @@ mod lan_hold_tests {
     fn a_copy_goes_on_after_a_blocked_storage_and_a_strangers_frames() {
         let rt = runtime();
         let mut e = e_at(Stage::Copy, &rt, NEVER);
-        let frame = |id: u64, b: Vec<u8>| EngineInput::Link(LinkEvent::Frame { id, plain: Frame::Control(b).encode(FrameSize::M).unwrap().into_boxed_slice().try_into().unwrap() });
+        let frame = |id: u64, b: Vec<u8>| on(id, &b);
         let fails = |eng: &Engine, on: bool| eng.live.as_ref().unwrap().store.conn().execute_batch(&format!("PRAGMA query_only = {}", u8::from(on))).unwrap();
         let commit = |eng: &mut Engine| {
             eng.live.as_mut().unwrap().dirty = true;
@@ -1337,7 +1474,7 @@ mod lan_hold_tests {
 /// the other's stale: that one stores nothing and says so. The removed device never comes back.
 #[cfg(test)]
 mod revoke_race_tests {
-    use super::lan_hold_tests::{engine_with_inputs, runtime, Rx};
+    use super::lan_hold_tests::{engine_with_inputs, runtime, up, Rx};
     use super::*;
     use crate::devlink::tests::Pair;
     use hp_wire::consts::HISTORY_TXN_RECORDS;
@@ -1370,6 +1507,7 @@ mod revoke_race_tests {
             let (mut eng, rx, inputs) = engine_with_inputs(&dir, evault, now, rt, Duration::from_secs(3600));
             eng.load(es).unwrap();
             eng.linking.e = e;
+            eng.input(up(link, hp_link::LinkKind::Lan));
             let mut x = Race { eng, rx, inputs, log: Vec::new(), now, own, r, stored, link };
             x.revoke(1);
             assert_eq!(x.eng.live.as_ref().unwrap().revoking, Some(r), "control: being signed");

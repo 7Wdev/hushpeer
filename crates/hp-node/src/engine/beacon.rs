@@ -49,8 +49,17 @@ const OLD_OBJECT_MS: u64 = 10 * 60_000;
 const AGAIN_FIRST_MS: u64 = 10_000;
 /// And from then on after so long, since the same nodes would most likely be asked again.
 const AGAIN_MS: u64 = 30_000;
-/// And after the pull at these intervals, the last one for good, while it has no manifest here.
-const AGAIN_LATER_MS: [u64; 3] = [5 * 60_000, 15 * 60_000, 60 * 60_000];
+/// And after the pull at these intervals, the last one for good, while it has no manifest here. They are
+/// only the second net: a contact that is off gets a notice (step 6) and comes by itself, and with hundreds
+/// of them each read costs data.
+const AGAIN_LATER_MS: [u64; 7] = [5 * 60_000, 15 * 60_000, HOUR_MS, 2 * HOUR_MS, 4 * HOUR_MS, 8 * HOUR_MS, 24 * HOUR_MS];
+/// After a start outside the pull it goes on with this one of them, so that an app that starts often doesn't
+/// begin with the short ones each time.
+const AGAIN_AT_START: usize = 2;
+const HOUR_MS: u64 = 60 * 60_000;
+/// A contact without a manifest for whom a message of the user's waits is read at once, and then again
+/// after each of these, the last one for good.
+const NEEDED_MS: [u64; 10] = [10_000, 30_000, 2 * 60_000, 5 * 60_000, 15 * 60_000, HOUR_MS, 2 * HOUR_MS, 4 * HOUR_MS, 8 * HOUR_MS, 24 * HOUR_MS];
 
 const fn ms(d: core::time::Duration) -> u64 {
     d.as_millis() as u64
@@ -104,6 +113,8 @@ struct Again {
     opened: bool,
     /// The read under way is the one that was due.
     turn: bool,
+    /// A message of the user's waits for it: how many of [`NEEDED_MS`] it has waited since the newest.
+    needed: Option<usize>,
 }
 
 struct Noted {
@@ -210,15 +221,21 @@ impl State {
 
     /// A read or a fetch for `account` goes on, or what it brought is not applied and written yet.
     pub(super) fn at_work(&self, account: &[u8; 32]) -> bool {
-        self.reader.busy(account) || self.ended.iter().any(|e| e.account == *account) || self.noted.iter().any(|n| n.account == *account)
+        self.reader.busy(account) || self.taking(account)
     }
 
-    /// The pull after a restore is not over for one of `accounts`. Those that a metered network keeps
-    /// from being pulled don't count, and neither do those that were read and not found: the notices, which
-    /// wait for the pull, are what such a contact needs if it is off.
+    /// What a read of `account` brought is not applied and written yet.
+    fn taking(&self, account: &[u8; 32]) -> bool {
+        self.ended.iter().any(|e| e.account == *account) || self.noted.iter().any(|n| n.account == *account)
+    }
+
+    /// The pull after a restore is not over for one of `accounts`. It is for one whose object is here, though
+    /// its lookups go on. Those that a metered network keeps from being pulled don't count, and neither do
+    /// those that were read and not found: the notices, which wait for the pull, are what such a contact
+    /// needs if it is off.
     pub(super) fn pulling(&self, accounts: &[[u8; 32]]) -> bool {
         let queued: BTreeSet<&[u8; 32]> = self.queue.iter().collect();
-        !self.resumed || !self.restored.is_empty() || accounts.iter().any(|a| queued.contains(a) || self.at_work(a) && !self.again.contains_key(a))
+        !self.resumed || !self.restored.is_empty() || accounts.iter().any(|a| queued.contains(a) || (self.reader.waits(a) || self.taking(a)) && !self.again.contains_key(a))
     }
 
     /// The internet node has the own object, for whoever asks.
@@ -243,7 +260,7 @@ impl State {
         let pull = self.in_pull(now);
         let place = self.places.get(&account).copied().unwrap_or(usize::MAX);
         let first = !self.again.contains_key(&account);
-        let a = self.again.entry(account).or_insert(Again { place, read_ms: now, due: now, later: 0, opened: false, turn: true });
+        let a = self.again.entry(account).or_insert(Again { place, read_ms: now, due: now, later: 0, opened: false, turn: true, needed: None });
         a.read_ms = now;
         if !std::mem::take(&mut a.turn) && a.due > now {
             return;
@@ -256,20 +273,41 @@ impl State {
             AGAIN_LATER_MS[a.later.min(AGAIN_LATER_MS.len() - 1)]
         };
         a.later = if pull { 0 } else { a.later + 1 };
+        // what waits for a message is read as often as any other at least
+        let wait = match a.needed.as_mut() {
+            Some(n) => {
+                let w = NEEDED_MS[(*n).min(NEEDED_MS.len() - 1)];
+                *n += 1;
+                w.min(wait)
+            }
+            None => wait,
+        };
         a.due = now.saturating_add(wait);
     }
 
-    /// Whose beacon is read next. Of those that were not found and are due again, the most active ones
-    /// (`REINTRO_PARALLEL`, as on a metered network) go before everybody, since the user is most likely to
-    /// write to them; the others after those that were not read yet. In the backup's order both. Whether
-    /// it is read only because it was not found.
+    /// The user wrote to contact `account`, of which no device is known here: the message goes nowhere until
+    /// its manifest is. So it is read at once, whatever its last read was. `BEACON_ACK_WAIT` is for contacts
+    /// whose devices are known and don't acknowledge.
+    pub(super) fn needed(&mut self, account: &[u8; 32], now: u64) {
+        let place = self.places.get(account).copied().unwrap_or(usize::MAX);
+        let a = self.again.entry(*account).or_insert(Again { place, read_ms: 0, due: now, later: 0, opened: false, turn: false, needed: None });
+        (a.needed, a.due) = (Some(0), now);
+        // this read takes the place of the pull's
+        self.queue.retain(|a| a != account);
+        self.later.retain(|a| a != account);
+    }
+
+    /// Whose beacon is read next: first those for whom a message waits. Of those that were not found and are
+    /// due again, the most active ones (`REINTRO_PARALLEL`, as on a metered network) go before everybody,
+    /// since the user is most likely to write to them; the others after those that were not read yet. In the
+    /// backup's order both. Whether it is read only because it was not found.
     fn next_read(&mut self, now: u64, metered: bool) -> Option<([u8; 32], bool)> {
         // a clock that was set back must not keep one for good
         let most = AGAIN_LATER_MS[AGAIN_LATER_MS.len() - 1];
-        let due = self.again.iter().filter(|(a, x)| (now >= x.due || x.due - now > most) && (!metered || x.opened || x.place < REINTRO_PARALLEL) && !self.reader.busy(a));
-        let first = due.min_by_key(|(_, x)| x.place).map(|(a, x)| (*a, x.place));
+        let due = self.again.iter().filter(|(a, x)| (now >= x.due || x.due - now > most) && (!metered || x.opened || x.needed.is_some() || x.place < REINTRO_PARALLEL) && !self.reader.busy(a));
+        let first = due.min_by_key(|(_, x)| (x.needed.is_none(), x.place)).map(|(a, x)| (*a, x.needed.is_some() || x.place < REINTRO_PARALLEL));
         let next = match first {
-            Some((a, place)) if place < REINTRO_PARALLEL => (a, true),
+            Some((a, true)) => (a, true),
             _ => self.queue.pop_front().map(|a| (a, false)).or(first.map(|(a, _)| (a, true)))?,
         };
         if let (a, true) = next
@@ -331,7 +369,7 @@ impl Live {
         if self.beacon.reader.busy(account) || !self.is_contact(account) {
             return;
         }
-        let r = Request { account: *account, keys: Vec::new(), stored: self.object_held(account), skip: Vec::new(), links };
+        let r = Request { account: *account, keys: Vec::new(), stored: self.object_held(account), skip: Vec::new(), links, early: true };
         let out = self.beacon.reader.fetch(r, manifest_version, copy_ref(object), anchors.to_vec(), now);
         self.beacon.took(out);
     }
@@ -368,13 +406,24 @@ impl Live {
         let rows: Vec<([u8; 32], Option<u64>)> = rows.iter().filter_map(|(a, t)| Some((a.as_slice().try_into().ok()?, t.map(|t| u64::try_from(t).unwrap_or(0))))).collect();
         self.pull_contacts(rows.iter().filter(|(_, t)| t.is_none()).map(|(a, _)| *a), metered, now);
         // the pull is taken up again only if it was not through
-        let wait = if self.beacon.in_pull(now) { AGAIN_MS } else { AGAIN_LATER_MS[0] };
+        let (wait, later) = if self.beacon.in_pull(now) { (AGAIN_MS, 0) } else { (AGAIN_LATER_MS[AGAIN_AT_START], AGAIN_AT_START + 1) };
+        let waits = self.written_to();
         for (place, (a, read)) in rows.into_iter().enumerate() {
             self.beacon.places.insert(a, place);
-            if let Some(read_ms) = read {
-                self.beacon.again.insert(a, Again { place, read_ms, due: read_ms.saturating_add(wait), later: 1, opened: false, turn: false });
+            if waits.contains(&conv_of(&a)) {
+                self.beacon.needed(&a, now);
+            } else if let Some(read_ms) = read {
+                self.beacon.again.insert(a, Again { place, read_ms, due: read_ms.saturating_add(wait), later, opened: false, turn: false, needed: None });
             }
         }
+    }
+
+    /// The conversations with a message of the user's that nobody has acknowledged.
+    fn written_to(&self) -> BTreeSet<[u8; 16]> {
+        let kinds: Vec<String> = (0..=u8::MAX).filter(|c| hp_session::device::peer_may_send(*c)).map(|c| c.to_string()).collect();
+        let sql = format!("SELECT DISTINCT conv_id FROM message WHERE sender_account_id = ?1 AND acked = 0 AND delivery < 2 AND deleted = 0 AND content_type IN ({})", kinds.join(", "));
+        let rows: Vec<Vec<u8>> = self.store.conn().prepare(&sql).and_then(|mut st| st.query_map([&self.account.account_id[..]], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
+        rows.iter().filter_map(|c| c.as_slice().try_into().ok()).collect()
     }
 
     /// The manifest version and the last object held of `account`.
@@ -390,7 +439,7 @@ impl Live {
         let set = account::current_aks(&self.store, account).ok()??;
         let epoch = beacon_epoch(now / 1000);
         let keys: Vec<Key> = [epoch, epoch.saturating_sub(1)].iter().filter_map(|e| key_of(&set, *e)).collect();
-        (!keys.is_empty()).then(|| Request { account: *account, keys, stored: self.object_held(account), skip: Vec::new(), links: self.links_to(account) })
+        (!keys.is_empty()).then(|| Request { account: *account, keys, stored: self.object_held(account), skip: Vec::new(), links: self.links_to(account), early: true })
     }
 
     /// §6.3, cases (a) to (d): the contacts whose beacon is due now.
@@ -530,7 +579,7 @@ impl Live {
         }
         let Ok(Some((m, _))) = account::load_manifest(&self.store, &me) else { return };
         let stored = Some((m.version, self.beacon.own.object.unwrap_or_default()));
-        let r = Request { account: me, keys, stored, skip: self.beacon.own.fetched.into_iter().collect(), links: self.links_to(&me) };
+        let r = Request { account: me, keys, stored, skip: self.beacon.own.fetched.into_iter().collect(), links: self.links_to(&me), early: false };
         self.beacon.own.asked = Some((state, with, epoch));
         let out = self.beacon.reader.read(r, now);
         self.beacon.took(out);
@@ -587,13 +636,15 @@ impl Live {
         }
     }
 
-    /// The read of a contact's beacon is over: its object goes the way of received records.
+    /// The read of a contact's beacon is over, or has brought an object while its lookups go on: the object
+    /// goes the way of received records. A newer one that they bring takes its place, as any newer manifest
+    /// does.
     fn contact_read_ended(&mut self, e: End, now: u64) {
         if !self.is_contact(&e.account) {
             self.beacon.again.remove(&e.account);
             return;
         }
-        if e.object.is_some() || account::load_manifest(&self.store, &e.account).is_ok_and(|m| m.is_some()) {
+        if e.brought || account::load_manifest(&self.store, &e.account).is_ok_and(|m| m.is_some()) {
             self.beacon.again.remove(&e.account);
         } else {
             self.beacon.missed(e.account, now);
@@ -616,7 +667,8 @@ impl Live {
             }
             self.dirty = true;
             noted.object = Some(object.object_hash);
-            noted.first = stored.is_none();
+            // once, also when a newer one came before this one was applied
+            noted.first = stored.is_none() && !self.beacon.noted.iter().any(|n| n.account == e.account && n.first);
         }
         self.beacon.noted.push(noted);
     }
@@ -628,10 +680,12 @@ impl Live {
     /// with it then. With the others one is set up at the user's next message, as always: a pull
     /// after a restore must not send a setup to every contact at once.
     fn note_reads(&mut self, now: u64, rng: &mut dyn CryptoRng) {
-        for n in std::mem::take(&mut self.beacon.noted) {
-            if let Err(e) = beacon_store::note_read(&mut self.store, &n.account, n.object.as_ref(), now) {
-                trace(format_args!("beacon: a read: {e:?}"));
-            }
+        let noted = std::mem::take(&mut self.beacon.noted);
+        let reads: Vec<_> = noted.iter().map(|n| (n.account, n.object)).collect();
+        if let Err(e) = beacon_store::note_reads(&mut self.store, &reads, now) {
+            trace(format_args!("beacon: {} reads: {e:?}", reads.len()));
+        }
+        for n in noted {
             if n.first {
                 let devices: Vec<[u8; 16]> = known_from_manifest(&self.store, &n.account).iter().map(|k| k.device_id).collect();
                 let (own, device) = (self.account.account_id, self.account.device.device_id);
@@ -682,6 +736,7 @@ impl Engine {
 
     /// What the step does; `node`: there is an internet node, for which this gives the commands.
     fn beacon_work(&mut self, node: bool, now: u64) -> Vec<NetCmd> {
+        let heard = self.heard(now);
         let Some(live) = self.live.as_mut() else { return Vec::new() };
         let rng = &mut *self.plat.rng;
         // the ops of the step before are applied: `identity` is empty after each commit
@@ -750,7 +805,7 @@ impl Engine {
                 None => drop(live.beacon.again.remove(&a)),
             }
         }
-        let out = live.beacon.reader.tick(now);
+        let out = live.beacon.reader.tick(now, heard);
         live.beacon.took(out);
         std::mem::take(&mut live.beacon.asks)
     }

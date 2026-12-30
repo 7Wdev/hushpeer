@@ -47,6 +47,12 @@ fn no_purpose_takes_the_places_of_another() {
     }
     started(&mut l);
     assert_eq!(l.running.len(), ALL);
+    // an anchor's for its clients have their own places beside these, and take none of the others'
+    for n in 0..100 {
+        l.add(For::Taken, tag(n), ih(4, n), false);
+    }
+    let taken = started(&mut l);
+    assert_eq!((of(&taken, For::Taken), taken.len(), l.waits(For::Taken)), (TAKEN, TAKEN, 100 - TAKEN));
     // whoever ends makes room for one
     l.done(&run[0]);
     assert_eq!(started(&mut l), [(For::Join, ih(3, ALL as u16 - (SEEK + BACKUP) as u16))]);
@@ -153,7 +159,7 @@ async fn a_restore_dials_the_holder_as_soon_as_it_is_found() {
         a.fetch_recovery(tags.clone(), &[], &[]);
         let found = loop {
             match inner.recv().await.expect("the actor") {
-                Internal::TagPeers(v) => break v,
+                Internal::TagPeers(v, _) => break v,
                 Internal::LookedUp(l) => a.looked_up(&l),
                 _ => {}
             }
@@ -175,7 +181,7 @@ async fn a_join_does_not_wait_for_a_restore() {
     a.fetch_recovery(tags, &[], &[]);
     let t = now_ms();
     a.fetch(vec![tag(900)]);
-    while !matches!(inner.recv().await.expect("the actor"), Internal::TagPeers(_)) {}
+    while !matches!(inner.recv().await.expect("the actor"), Internal::TagPeers(..)) {}
     let ms = now_ms() - t;
     assert!(ms <= 1_000, "found after {ms} ms");
 }
@@ -214,8 +220,82 @@ async fn the_search_for_relays_takes_as_long_as_one_lookup() {
         let (mut a, (mut events, mut inner, _links)) = actor(Slow { at: before, stuck, runs: Default::default() });
         a.reflexive = Some(HOLDER);
         a.fetch_recovery((0..28).map(|n| tag(n + 1)).collect(), &[], &[]);
-        a.seek((100..160).map(tag).collect());
+        let sought: Vec<Tag> = (100..160).map(tag).collect();
+        a.look_up(For::Seek, &sought, &sought);
         let chosen = choices(&mut a, &mut events, &mut inner, 29_000).await;
         assert!(matches!(chosen[..], [(t, 1)] if (from..=to).contains(&t)), "{chosen:?}, one stuck: {}", stuck.is_some());
+    }
+}
+
+/// Whoever is asked on the way names a hundred addresses, all of one machine or each another's, in every
+/// answer, and a thousand messages wait. Nobody answers at any of them.
+#[tokio::test(start_paused = true)]
+async fn nobody_points_the_dials_for_a_tag_at_somebody_for_long() {
+    #[derive(Clone)]
+    struct Liar {
+        one: bool,
+        n: Arc<Mutex<u32>>,
+    }
+    impl DhtApi for Liar {
+        async fn bootstrapped(&self) -> bool {
+            true
+        }
+        async fn public_v4(&self) -> Option<SocketAddrV4> {
+            None
+        }
+        async fn local_port(&self) -> Option<u16> {
+            None
+        }
+        async fn announce(&self, _: [u8; 20], _: Option<u16>) -> Result<(), NetError> {
+            Ok(())
+        }
+        async fn get_peers(&self, _: [u8; 20]) -> Vec<SocketAddrV4> {
+            Vec::new()
+        }
+        async fn get_peers_each<F: FnMut(Vec<SocketAddrV4>) + Send + 'static>(&self, _: [u8; 20], mut each: F) {
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let mut n = self.n.lock().unwrap();
+                let v = (0..100).map(|_| {
+                    *n += 1;
+                    if self.one { SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 66), 1 + (*n % 60_000) as u16) } else { SocketAddrV4::new(Ipv4Addr::from(0x0A00_0000 + *n), 443) }
+                });
+                each(v.collect());
+            }
+        }
+        async fn put_mutable(&self, _: MutableItem) -> Result<(), NetError> {
+            Ok(())
+        }
+        async fn get_mutable_first<F: FnMut(&MutableItem) -> bool + Send + 'static>(&self, _: [u8; 32], _: F) -> Option<MutableItem> {
+            None
+        }
+        async fn get_mutable_salted(&self, _: [u8; 32], _: Vec<u8>) -> Option<MutableItem> {
+            None
+        }
+        async fn send_datagram(&self, _: Vec<u8>, _: SocketAddrV4) {}
+    }
+    for (one, most) in [(true, 8 + 60), (false, 64 + 2_400)] {
+        let (mut a, (_events, mut inner, _links)) = actor(Liar { one, n: Default::default() });
+        a.cfg.anchors = false;
+        let tags: Vec<Tag> = (0..1_000).map(|n| tag(n + 1)).collect();
+        let (start, mut named, mut dialed) = (now_ms(), 0, 0);
+        let mut again = start;
+        while now_ms() < start + 600_000 {
+            if now_ms() >= again {
+                a.seek(tags.clone(), Vec::new());
+                again += 5_000;
+            }
+            match tokio::time::timeout(Duration::from_secs(1), inner.recv()).await {
+                Ok(Some(Internal::TagPeers(v, sure))) => {
+                    named += v.len();
+                    a.dial_holders(v, Some(sure));
+                    dialed += a.holder_dialing.drain().count();
+                }
+                Ok(Some(Internal::LookedUp(l))) => a.looked_up(&l),
+                _ => {}
+            }
+        }
+        assert!(named > 10_000, "control: {named}");
+        assert!((most / 2..=most).contains(&dialed), "{dialed} dials in ten minutes, {named} named");
     }
 }

@@ -852,19 +852,19 @@ fn a_notice_waits_for_the_pull_the_beacon_and_the_race() {
     let t = w.t;
     let live = w.r.live();
     live.push.looked_ms = 0;
-    live.push_work(t, &mut rng);
-    live.push_work(t + RACE_MS - 1, &mut rng);
+    live.push_work(t, t, &mut rng);
+    live.push_work(t + RACE_MS - 1, t + RACE_MS - 1, &mut rng);
     assert_eq!(live.out.iter().filter(|r| r.kind == KIND_NOTICE).count(), 0, "the race goes on");
     // another contact's beacon is still to be read
     live.beacon.restored([[9; 32]].into_iter());
-    live.push_work(t + RACE_MS + LOOK_MS, &mut rng);
+    live.push_work(t + RACE_MS + LOOK_MS, t + RACE_MS + LOOK_MS, &mut rng);
     assert_eq!(live.out.iter().filter(|r| r.kind == KIND_NOTICE).count(), 0, "the pull goes on");
     live.beacon.restored(std::iter::empty());
     live.beacon.heard(&hp_net::node::NetEvent::Anchors(hp_net::node::Anchors(vec![])), t);
-    live.push_work(t + RACE_MS + 2 * LOOK_MS, &mut rng);
+    live.push_work(t + RACE_MS + 2 * LOOK_MS, t + RACE_MS + 2 * LOOK_MS, &mut rng);
     assert_eq!(live.out.iter().filter(|r| r.kind == KIND_NOTICE).count(), 0, "no anchor");
     live.beacon.heard(&hp_net::node::NetEvent::Anchors(hp_net::node::Anchors(anchors)), t);
-    live.push_work(t + RACE_MS + 3 * LOOK_MS, &mut rng);
+    live.push_work(t + RACE_MS + 3 * LOOK_MS, t + RACE_MS + 3 * LOOK_MS, &mut rng);
     assert_eq!(live.out.iter().filter(|r| r.kind == KIND_NOTICE).count(), 1);
     assert_eq!(restore::restored_accounts(&live.store).unwrap(), [mk], "until that is written");
     live.out.clear();
@@ -904,7 +904,7 @@ fn notices_go_in_the_backups_order_some_at_a_time() {
     for i in 1..=6 {
         let now = t + i * LOOK_MS;
         let live = w.r.live();
-        live.push_work(now, &mut rng);
+        live.push_work(now, now, &mut rng);
         let n: Vec<[u8; 32]> = live.out.iter().filter(|r| r.kind == KIND_NOTICE).filter_map(|r| r.to_account).collect();
         assert!(n.len() <= NOTICES_MAX);
         to.extend(n);

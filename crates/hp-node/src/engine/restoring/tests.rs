@@ -7,7 +7,7 @@ use crate::engine::backup_tests::{opened, posting, start, At, Node, Pair};
 use hp_crypto::test_rng::TestRng;
 use hp_identity::backup::{build_post, week_of, Backup};
 use hp_platform::{InMemoryVault, KeyVault, UserAuth, VaultError, VaultKind, VaultSlot};
-use hp_wire::backup::{BackupBlock, BackupPiece};
+use hp_wire::backup::BackupPiece;
 use hp_wire::devrecord::Setting;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -340,7 +340,7 @@ fn a_blob_waits_for_the_unlock() {
     let held = newer(&mut p, &keys, 1, needs_unlock);
     let two = newer(&mut p, &keys, 2, |b| {
         needs_unlock(b);
-        b.blocks.push(BackupBlock { account_id: [0xEE; 32], blocked_ms: 1, source: 1 });
+        b.blocks.push(crate::repair::a_kept_block([0xEE; 32], 1));
     });
     let mut r = R::new("unlock", &mut p, t, 532);
     r.user.says(false);
@@ -361,7 +361,7 @@ fn a_blob_waits_for_the_unlock() {
     assert!(r.link_refused());
     assert_eq!(r.user.asked(), 1);
     r.user.says(true);
-    r.n.e.command(6, Command::ShowPhrase);
+    r.n.e.command(6, Command::ShowPhrase { auth: crate::api::Secret::new("any".into()) });
     assert_eq!(r.user.asked(), 1, "one unlock for both");
     let e = r.events();
     assert!(e.iter().any(|e| matches!(e, Event::Phrase(_))));
@@ -538,7 +538,7 @@ fn a_newer_blob_replaces_the_restore_in_memory_too() {
     let blocked = newer(&mut p, &keys, 1, |b| {
         b.contacts.clear();
         b.mailboxes.clear();
-        b.blocks.push(BackupBlock { account_id: mk, blocked_ms: 1, source: 1 });
+        b.blocks.push(crate::repair::a_kept_block(mk, 1));
     });
     for (then, is_blocked) in [(gone, false), (blocked, true)] {
         let mut r = R::new("newer", &mut p, t, 602);
@@ -572,7 +572,7 @@ fn a_newer_blob_replaces_the_restore_in_memory_too() {
 fn the_newest_blob_of_a_tick_goes_in() {
     let (mut p, keys, t) = owner("newest", 651);
     let one = held_at(&mut p, &keys);
-    let two = newer(&mut p, &keys, 1, |b| b.blocks.push(BackupBlock { account_id: [0xEE; 32], blocked_ms: 1, source: 1 }));
+    let two = newer(&mut p, &keys, 1, |b| b.blocks.push(crate::repair::a_kept_block([0xEE; 32], 1)));
     let mut r = R::new("newest", &mut p, t, 652);
     r.serve(7, &two);
     r.serve(8, &one);
@@ -592,7 +592,7 @@ fn a_start_without_the_unlock_searches_after_the_next() {
     r.n.e.resume_search(None, t + 1);
     r.tick(t + 250);
     assert!(r.n.live().recovery_tags(t + 250).is_empty() && r.link_refused());
-    r.n.e.command(6, Command::ShowPhrase);
+    r.n.e.command(6, Command::ShowPhrase { auth: crate::api::Secret::new("any".into()) });
     assert_eq!(r.serve(7, &held), held.len() - 1);
     r.tick(t + 500);
     assert_eq!(restored(&r.events()), Some(1));
@@ -633,6 +633,16 @@ fn a_block_from_a_backup_ends_what_was_under_way() {
     let evs = live.dev.setup(&k, None, t, &mut TestRng::seeded(9)).unwrap();
     live.emit_rows(&mk, evs);
     assert!(live.out.iter().any(|x| x.to_account == Some(mk)));
+    // a message that waits in the outbox, its bundle in the router (§5.3)
+    let env = live.out.iter().find(|x| x.to_account == Some(mk)).unwrap().envelope;
+    let b = crate::outbound::build(&env, [0xAB; 8], &crate::outbound::any_cover(), None, t + 86_400_000, POSTAGE_BITS_MSG, 3, &mut TestRng::seeded(4)).unwrap();
+    live.store
+        .conn()
+        .execute("INSERT INTO outbox (envelope, to_account, created_ms, bundle, bundle_id) VALUES (?1, ?2, 1, ?3, ?4)", params![&env[..], &mk[..], b.encode().to_vec(), &b.bundle_id()[..]])
+        .unwrap();
+    let id = *b.bundle_id();
+    live.router.step(RIn::Own { bundle: b, ack_secret: None }, t, &mut TestRng::seeded(5));
+    assert!(live.router.holds(&id));
     let duty = hp_route::MailboxDuty {
         owner: mk,
         quota: 1 << 20,
@@ -651,6 +661,7 @@ fn a_block_from_a_backup_ends_what_was_under_way() {
     let live = r.n.live();
     assert!(live.dev.blocked.contains(&mk) && live.dev.sessions.is_empty());
     assert!(!live.out.iter().any(|x| x.to_account == Some(mk)), "nothing goes to it any more");
+    assert!(!live.router.holds(&id) && account::waiting_rows(live.store.conn(), &mk).unwrap().rows.is_empty(), "nor what waited");
     assert!(live.resending.is_empty(), "the join is over");
     assert!(live.router.duty_tags().is_empty(), "nothing is kept for it");
     assert!(live.dev.link_devices.is_empty());

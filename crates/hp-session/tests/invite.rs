@@ -59,6 +59,7 @@ fn request_with_secret(link: &hp_wire::Invite, bundle_sealed: &[u8], r: &mut Nod
         reply_key,
         access_mac: None,
         tokens: if reusable { hp_identity::lanes::make_tokens(&[], &r.account.account_id, &link.account_id, &mut r.rng) } else { vec![] },
+        word: link.word.map(|w| w.word),
     };
     let body = body.encode(link.kind).unwrap();
     let mut body_arr = [0u8; hp_wire::consts::REQUEST_BODY_LEN];
@@ -69,11 +70,11 @@ fn request_with_secret(link: &hp_wire::Invite, bundle_sealed: &[u8], r: &mut Nod
     let (sess, setup_bytes, s) = setup::initiate_full(&r.account.account_id, &r.account.device.device_id, &r.account.device.dik, &to, None, T0, &mut r.rng, &mut NoTrace).unwrap();
     let secret = *hp_identity::beacon::reintro_secret(&s, &sess.session_ad).expose_secret();
     assert_eq!(setup_bytes.len(), hp_wire::consts::SETUP_INVITE_LEN, "invite setup size (C2)");
-    assert_eq!(setup_bytes.len(), 9_296, "invite setup at suite 0x02");
+    assert_eq!(setup_bytes.len(), 9_312, "invite setup at suite 0x02");
     let w = if reusable { ob.bundle.min_work } else { 0 };
     let (req, _) = build_request(link.kind, sec.invite_tag, w, setup_bytes).unwrap();
     assert_eq!(req.len(), hp_wire::consts::CONTACT_REQUEST_LEN, "contact request size (C2)");
-    assert_eq!(req.len(), 9_326, "contact request at suite 0x02");
+    assert_eq!(req.len(), 9_342, "contact request at suite 0x02");
     (req, sess, secret)
 }
 

@@ -282,7 +282,7 @@ mod tests {
     use hp_link::LinkKind;
     use hp_platform::NoAuth;
     use hp_wire::consts::PAIR_FRAME_EVERY;
-    use hp_wire::sync::{SyncBody, SyncOp};
+    use hp_wire::sync::SyncOp;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const X: [u8; 32] = [0x58; 32];
@@ -521,7 +521,7 @@ mod tests {
         let now = w.now();
         let Engine { live, plat, .. } = &mut w.s[0].eng;
         let l = live.as_mut().unwrap();
-        l.repair.made(&mut l.store, &l.account, SyncBody::Block { account_id: X, blocked_ms: now, source: 1 }, now, &mut *plat.rng);
+        l.repair.made(&mut l.store, &l.account, crate::repair::a_block(X, now), now, &mut *plat.rng);
         let sent = w.run(20);
         let blocked = |w: &mut Two| w.live(1).store.conn().query_row("SELECT count(*) FROM blocklist WHERE account_id = ?1", [&X[..]], |r| r.get::<_, i64>(0)).unwrap();
         assert!(blocked(&mut w) > 0);
@@ -606,7 +606,7 @@ mod tests {
         let now = w.now();
         let Engine { live, plat, .. } = &mut w.s[1 - maker].eng;
         let l = live.as_mut().unwrap();
-        l.repair.made(&mut l.store, &l.account, SyncBody::Block { account_id: X, blocked_ms: now, source: 1 }, now, &mut *plat.rng);
+        l.repair.made(&mut l.store, &l.account, crate::repair::a_block(X, now), now, &mut *plat.rng);
         l.dirty = true;
         w.s[1 - maker].eng.commit_and_release();
         w.run(2);

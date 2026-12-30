@@ -58,7 +58,7 @@ impl World {
 
     fn request(&self, stored: Option<usize>, links: &[u64]) -> Request {
         let keys = (0..2).map(|k| Key { lookup: [k; 32], addr_key: addr_key(k), epoch: 100 - u64::from(k) }).collect();
-        Request { account: self.account, keys, stored: stored.map(|i| (self.manifests[i].version, [0; 32])), skip: Vec::new(), links: links.to_vec() }
+        Request { account: self.account, keys, stored: stored.map(|i| (self.manifests[i].version, [0; 32])), skip: Vec::new(), links: links.to_vec(), early: false }
     }
 }
 
@@ -141,8 +141,8 @@ fn a_beacon_with_nothing_new_is_only_read() {
     assert_eq!(asked(&r.item(ask, 1, 1, &b_new, T0)).len(), 1);
     // no end is heard: it has one all the same
     r.gone(70);
-    assert_eq!(asked(&r.tick(T0 + 1)).len(), 1, "the anchor's turn");
-    assert!(ended(r.tick(T0 + READ_WAIT_MS)).unwrap().object.is_none());
+    assert_eq!(asked(&r.tick(T0 + 1, T0 + 1)).len(), 1, "the anchor's turn");
+    assert!(ended(r.tick(T0 + READ_WAIT_MS, T0 + READ_WAIT_MS)).unwrap().object.is_none());
     assert_eq!(r.room(), REINTRO_PARALLEL);
 }
 
@@ -173,8 +173,8 @@ fn a_holder_that_is_no_use_is_followed_by_the_next() {
     if o.object.piece_count > 1 {
         assert!(r.piece(&[9; 32], &t, Some(&p), T0 + 4).is_empty());
     }
-    assert!(r.tick(T0 + 3 + HOLDER_WAIT_MS - 1).is_empty());
-    assert_eq!(asked(&r.tick(T0 + 3 + HOLDER_WAIT_MS))[0].0, Holder::Anchor(anchor(10)));
+    assert!(r.tick(T0 + 3 + HOLDER_WAIT_MS - 1, T0 + 3 + HOLDER_WAIT_MS - 1).is_empty());
+    assert_eq!(asked(&r.tick(T0 + 3 + HOLDER_WAIT_MS, T0 + 3 + HOLDER_WAIT_MS))[0].0, Holder::Anchor(anchor(10)));
     let e = ended(give(&mut r, 10, &o, T0 + 20_000)).unwrap();
     assert!(e.object.is_some());
 }
@@ -255,4 +255,76 @@ fn a_named_object_is_fetched_without_a_read() {
     let mut q = w.request(Some(2), &[]);
     q.keys.clear();
     assert!(ended(r.fetch(q, w.manifests[1].version, copy(&o), vec![anchor(8)], T0)).unwrap().object.is_none());
+}
+
+/// An object that is wanted early is given out while the lookups go on, and its read makes room for
+/// another one. A newer one that comes 3 s later is fetched and given out too; an older one is not.
+#[test]
+fn an_early_object_is_not_the_last_word() {
+    let mut w = world("early");
+    let (a, b) = (w.object(1), w.object(2));
+    let (ba, bb, again) = (w.beacon(1, 1, &a, &[8]), w.beacon(0, 2, &b, &[9]), w.beacon(1, 1, &a, &[8]));
+    let mut r = Reader::default();
+    let mut q = w.request(None, &[]);
+    q.early = true;
+    let ask = start(&mut r, q);
+    assert_eq!(r.room(), REINTRO_PARALLEL - 1);
+    assert_eq!(asked(&r.item(ask, 1, 1, &ba, T0 + 250))[0].0, Holder::Anchor(anchor(8)));
+    assert!(r.waits(&w.account));
+    let e = ended(give(&mut r, 8, &a, T0 + 400)).expect("at once");
+    assert_eq!((e.brought, e.object.unwrap().checked.manifest.version), (true, w.manifests[1].version));
+    assert!(r.busy(&w.account) && !r.waits(&w.account));
+    assert_eq!(r.room(), REINTRO_PARALLEL);
+    assert!(r.item(ask, 1, 2, &again, T0 + 500).is_empty(), "the same object");
+    assert_eq!(asked(&r.item(ask, 0, 1, &bb, T0 + 3_250))[0].0, Holder::Anchor(anchor(9)));
+    let e = ended(give(&mut r, 9, &b, T0 + 3_400)).expect("the newer one");
+    assert_eq!((e.object.unwrap().checked.manifest.version, r.busy(&w.account)), (w.manifests[2].version, true));
+    let e = ended(r.end(ask, T0 + 5_000)).unwrap();
+    assert!(e.brought && e.object.is_none(), "nothing new at its end");
+    assert_eq!((e.seqs, r.busy(&w.account)), (vec![Some(1), Some(2)], false));
+}
+
+/// Reads that have given their object make room, but only so far.
+#[test]
+fn the_lookups_that_go_on_are_bounded() {
+    let mut w = world("bounded");
+    let o = w.object(1);
+    let b = w.beacon(0, 1, &o, &[8]);
+    let mut r = Reader::default();
+    let mut started = 0;
+    while r.room() > 0 {
+        let mut q = w.request(None, &[]);
+        q.early = true;
+        let ask = start(&mut r, q);
+        started += 1;
+        assert!(started <= READS_MAX);
+        r.item(ask, 0, 1, &b, T0);
+        assert!(ended(give(&mut r, 8, &o, T0)).is_some());
+    }
+    assert_eq!(started, READS_MAX);
+    let out = r.clear();
+    assert_eq!(out, [[0; 32]; 0], "none of them has to be read anew");
+}
+
+/// An answer that lies in the engine's queue is no fault of who gave it: a holder's time, and that of the
+/// lookups, is over only by what has been told here.
+#[test]
+fn a_busy_engine_blames_no_holder() {
+    let mut w = world("busy");
+    let o = w.object(1);
+    let b = w.beacon(0, 1, &o, &[8, 9]);
+    let mut r = Reader::default();
+    let q = w.request(None, &[]);
+    let ask = start(&mut r, q);
+    assert_eq!(asked(&r.item(ask, 0, 1, &b, T0)).len(), 1);
+    // half a minute of other work, and what came since its first second waits
+    let now = T0 + 30_000;
+    assert!(r.tick(now, T0 + 1_000).is_empty());
+    assert!(ended(give(&mut r, 8, &o, now)).is_none(), "the lookups go on");
+    assert!(ended(r.end(ask, now)).unwrap().object.is_some());
+    // control: all has been told, and nothing came of the first holder
+    let q = w.request(None, &[]);
+    let ask = start(&mut r, q);
+    r.item(ask, 0, 1, &b, T0);
+    assert_eq!(asked(&r.tick(T0 + HOLDER_WAIT_MS, T0 + HOLDER_WAIT_MS))[0].0, Holder::Anchor(anchor(9)));
 }
