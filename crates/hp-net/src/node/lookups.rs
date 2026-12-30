@@ -7,7 +7,7 @@
 //!
 //! Now they run side by side, and whoever is found is dialed at once. At most [`ALL`] run, and no purpose
 //! takes the places of another: a restore's search for its backup has at most [`BACKUP`], what looks for the
-//! recipients of messages at most [`SEEK`], so a join always finds some free. (Provisional, for orch.)
+//! recipients of messages at most [`SEEK`], so a join always finds some free.
 
 use std::collections::{BTreeSet, VecDeque};
 
