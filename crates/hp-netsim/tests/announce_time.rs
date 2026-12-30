@@ -37,7 +37,7 @@ async fn found_after(n: u8, seed: u64) -> Vec<f64> {
     let mut c = SimNode::start(&world, &store, hc, cfg(), 1);
     c.net.send(NetCmd::SetOwn(own(1)));
     let tags: Vec<[u8; 8]> = (0..n).map(|i| [i + 1; 8]).collect();
-    c.net.send(NetCmd::SetMyTags(Tags(tags.clone())));
+    c.net.send(NetCmd::SetMyTags { tags: Tags(tags.clone()), held: Default::default() });
     let mut left = tags.len();
     let end = Instant::now() + Duration::from_secs(120);
     while left > 0 {

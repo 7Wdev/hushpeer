@@ -47,6 +47,12 @@ fn no_purpose_takes_the_places_of_another() {
     }
     started(&mut l);
     assert_eq!(l.running.len(), ALL);
+    // an anchor's for its clients have their own places beside these, and take none of the others'
+    for n in 0..100 {
+        l.add(For::Taken, tag(n), ih(4, n), false);
+    }
+    let taken = started(&mut l);
+    assert_eq!((of(&taken, For::Taken), taken.len(), l.waits(For::Taken)), (TAKEN, TAKEN, 100 - TAKEN));
     // whoever ends makes room for one
     l.done(&run[0]);
     assert_eq!(started(&mut l), [(For::Join, ih(3, ALL as u16 - (SEEK + BACKUP) as u16))]);
@@ -214,7 +220,8 @@ async fn the_search_for_relays_takes_as_long_as_one_lookup() {
         let (mut a, (mut events, mut inner, _links)) = actor(Slow { at: before, stuck, runs: Default::default() });
         a.reflexive = Some(HOLDER);
         a.fetch_recovery((0..28).map(|n| tag(n + 1)).collect(), &[], &[]);
-        a.seek((100..160).map(tag).collect());
+        let sought: Vec<Tag> = (100..160).map(tag).collect();
+        a.look_up(For::Seek, &sought, &sought);
         let chosen = choices(&mut a, &mut events, &mut inner, 29_000).await;
         assert!(matches!(chosen[..], [(t, 1)] if (from..=to).contains(&t)), "{chosen:?}, one stuck: {}", stuck.is_some());
     }

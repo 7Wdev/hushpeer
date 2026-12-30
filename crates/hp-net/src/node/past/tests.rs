@@ -114,3 +114,25 @@ async fn whoever_has_an_anchors_address_now_is_no_anchor_until_its_hello() {
     a.past_answered([3; 32]);
     assert_eq!(told(&mut events), None);
 }
+
+/// What waits at an anchor of before is for the clients of its tags, and a device that has started again
+/// has another node key. So it registers there as soon as the hello is checked, and nowhere before.
+#[tokio::test]
+async fn a_device_registers_at_its_anchor_of_before_at_once() {
+    let (mut a, (_events, _i, _l)) = actor(Quiet::default());
+    a.cfg.pow_bits = 1;
+    a.my_tags = vec![[1; 8], [2; 8]];
+    a.past = Past::new(AnchorsHad(vec![(at(2), T), (at(3), T)]), T);
+    let registered = |a: &mut Actor<Quiet>| -> Vec<(LinkId, usize)> { std::mem::take(&mut a.said).into_iter().filter_map(|(l, m)| if let NetMsg::Register(v) = m { Some((l, v.len())) } else { None }).collect() };
+    assert!(a.past.answered(at(2), [2; 32]) && a.past.answered(at(3), [3; 32]));
+    a.past_answered([2; 32]);
+    assert_eq!(registered(&mut a), [], "it may be anybody");
+    a.on_net_msg(2, hello(&a, 2));
+    assert_eq!(registered(&mut a), [(2, 2)]);
+    a.on_net_msg(3, hello(&a, 7));
+    assert_eq!(registered(&mut a), [], "somebody else's hello");
+    // one that is an anchor again has the tags already
+    a.anchors.push(AnchorLink { link: 2, relay_node_key: [2; 32], addr: at(2), full: false, kept: Vec::new() });
+    a.back_at(&[2; 32]);
+    assert_eq!(registered(&mut a), []);
+}

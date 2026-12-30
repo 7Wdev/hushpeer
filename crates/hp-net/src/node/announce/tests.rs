@@ -97,7 +97,7 @@ fn register(a: &mut Actor<Slow>, link: LinkId, tags: &[[u8; 8]]) {
 fn serve(a: &mut Actor<Slow>, n: u16) -> Vec<[u8; 8]> {
     let v = tags(1, n);
     for t in &v {
-        a.served.insert(*t, Clients(vec![Client { key: [1; 32], since: 0, until: u64::MAX, reserved: false }]));
+        a.served.insert(*t, Clients(vec![Client { key: [1; 32], since: 0, until: u64::MAX, reserved: false, held: false }]));
     }
     a.served_changed = true;
     v

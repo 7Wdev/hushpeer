@@ -43,6 +43,7 @@ pub mod msg_type {
     pub const ASK_CLIENT: u8 = 0x13;
     pub const CLIENT_REPLY: u8 = 0x14;
     pub const FETCH_PIECE: u8 = 0x15;
+    pub const TAKE_THERE: u8 = 0x16;
 }
 
 /// `RelayHello` caps (bit 0 metered, bit 1 data relay, bit 2 holding).
@@ -52,6 +53,9 @@ pub const CAP_HOLDING: u8 = 4;
 /// `Register` flags.
 pub const REG_RESERVED_INVITE_TAG: u8 = 1;
 pub const REG_INVITE_BUNDLE_FOLLOWS: u8 = 2;
+/// The anchor announces the tag as one whose client is away, whether it is there or not.
+pub const REG_HELD: u8 = 4;
+const REG_FLAGS: u8 = REG_RESERVED_INVITE_TAG | REG_INVITE_BUNDLE_FOLLOWS | REG_HELD;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelayHello {
@@ -126,6 +130,9 @@ pub enum NetMsg {
     /// M5a §6.3: asks for a further piece of the backup whose first piece the other end gave under
     /// `first`; answered as a `FetchBundle` is.
     FetchPiece { first: [u8; 8], tag: [u8; 8] },
+    /// M4 §6.1: a sender has its own anchor look up the anchors of these recipient tags, go there
+    /// and hand over what it holds for them. The sender itself goes to nobody it doesn't know. No answer.
+    TakeThere(Vec<[u8; 8]>),
 }
 
 fn put_endpoint(v: &mut Vec<u8>, e: &Endpoint) {
@@ -195,6 +202,7 @@ impl NetMsg {
             Self::ProbeRequest { .. } => PROBE_REQUEST,
             Self::ProbeAsk { .. } => PROBE_ASK,
             Self::ProbeDone { .. } => PROBE_DONE,
+            Self::TakeThere(_) => TAKE_THERE,
         }
     }
 
@@ -217,7 +225,7 @@ impl NetMsg {
             Self::Register(items) => {
                 v.push(count(items.len())?);
                 for i in items {
-                    if i.flags & !(REG_RESERVED_INVITE_TAG | REG_INVITE_BUNDLE_FOLLOWS) != 0 {
+                    if i.flags & !REG_FLAGS != 0 {
                         return Err(WireError::new(ErrorKind::ReservedNonZero, v.len() + 12));
                     }
                     v.extend_from_slice(&i.tag);
@@ -233,7 +241,7 @@ impl NetMsg {
                     v.extend_from_slice(&i.hold_until_min.to_be_bytes());
                 }
             }
-            Self::Unregister(tags) => {
+            Self::Unregister(tags) | Self::TakeThere(tags) => {
                 v.push(count(tags.len())?);
                 for t in tags {
                     v.extend_from_slice(t);
@@ -308,7 +316,7 @@ impl NetMsg {
     /// ignored (§5). Errors: unknown `NET_VERSION`, out-of-range fields, trailing bytes.
     pub fn decode(msg_type: u8, data: &[u8]) -> Result<Option<Self>> {
         use msg_type::*;
-        if !(RELAY_HELLO..=FETCH_PIECE).contains(&msg_type) {
+        if !(RELAY_HELLO..=TAKE_THERE).contains(&msg_type) {
             return Ok(None);
         }
         let mut r = Reader::new(data);
@@ -345,7 +353,7 @@ impl NetMsg {
                     let hold_until_min = r.u32()?;
                     let at = r.offset();
                     let flags = r.u8()?;
-                    if flags & !(REG_RESERVED_INVITE_TAG | REG_INVITE_BUNDLE_FOLLOWS) != 0 {
+                    if flags & !REG_FLAGS != 0 {
                         return Err(WireError::new(ErrorKind::ReservedNonZero, at));
                     }
                     items.push(RegisterItem { tag, hold_until_min, flags });
@@ -369,13 +377,13 @@ impl NetMsg {
                 }
                 Self::Registered(items)
             }
-            UNREGISTER => {
+            UNREGISTER | TAKE_THERE => {
                 let n = count(&mut r)?;
                 let mut tags = Vec::with_capacity(n);
                 for _ in 0..n {
                     tags.push(*r.array::<8>()?);
                 }
-                Self::Unregister(tags)
+                if msg_type == TAKE_THERE { Self::TakeThere(tags) } else { Self::Unregister(tags) }
             }
             CACHE_BUNDLE => {
                 let invite_tag = *r.array::<8>()?;

@@ -15,6 +15,10 @@ fn msgs() -> Vec<(&'static str, NetMsg)> {
     vec![
         ("net_relay_hello", NetMsg::RelayHello(Box::new(RelayHello { relay_key: pat::<32>(1), week: 2_918, pow_nonce: 0x0102_0304_0506_0708, caps: CAP_DATA_RELAY | CAP_HOLDING, rate_cap_kbit: 256, sig: pat::<64>(2) }))),
         ("net_register", NetMsg::Register(reg(3))),
+        ("net_register_held", NetMsg::Register(vec![
+            RegisterItem { tag: pat::<8>(32), hold_until_min: 0, flags: REG_HELD },
+            RegisterItem { tag: pat::<8>(33), hold_until_min: 0, flags: REG_RESERVED_INVITE_TAG | REG_HELD },
+        ])),
         ("net_registered", NetMsg::Registered(vec![
             RegisteredItem { tag: pat::<8>(3), status: RegStatus::Ok, hold_until_min: 29_000_100 },
             RegisteredItem { tag: pat::<8>(4), status: RegStatus::QuotaFull, hold_until_min: 0 },
@@ -33,6 +37,7 @@ fn msgs() -> Vec<(&'static str, NetMsg)> {
         ("net_client_reply_found", NetMsg::ClientReply { ask: 0x0102_0304, tag: pat::<8>(26), bundle: Some(vec![0xcd; 100]) }),
         ("net_client_reply_none", NetMsg::ClientReply { ask: 5, tag: pat::<8>(27), bundle: None }),
         ("net_fetch_piece", NetMsg::FetchPiece { first: pat::<8>(28), tag: pat::<8>(29) }),
+        ("net_take_there", NetMsg::TakeThere(vec![pat::<8>(30), pat::<8>(31)])),
         ("net_relay_open", NetMsg::RelayOpen { circuit_id: 0xdead_beef, target: pat::<32>(17) }),
         ("net_relay_incoming", NetMsg::RelayIncoming { circuit_id: 7 }),
         ("net_relay_accept", NetMsg::RelayAccept { circuit_id: 7 }),
@@ -48,7 +53,7 @@ fn golden_vectors_and_round_trips() {
     let all = msgs();
     // every type is covered
     let types: std::collections::BTreeSet<u8> = all.iter().map(|(_, m)| m.msg_type()).collect();
-    assert_eq!(types, (0x01..=0x15).collect());
+    assert_eq!(types, (0x01..=0x16).collect());
     for (name, m) in all {
         let data = m.encode().unwrap();
         assert_eq!(data[0], NET_VERSION);
@@ -67,7 +72,7 @@ fn golden_vectors_and_round_trips() {
 
 #[test]
 fn unknown_types_are_ignored() {
-    for ty in [0x00u8, 0x16, 0x7f, 0xff] {
+    for ty in [0x00u8, 0x17, 0x7f, 0xff] {
         assert_eq!(NetMsg::decode(ty, &[NET_VERSION, 1, 2, 3]).unwrap(), None);
     }
 }
@@ -84,11 +89,13 @@ fn limits_are_enforced() {
     assert!(NetMsg::decode(msg_type::REGISTER, &over).is_err());
     let mut zero = vec![NET_VERSION, 0];
     assert!(NetMsg::decode(msg_type::UNREGISTER, &zero).is_err());
+    assert!(NetMsg::decode(msg_type::TAKE_THERE, &zero).is_err());
+    assert!(NetMsg::TakeThere(vec![[0; 8]; REGISTER_MAX as usize + 1]).encode().is_err());
     zero[1] = 1;
     // register flags: reserved bits
     let mut bad = NetMsg::Register(reg(1)).encode().unwrap();
     let last = bad.len() - 1;
-    bad[last] = 0x04;
+    bad[last] = 0x08;
     assert_eq!(NetMsg::decode(msg_type::REGISTER, &bad).unwrap_err().kind, ErrorKind::ReservedNonZero);
     // RelayHello caps: reserved bits
     let NetMsg::RelayHello(h) = &msgs()[0].1 else { unreachable!() };
