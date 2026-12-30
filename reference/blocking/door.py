@@ -81,6 +81,8 @@ class Readings:
     shift: str = "before"         # halve by whole 30 days before the table; first: "after"
     trickle: bool = False         # "while the door remembers ... one by one": not in "Exactly"
     open_tie: str = "later_time"  # only an Open now later than the word ends it; first: "position"
+    # also "id" (door_time.py): an Open now (or Let members) that has come ends exactly the words
+    # whose op id is below its own, whatever the times
     # words of the same ms: those earlier in the order of the accounts' ids are "before it"
     # ("order", Exactly), or none is ("skip")
     same_ms: str = "order"
@@ -91,6 +93,14 @@ class Readings:
     # the answer at `now` from the whole set, "whatever the times are" (Exactly, for given keys;
     # a public copy "from the first word on"), or from the ops up to `now` only ("upto")
     times: str = "whole"
+    # door_time.py: an account came "after" an earlier word if its Came is at or after the word's
+    # time ("time"), or also if the Came's op counter is at least the word's ("counter": two ops of
+    # the same counter, or a Came of a higher one, can't be from before a word whose maker had seen
+    # them). Op ids are then (counter, device, ...)
+    came_after: str = "time"
+    # with knew: words that hadn't seen each other are in the chain's order by their times
+    # ("order"), or each gives the other a term, to a fixed point ("both")
+    concurrent: str = "order"
 
 
 TEXT = Readings()
@@ -148,8 +158,14 @@ def halve(w, dt, cfg=TEXT, times=1):
     return (times * w * f) >> (30 + k)
 
 
-def answer(ops, now, cfg=TEXT):
-    """{key: answer} for every key that some op names, at the time `now` (ms)."""
+def answer(ops, now, cfg=TEXT, knew=None):
+    """{key: answer} for every key that some op names, at the time `now` (ms).
+
+    knew (door_time.py, a test of knowledge vectors): knew(a, b) says whether the maker of op a
+    had seen op b. With it, the chain is in an order that keeps it (and else the times), a word's
+    terms are all words before it in that order, an account came "after" a word unless the word's
+    maker had seen its Came, and an Open now or a Let members ends exactly the words its maker had
+    seen."""
     seen, L = set(), []
     for o in sorted(ops, key=lambda o: (o[0], o[1])):
         if o[1] in seen:
@@ -170,10 +186,11 @@ def answer(ops, now, cfg=TEXT):
     # a word counts if not taken back and its account is blocked by a block before it
     words = [o for o in L if o[2] == "word" and o[1] not in taken and o[3] in person_of
              and blocked_at[o[3]] <= o[0]]
-    came = {}
+    came, came_ids = {}, {}
     for o in L:
         if o[2] == "came":
             came.setdefault(o[3], []).append((o[0], o[4]))
+            came_ids.setdefault(o[3], []).append((o[0], o[4], o[1]))
     keys = {o[4] for o in L if o[2] == "came"}
     out = {}
 
@@ -199,6 +216,14 @@ def answer(ops, now, cfg=TEXT):
              or (cfg.came == "public_before" and pub_before(w[3], w[0]) is not None)
              or (cfg.came != "public_before" and any(k[0] == "public" for k in keys_of(w[3])))]
     chain.sort(key=lambda w: (w[0], str(w[3]), w[1]))
+    if knew is not None:                      # a linear extension of "had seen", else by time
+        rest, ordered = list(chain), []
+        while rest:
+            free = [w for w in rest if not any(knew(w[1], v[1]) for v in rest if v is not w)]
+            nxt = free[0] if free else rest[0]
+            ordered.append(nxt)
+            rest.remove(nxt)
+        chain = ordered
     if cfg.fg_words == "public":
         fg = [w for w in words if pub_before(w[3], w[0]) is not None]
     else:
@@ -207,22 +232,31 @@ def answer(ops, now, cfg=TEXT):
     if cfg.fg_words == "public":
         used_pub = {k for w in fg for k in keys_of(w[3]) if k[0] == "public"}
     ws = []                                   # (t, id, w, the public copies it shuts)
+    cids = []
     for i, wo in enumerate(chain):
         t, acc = wo[0], wo[3]
         arr = [c for c, _ in came.get(acc, [])]
         if cfg.came == "public_before":
             c = pub_before(acc, t)
+            cid = max((i for ct, k, i in came_ids.get(acc, []) if k[0] == "public" and ct == c),
+                      default=None) if c is not None else None
         elif not arr:
             c = None
         else:
             c = max(arr) if cfg.came == "last" else min(arr)
+        cids.append(cid if cfg.came == "public_before" else None)
         best = 0
-        for (tj, _, wj, _) in ws:
-            if tj > t or (tj == t and cfg.same_ms == "skip"):
+        for (tj, wjid, wj, _) in ws:
+            if knew is None and (tj > t or (tj == t and cfg.same_ms == "skip")):
                 continue
             after = c is not None and (c >= tj if cfg.came_tie == "ge" else c > tj)
+            if cfg.came_after == "counter" and c is not None and not after:
+                after = cid[0] >= wjid[0]
             times = DOOR_FACTOR if after else 1
-            best = max(best, halve(wj, t - tj, cfg, times))
+            if knew is not None and c is not None:
+                cid_ = max(i for ct, k, i in came_ids[acc] if k[0] == "public" and ct == c)
+                times = 1 if knew(wjid, cid_) else DOOR_FACTOR
+            best = max(best, halve(wj, max(0, t - tj), cfg, times))
         w = min(DOOR_MAX, max(DOOR_FIRST, best))
         if cfg.door_scope == "used":
             accs = None
@@ -239,6 +273,22 @@ def answer(ops, now, cfg=TEXT):
         else:
             shut = {k for a in accs for k in keys_of(a) if k[0] == "public"}
         ws.append((t, wo[1], w, shut))
+    if knew is not None and cfg.concurrent == "both":
+        W = [x[2] for x in ws]
+        changed = True
+        while changed:
+            changed = False
+            for i in range(len(ws)):
+                best = 0
+                for j in range(len(ws)):
+                    if j == i or knew(ws[j][1], ws[i][1]):
+                        continue                  # j had seen i: j comes after it
+                    times = 1 if cids[i] is None or knew(ws[j][1], cids[i]) else DOOR_FACTOR
+                    best = max(best, halve(W[j], abs(ws[i][0] - ws[j][0]), cfg, times))
+                new = min(DOOR_MAX, max(DOOR_FIRST, best))
+                if new > W[i]:
+                    W[i], changed = new, True
+        ws = [(t, i_, W[n], sh) for n, (t, i_, _, sh) in enumerate(ws)]
     opens = [pos[o[1]] for o in L if o[2] == "open_now"]
     # 97f676f3: the door remembers a comeback while the largest w of all words at the door, each
     # halved by the time since, is 2 hours or more, open or not; Open now doesn't change that
@@ -253,8 +303,11 @@ def answer(ops, now, cfg=TEXT):
             # "until the first Open now after t, if that comes sooner": one that has come by now
             if cfg.open_tie == "position":
                 ended = any(p > pos[wid] and L[p][0] <= now for p in opens)
+            elif cfg.open_tie == "id":
+                ended = any(L[p][1] > wid and L[p][0] <= now for p in opens)
             else:
-                ended = any(t < L[p][0] <= now for p in opens)
+                ended = any(t < L[p][0] <= now for p in opens) if knew is None else \
+                    any(knew(L[p][1], wid) for p in opens)
             if not ended and t <= now < t + w:
                 until = max(until or 0, t + w)
             if t <= now and not (ended and cfg.open_now == "memory"):
@@ -277,10 +330,14 @@ def answer(ops, now, cfg=TEXT):
         lets = [pos[o[1]] for o in L if o[2] == "let_members" and o[3] == k[1]]
         if cfg.open_tie == "position":
             closed = any(k in keys_of(w[3]) and not any(p > pos[w[1]] for p in lets) for w in fg)
+        elif cfg.open_tie == "id":
+            closed = any(k in keys_of(w[3]) and not any(L[p][1] > w[1] and L[p][0] <= now for p in lets)
+                         for w in fg)
         else:
             # 97f676f3: a Let in the same ms counts as before the word ("ties go against the one
             # who comes back"); 3017f557 had "at or after"
-            closed = any(k in keys_of(w[3]) and not any(L[p][0] > w[0] for p in lets) for w in fg)
+            closed = any(k in keys_of(w[3]) and not any(
+                (L[p][0] > w[0]) if knew is None else knew(L[p][1], w[1]) for p in lets) for w in fg)
         out[k] = ("new key", frozenset(wrote)) if closed else ("in",)
     # introductions. A blocked friend's are void, by whatever way that friend came (law 2's
     # exception), also when nobody has come by them yet
