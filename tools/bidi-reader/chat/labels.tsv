@@ -1,0 +1,1277 @@
+# Messages judged by hand: which language each is written in (R right to left, L left to right, ? either).
+# The messages are other people's and are not here; the last column is `key` of texts.py, a hash.
+# use: open and sealed: the benchmark of real messages (sealed: scored in totals only); learnt: by the
+# teacher and the reader; left out: neither.
+# weight: how many messages of its source one of the benchmark stands for.
+# use	source	weight	label	key
+sealed	persian reviews	9.22	R	2779fd983bc05f31
+open	persian reviews	8.67	R	3f4ecc0b9e5c222a
+open	tweets	102.91	R	ef8ca4b0bcc1ec68
+sealed	tweets	109.58	L	63371aecbab11673
+open	discord	5.48	L	18dd70e20854aae4
+open	tweets	105.77	R	51e62bd4315607c4
+sealed	hebrew comments	6.17	R	87167e6fdbc343cf
+sealed	tweets	102.47	R	e43d03263f0dccb9
+open	persian reviews	1.00	L	b49055e189d4230a
+open	chatbot	20.56	R	ea52409356885bb8
+sealed	discord	4.18	L	ddad40eab99c4811
+sealed	tweets	102.47	R	283ce9b45cc49943
+open	discord	3.75	R	3d4116352f7aa626
+sealed	persian reviews	1.38	R	68c37d7805837775
+sealed	chatbot	21.02	R	e6e33641bbdef077
+sealed	discord	6.95	L	1bf5be18627bfbdb
+sealed	tweets	109.58	R	ecf9e716e5dbc077
+sealed	tweets	109.58	R	6df4942c8610e3c5
+open	tweets	102.91	L	1db4e462b130c8d2
+open	discord	5.48	R	0fdc7bd9c7f11992
+open	discord	3.75	L	ff12e0d7d6a4422e
+open	tweets	102.91	L	07f60da20d839e14
+open	tweets	102.91	L	e66fc935aaec93a8
+open	chatbot	20.56	R	f3821e61d22c30e2
+sealed	tweets	109.58	R	ec9a224f81d81abb
+sealed	bluesky	6.00	R	e0b584257784776d
+open	tweets	102.91	L	75e65fae4b7dfbc6
+sealed	bluesky	5.50	R	01b39db8d4efa4cf
+open	chatbot	23.70	R	d186e51450d31f12
+open	tweets	102.91	R	1471b86478e23f4c
+open	chatbot	20.56	L	a14e36f0c4ed8bbe
+sealed	discord	6.95	R	229bc86d49f85d29
+open	hebrew comments	1.73	L	bda486388e3afc78
+sealed	persian reviews	9.22	R	710975378486cad5
+sealed	bluesky	6.00	R	16bee48a000b9833
+open	tweets	105.77	R	8d27e71fb8a09b5a
+sealed	chatbot	21.02	R	ea5ed10541dc1d19
+open	hebrew comments	1.73	R	0fa2bad745fdd2cc
+sealed	tweets	102.47	R	52f8cbafe57e284b
+open	chatbot	23.70	R	f61e1d7eae71e156
+sealed	persian reviews	1.38	R	ff210f5d2d92bb77
+sealed	tweets	109.58	L	68521d053869d339
+sealed	tweets	109.58	R	175530ca2b1dfd79
+sealed	tweets	109.58	R	8d8d7bd201f74237
+sealed	tweets	109.58	L	493c5a46fa1bc63f
+open	tweets	102.91	R	9c4bfce07a732792
+open	chatbot	23.70	R	d013e61e181a46ec
+open	tweets	0	?	af85b741d822d168
+sealed	tweets	109.58	R	508ce3cbbb9f9ad9
+open	tweets	105.77	R	e5a8b19394e8409e
+sealed	tweets	109.58	R	83207cebbaa00579
+open	discord	5.48	R	0842f2f4216f5524
+open	tweets	102.91	R	6d9e0f557760db88
+sealed	bluesky	6.00	R	0bf307e8bb71e9d1
+sealed	hebrew comments	1.30	R	eaaa3fff3949e5b7
+sealed	tweets	109.58	L	983a52d2d636546d
+open	chatbot	23.70	R	01d7a5678d941118
+open	discord	3.75	L	6846cc097e96e9dc
+sealed	bluesky	5.50	R	a33155387878fabd
+open	chatbot	20.56	L	36114f4b9accb49e
+sealed	chatbot	21.02	R	df55079ce3b069b5
+sealed	tweets	109.58	R	ad5928ee49fda4d7
+sealed	chatbot	22.17	R	4ebe10bff6661357
+open	tweets	105.77	R	40d165398fc46daa
+open	hebrew comments	5.58	R	98b4ee51c3dd1914
+sealed	chatbot	22.17	R	b4061a66a75860bb
+open	chatbot	20.56	R	45ba1707c2cf8010
+open	tweets	102.91	L	592cc3fedd9edc0e
+sealed	bluesky	6.00	R	bc1d9ca45e96d6d3
+sealed	bluesky	5.50	R	5b8223b1975d1617
+open	tweets	102.91	R	0ed88afcad25f532
+sealed	chatbot	21.02	R	a09a70eb8fa6fdd3
+sealed	tweets	102.47	R	e895ff8f559cef3f
+sealed	tweets	109.58	R	3a4882b9f0298fad
+sealed	tweets	102.47	R	6fb3daf799244c2b
+sealed	chatbot	22.17	R	503031b45b497299
+sealed	tweets	0	?	531a94ca15ba9855
+open	tweets	105.77	R	9764ec1d597e50be
+sealed	discord	6.95	R	4a20a83325f60d03
+sealed	discord	4.18	L	86f04ca0b7120393
+sealed	hebrew comments	1.30	R	74b4a4a355441ba9
+open	tweets	102.91	R	8ba814651081d928
+open	tweets	105.77	R	12cc0fa6fb70516a
+sealed	tweets	109.58	R	bee2d6f3f19feb85
+sealed	chatbot	21.02	R	45b1e7a4c74ca595
+sealed	chatbot	21.02	R	09dabe2cb40877ed
+sealed	chatbot	21.02	R	6d79049be3d1d837
+sealed	tweets	109.58	R	0cbc589c048a7eab
+open	bluesky	5.62	L	5a06e1946b79816e
+open	chatbot	20.56	R	48c98008f01a671e
+sealed	chatbot	21.02	R	dcf924fb492eb115
+open	tweets	105.77	L	935080781e1522f6
+open	bluesky	0	?	5ac2dff03049754a
+sealed	chatbot	0	?	04709b6d4382e721
+sealed	tweets	102.47	R	a5a40f5ef7591a81
+sealed	persian reviews	1.38	R	70ef21312e61677b
+open	discord	5.48	L	113b3332ba144524
+sealed	persian reviews	1.38	R	8de21aeef7787d8b
+sealed	hebrew comments	1.30	R	2bde0278aa1468a5
+sealed	hebrew comments	1.30	R	e9306509019e0d07
+open	tweets	105.77	L	d785cc5c674b846c
+sealed	persian reviews	1.38	R	6b78cc2da9a401c9
+sealed	tweets	109.58	R	cc7fcd9ae19017a1
+open	tweets	102.91	R	b359af7b648149f8
+sealed	discord	6.95	R	71605009c33cbaa7
+sealed	chatbot	21.02	R	ef067481d4c30e6d
+sealed	chatbot	22.17	R	4b1e648657abeb61
+open	tweets	105.77	R	11d0fbe1472b762a
+open	hebrew comments	1.73	R	1fbeae6f48c17626
+open	bluesky	5.35	R	757e106db4f2eebc
+open	bluesky	5.35	R	021bf586e1153f32
+sealed	chatbot	21.02	R	18a0bedff243a4d3
+sealed	tweets	109.58	R	b0ee5c61d71a6f81
+sealed	discord	0	?	ba4b68206dc9e445
+sealed	tweets	109.58	R	96e5eaa5ee4ece53
+open	tweets	105.77	R	d942c87aa5563014
+open	tweets	105.77	R	9291284ba90aa226
+open	tweets	102.91	R	72fb0c0b2c08a21e
+open	bluesky	5.35	R	a19e7d37c685b216
+sealed	chatbot	21.02	R	eb52a676bea1c5d5
+sealed	tweets	109.58	R	0deb5d75c13c6ec7
+sealed	discord	6.95	L	4e5a666f712c56fd
+sealed	chatbot	22.17	R	fcc2cb6dc6bc1f09
+sealed	tweets	102.47	R	42f15217d8768e99
+sealed	hebrew comments	1.30	R	b6a29e0ba4ebb579
+open	persian reviews	1.00	R	8bf026aa2def7110
+sealed	bluesky	6.00	R	ce9cf79e32ddc3cb
+open	hebrew comments	5.58	R	fd23f66764c46a6a
+open	chatbot	23.70	R	d1b6b3e33196730a
+open	chatbot	20.56	R	4b5a73aaab2228ec
+open	chatbot	23.70	R	232e511ff04fff9c
+open	bluesky	5.35	L	4f9618fd0c6ada4a
+open	tweets	102.91	R	8d28d53f39511678
+sealed	tweets	109.58	R	9d4111e4734f3827
+sealed	bluesky	0	?	07a3c0f6547efb29
+sealed	tweets	109.58	R	5facba37bc5ffbcb
+sealed	bluesky	5.50	R	0a39db7f06d92ef5
+sealed	chatbot	22.17	R	1d5301e5459680df
+open	tweets	105.77	R	7f00f1a0f00ce606
+sealed	chatbot	21.02	R	5665762d8c7cc7d9
+open	chatbot	23.70	R	7b0799fc0903c624
+sealed	tweets	102.47	R	7ff71107efff0535
+sealed	chatbot	21.02	R	a919a882b794817b
+open	chatbot	23.70	R	e3b21b48c35dcb66
+open	tweets	105.77	L	6193a44cfd58cf5c
+sealed	bluesky	5.50	R	9147cf263b2d139b
+sealed	tweets	109.58	R	ce3b3e9ba7664889
+open	bluesky	5.62	R	ff0ad9281f63c642
+open	discord	5.48	L	1db02c5012ce5d4e
+open	tweets	102.91	R	55388ff4530da5fa
+open	chatbot	20.56	R	c402e119e2eeee20
+open	bluesky	5.35	R	5a69147491851fd2
+open	hebrew comments	5.58	R	bbbc2d3fb350a7d0
+sealed	chatbot	21.02	R	d95ecc33f1ef53e1
+sealed	bluesky	5.50	R	53a7a14f60f72cd9
+sealed	tweets	0	?	88f1365978875cd5
+open	chatbot	20.56	R	0e8dd576c6e266cc
+open	tweets	102.91	R	a8ce3f250c706e2a
+sealed	chatbot	21.02	R	6c56f815df3afff1
+open	tweets	105.77	R	2c9dd71a946e5452
+sealed	chatbot	21.02	R	671c1914fa4fdf1d
+open	hebrew comments	0	?	e78411e6b686ed5c
+sealed	bluesky	6.00	R	4d9bd8d82c1f798b
+sealed	bluesky	6.00	R	0c81c48f319a0e0f
+open	hebrew comments	1.73	R	007bfb92b47805ce
+open	tweets	102.91	L	618075899ceb5870
+sealed	discord	4.18	L	268be65e49d4ca2d
+sealed	tweets	109.58	R	f0ab041a022ad1eb
+open	chatbot	20.56	L	32087a2d75b6ac6e
+sealed	chatbot	22.17	R	60a410db2e62d8eb
+sealed	tweets	102.47	R	69e161fd4a3c34ab
+open	tweets	105.77	R	e81709b92ffbfdf4
+sealed	persian reviews	1.38	R	e03fbde8625e6a5d
+sealed	hebrew comments	6.17	R	fbc52c46908b529f
+open	persian reviews	8.67	R	388fb57cd7a88e9c
+sealed	chatbot	22.17	R	aabc9a42f4cbe0d3
+open	bluesky	5.35	R	cd0441088000c804
+sealed	tweets	102.47	R	75a35aeaed6da399
+sealed	tweets	102.47	R	6b0a9f38fedb9a33
+open	discord	3.75	L	d11ac5d2751d4fba
+sealed	chatbot	21.02	R	2d9c39dd6e9e6d47
+sealed	tweets	102.47	R	d8d3aa1f15538e55
+sealed	hebrew comments	6.17	R	e62d175484fb94e3
+open	bluesky	5.62	R	3cc61ba922754850
+sealed	discord	6.95	R	259a7d5f47cf1333
+sealed	hebrew comments	1.30	R	f010c1850c4d614b
+sealed	chatbot	21.02	R	4cefab82169d313f
+open	chatbot	20.56	R	3be41d961739a964
+open	tweets	102.91	L	02f5e64db31b5e5c
+open	tweets	105.77	L	9707417ded19fae0
+sealed	chatbot	21.02	R	234121ac224a2bd5
+open	discord	5.48	R	fddfe39c91defe48
+sealed	tweets	0	?	7e4d8bc31247bb0b
+open	tweets	102.91	R	a268e1c70c3f61a0
+sealed	chatbot	21.02	L	f70fcbf375948689
+open	bluesky	5.62	R	dfde88b776f3fe60
+sealed	bluesky	6.00	R	68e726d855ed74f5
+sealed	tweets	109.58	R	995bb19a0ba14f3f
+open	hebrew comments	1.73	R	05cc450de4a21a8e
+open	hebrew comments	1.73	R	3cc9486f7cf81b76
+sealed	chatbot	21.02	R	e2d497285cedbc4b
+sealed	tweets	102.47	R	6476cbef1e1d18dd
+open	hebrew comments	1.73	R	b9a2e6de31462db6
+sealed	chatbot	21.02	R	07d578bbb64ee54d
+sealed	chatbot	21.02	R	ab780d927641257f
+open	discord	5.48	L	4a44a8bbe400fc5a
+sealed	tweets	109.58	L	993f79287f7f62f9
+open	tweets	102.91	R	4ee5e0a6ccf66d74
+open	discord	5.48	R	e4c42e1786f98684
+sealed	chatbot	22.17	R	a86d0926ffcd7b21
+sealed	persian reviews	9.22	R	6083992b900c92f3
+open	chatbot	23.70	R	2e80ab02c27f77de
+sealed	tweets	109.58	R	8f253ea62e91ce95
+sealed	chatbot	21.02	R	4afea738edec8a53
+sealed	discord	6.95	L	7b4c0cd35c8e01db
+open	chatbot	20.56	R	6e769bd3acba6ea4
+open	persian reviews	8.67	R	d06faffe700cf560
+sealed	persian reviews	1.38	R	8920593bf01a4faf
+sealed	tweets	109.58	R	1346bbc6a564490f
+open	chatbot	23.70	R	f131b6393faba0e4
+open	hebrew comments	5.58	R	84cf3e0517eba488
+sealed	discord	6.95	R	5f95add1c0b9c889
+sealed	tweets	102.47	L	1e15b513ad9b49e5
+sealed	tweets	0	?	664d6387988ca8bd
+open	hebrew comments	5.58	R	70789aafba9f7e52
+open	tweets	105.77	R	299ed1d89ceaff82
+sealed	bluesky	6.00	R	82bd0656e0e0ab03
+open	tweets	105.77	R	bd871f9e47402d90
+sealed	chatbot	21.02	R	fa9af14501a4ff9b
+sealed	tweets	102.47	R	a48268fcee19d433
+open	bluesky	5.62	R	7810f0db59b7a202
+sealed	tweets	102.47	R	c0d3a9d1a48df84d
+open	tweets	0	?	0db665e63fb7017c
+sealed	chatbot	21.02	R	f62977b75437031f
+open	chatbot	20.56	L	8fd1abfad0567e3e
+open	bluesky	5.35	R	d1bb6c0f5966040a
+open	chatbot	23.70	R	73145d669e7dd224
+open	tweets	102.91	R	d5b19f28e6046fbc
+open	bluesky	5.35	R	be77c360668bb9d8
+sealed	chatbot	22.17	R	bf2293c88ea34bfb
+open	hebrew comments	1.73	R	5c0ae38b30d881be
+open	chatbot	23.70	R	5901309f46111190
+sealed	tweets	102.47	L	b62a0c5e28b2ae2f
+open	tweets	102.91	L	0bac7366fd0184e6
+open	hebrew comments	1.73	R	86042f824df48b94
+sealed	tweets	0	?	f14863da3dddee9f
+open	discord	5.48	R	5194ded95f26a5e6
+open	chatbot	20.56	R	04ca309f9b39b176
+sealed	tweets	102.47	R	8d342e973801211b
+open	chatbot	23.70	R	e656d462bcd6ae86
+sealed	discord	6.95	L	6d87adf0b9f55fe3
+sealed	tweets	102.47	R	78cfc68cb6c6243d
+open	discord	3.75	L	6e509218e14d4dda
+open	tweets	102.91	L	3616c41ab56f30f0
+sealed	chatbot	22.17	R	c5fc3e2a75e0074b
+open	discord	5.48	R	cf64d36ac6d97a76
+sealed	tweets	109.58	R	2e040a9459d045dd
+open	chatbot	23.70	R	c2816815330907f0
+open	chatbot	20.56	L	6a6f4ce3d13e56c6
+sealed	chatbot	22.17	R	e53d157f84d062c5
+sealed	tweets	109.58	L	7c1cb1f631a97ced
+sealed	tweets	109.58	R	7b7d8d1979fea529
+open	hebrew comments	5.58	R	8452e82103af9a98
+sealed	tweets	109.58	L	f8f6b8794d469109
+open	hebrew comments	1.73	R	d9443564f77b1f18
+open	chatbot	20.56	L	e4d24c294c4f312c
+sealed	bluesky	6.00	R	09bab67f63f5930d
+sealed	discord	6.95	L	7fc019aee7ed8855
+open	tweets	0	?	b0de713a2e66458c
+open	hebrew comments	1.73	R	2a04b8042a5a9980
+sealed	tweets	0	?	92377724eb86440b
+open	chatbot	20.56	R	6350e8be820afdca
+sealed	discord	6.95	L	24594e20e8d333eb
+open	tweets	102.91	R	f7400fe3ba29b666
+sealed	bluesky	5.50	L	ba30eceb2a2cf71b
+open	hebrew comments	1.73	R	4de58dd2d18be2b6
+sealed	tweets	102.47	R	34338d84972c10ab
+open	tweets	102.91	R	c9da2ae99775aef0
+open	hebrew comments	1.73	R	09e904233f247504
+sealed	chatbot	22.17	R	2f4885cfbe90caa3
+sealed	bluesky	6.00	R	23dedb8d7c286ea7
+sealed	tweets	102.47	R	31c83862be85638d
+open	hebrew comments	5.58	R	4c8a9715d31cbff6
+open	bluesky	0	?	c1da92233b25f54a
+open	discord	5.48	L	18a29055af3222ec
+open	discord	5.48	L	919d484533c947f2
+open	bluesky	5.62	R	1821cd9a20e3a83a
+sealed	bluesky	6.00	R	b859016fbef953bd
+sealed	bluesky	5.50	R	9c4e26b9ba89a9e7
+open	tweets	102.91	L	10d3575ed8ee98b4
+open	hebrew comments	5.58	R	ca6b99aeacfb8998
+sealed	bluesky	5.50	R	fdb32c9c63eafb9f
+open	chatbot	23.70	R	ab5443283871fc3a
+open	tweets	102.91	R	150a249ac5f76914
+sealed	chatbot	22.17	R	99f41360d5a211ef
+open	bluesky	5.62	R	cc6f4c3778dbf9c2
+sealed	chatbot	21.02	R	897e9e560d0b707b
+open	hebrew comments	1.73	R	c421f5a0727cd0c2
+open	chatbot	0	?	9f0784cadc42b648
+open	bluesky	5.35	R	80cbeb7796d410b2
+open	tweets	102.91	L	e9f29a66df2c8f7e
+sealed	hebrew comments	1.30	R	4403e56f23679b85
+open	tweets	102.91	R	91f946a9fb530ee0
+sealed	bluesky	5.50	R	53f0a42b66e30f01
+sealed	tweets	102.47	R	89d560e8f190ebd1
+open	bluesky	5.35	R	4acdb54f584e9154
+open	hebrew comments	5.58	R	15d4a177fe1b22d0
+sealed	tweets	109.58	R	1d7ceb49b0f99b6b
+sealed	tweets	109.58	R	011fdc53162f4d85
+sealed	bluesky	6.00	R	ff23625f00dbdd97
+sealed	chatbot	22.17	R	4a344f55b77ada17
+open	tweets	105.77	R	961fbf27af2bd6c6
+sealed	hebrew comments	1.30	R	5cdc535ba65fd30b
+open	tweets	102.91	R	4b104581cea9f8cc
+open	persian reviews	1.00	R	509601f3c9c020cc
+sealed	chatbot	21.02	R	dec77ebcf94f860d
+open	tweets	105.77	R	17d2d28e0ae233fe
+open	chatbot	20.56	R	fe37b9afb3a13c14
+open	tweets	102.91	R	788d822119910e86
+sealed	hebrew comments	6.17	R	86b0d2a87bb1f885
+sealed	chatbot	21.02	R	524a1fb3e2ce4103
+open	chatbot	20.56	R	fb3c6f3d4f17dfd4
+sealed	chatbot	21.02	R	a20afef47013119d
+open	bluesky	5.62	R	e666138efc67d7ec
+open	chatbot	20.56	R	80ff46def6fea30e
+open	tweets	102.91	R	842faf1f5eb41d04
+sealed	chatbot	21.02	R	889ec387f901110b
+sealed	tweets	109.58	R	98ea6809914a3a91
+open	chatbot	23.70	R	7ece56b7dcf039de
+open	tweets	105.77	R	d5fe9c052a74f3e6
+open	chatbot	20.56	R	ae72ad281691691c
+sealed	tweets	102.47	R	ef488c8a2d0ce943
+sealed	tweets	109.58	R	9b05e8a157989f79
+open	chatbot	20.56	R	f29eb6f722004308
+open	tweets	102.91	R	7137f1f7fb4651d4
+open	hebrew comments	1.73	R	ff51e61df742bfc2
+sealed	chatbot	21.02	R	4a7767ce84d77bcb
+sealed	tweets	102.47	R	21f9d0d91ddac229
+sealed	bluesky	0	?	85b67e277675cdfd
+sealed	hebrew comments	1.30	R	617bfc3fced9169d
+sealed	persian reviews	9.22	R	5824c4fee873c293
+sealed	bluesky	6.00	R	312278938938628b
+sealed	hebrew comments	1.30	R	a88ccaabfcb0b177
+sealed	discord	4.18	L	0d016f33c24339df
+sealed	tweets	102.47	R	1a807262223ceabd
+sealed	hebrew comments	1.30	R	f6b9e15c7b57e393
+open	persian reviews	8.67	R	8a0bb45f285c4b2a
+sealed	bluesky	6.00	R	0ffaf68f94da09d5
+open	chatbot	20.56	R	24cc4e625f7d714e
+open	chatbot	20.56	R	ee0a94da749f30ba
+sealed	tweets	0	?	580ed19a747edb5f
+open	chatbot	23.70	R	c2e6c073e712427e
+open	tweets	105.77	R	7a16d5886ce12bd4
+sealed	chatbot	0	?	973f1e03019a7619
+open	bluesky	5.35	R	eb56874896f4fec2
+sealed	tweets	102.47	R	d7b47415ac330cd1
+open	tweets	102.91	R	d4e1c6816ef0624e
+sealed	persian reviews	1.38	R	7ee19a92dcf5d1a7
+open	tweets	102.91	L	99bad3c27dfb88b6
+sealed	chatbot	22.17	R	ce2bdd5405f97059
+open	persian reviews	1.00	R	d38872947c9cffd8
+sealed	tweets	109.58	R	7fae15bfbebb2595
+open	bluesky	5.62	R	593cf832c4ca5c92
+open	chatbot	20.56	R	8b2602af6ab8e914
+sealed	chatbot	21.02	R	55bdb9589aee6a87
+open	hebrew comments	1.73	R	dbd5abdc04bfd004
+open	discord	5.48	R	2baf46f3f116f2e8
+open	tweets	102.91	R	0e7c7e83ddca65ca
+sealed	chatbot	21.02	R	7df68ffa9577ebb9
+open	bluesky	5.35	R	e948074802ca1130
+sealed	discord	6.95	L	65edf396f91cb221
+open	persian reviews	1.00	R	a8392d5b2efa75d8
+sealed	tweets	109.58	R	a8cf76b7689b5945
+open	tweets	102.91	R	4bd0378c97f92c5a
+open	tweets	102.91	R	601643e61ac71908
+sealed	tweets	102.47	R	44a6622750cd5361
+open	chatbot	20.56	R	a5159437d160877c
+open	bluesky	5.62	R	cf8683d74866a63c
+open	tweets	105.77	R	2d07d95d078381d8
+open	bluesky	0	?	1ede054dd6a783fc
+sealed	tweets	109.58	R	d58ac40acf5be00d
+open	tweets	102.91	R	2bc978987ba91298
+sealed	tweets	102.47	R	49575030b515cfaf
+sealed	chatbot	22.17	R	5735bf7f2689996b
+open	bluesky	5.62	R	4de6852e1a622616
+sealed	chatbot	22.17	R	8d01529a70293ec7
+sealed	tweets	0	?	110f1c63fa48142f
+open	chatbot	20.56	R	72b89297e61fc0de
+sealed	discord	6.95	R	4abe05c9e654cb71
+sealed	tweets	109.58	L	fc3dc6baf85bd63b
+sealed	discord	6.95	L	5b842436e69d72ad
+open	discord	5.48	L	2489d94ff7e035ee
+open	chatbot	20.56	R	f6b750d81e1046ce
+sealed	chatbot	22.17	R	14cc223a951ed741
+open	persian reviews	8.67	R	82dcffa63861aeb2
+open	chatbot	20.56	R	8e888e3aa792a602
+sealed	chatbot	22.17	R	fec09f00f6135e11
+sealed	tweets	102.47	R	d61752981d2f5897
+sealed	tweets	102.47	R	85c8344e606c919d
+open	bluesky	5.35	R	dbaa45cc8a309a98
+sealed	chatbot	21.02	R	9efa0da35137a80f
+sealed	hebrew comments	6.17	R	7fc1124c48664ecd
+sealed	chatbot	21.02	R	a25be6d325b3c2f3
+sealed	hebrew comments	6.17	R	b475ab0d5c10a133
+open	tweets	102.91	R	445f9abc63b0e6cc
+open	discord	3.75	L	26d11d1d1e72ad26
+sealed	chatbot	22.17	R	e290e17259cc9f21
+open	tweets	0	?	11ba2ade4ce26ae0
+sealed	tweets	0	?	edea62e5ce9c8b2d
+sealed	tweets	109.58	R	2ee47213289905f3
+sealed	bluesky	5.50	R	6176e9a29badf575
+sealed	tweets	0	?	364cf95f648fa4e7
+open	hebrew comments	1.73	R	1b92f5a60efabd5e
+sealed	bluesky	6.00	R	5aaf81cda23899f9
+open	tweets	102.91	R	4fc27006a3ad4d74
+sealed	persian reviews	1.38	R	e563c3bba348d6b9
+open	tweets	0	?	966e68b968a21d16
+sealed	chatbot	22.17	R	93816eb318cff3f5
+open	hebrew comments	1.73	R	5a2cdb653b596344
+open	persian reviews	1.00	R	f64734a43f11ea3c
+open	chatbot	20.56	R	676d34577fd59d8e
+sealed	chatbot	22.17	R	d0b797de59d429c3
+sealed	persian reviews	9.22	R	be73e82c1aab5647
+open	chatbot	23.70	R	33f1a269bd4226a0
+open	tweets	102.91	R	5ff4bcf42cd56e3e
+open	persian reviews	8.67	R	c5a768c054b07954
+sealed	discord	4.18	L	3f853105833fe851
+sealed	tweets	102.47	R	49f158f3db7c30c3
+sealed	hebrew comments	1.30	R	67019053f37fede5
+open	tweets	102.91	R	0f7b9393ddae834e
+open	chatbot	20.56	R	26efe1fd3628b1de
+open	tweets	0	?	144323f5dcdaed60
+open	tweets	102.91	R	a47b94e763a90966
+sealed	persian reviews	9.22	R	f895f1e0d628569d
+sealed	tweets	102.47	R	545f8f8f5e8133bb
+open	tweets	105.77	R	a969eeb1ef0bb030
+sealed	persian reviews	1.38	R	c2cc08ddf5cc1f87
+open	bluesky	5.62	R	63cff8deda261036
+sealed	tweets	109.58	R	241a56b6588e2e11
+open	tweets	0	?	8ed8f46fd8115386
+open	persian reviews	8.67	R	49230c2ecacbb9f8
+open	tweets	102.91	R	626b5f9c9e43eff6
+open	bluesky	5.35	R	06b49a25e3ea3c20
+open	chatbot	23.70	R	ccf768db7166e414
+sealed	bluesky	6.00	R	9de6e54b7184e289
+open	tweets	102.91	L	e69d2977dec0e52a
+sealed	chatbot	22.17	R	f56a84fadb131319
+sealed	chatbot	21.02	R	27ca56cc95ed9b6f
+sealed	tweets	102.47	R	86add2091dea4a1d
+open	persian reviews	1.00	R	ea0aa904aa1deb36
+open	chatbot	20.56	L	3f26bbe095e690e4
+open	tweets	102.91	R	f8dcc91fef9cf160
+sealed	tweets	109.58	R	f785a5a848268603
+sealed	tweets	109.58	R	dcac3bd8e59c2775
+open	chatbot	20.56	R	981ca9edc4dc36ce
+open	tweets	102.91	R	c53506db06c3b7b0
+sealed	bluesky	6.00	R	cad335f4c980a923
+sealed	tweets	109.58	R	dd854d1f8baaee95
+open	tweets	105.77	R	7eda8f03ecf65cbe
+sealed	bluesky	6.00	R	6b9a11fa37234dd9
+sealed	bluesky	5.50	R	1d86bbdb993d8269
+open	bluesky	5.62	R	a2d8d1e704aac146
+open	tweets	102.91	L	2aedee99a5c1a380
+open	tweets	102.91	R	230e8b971665f71c
+open	chatbot	20.56	R	5880ef71c2bc7758
+open	tweets	102.91	R	a5c957a36a0dc428
+sealed	bluesky	6.00	L	23c0ceba326f10f5
+open	bluesky	5.35	R	dd7daa5ac0c83d24
+sealed	persian reviews	9.22	R	541c1fff6d6a9303
+sealed	chatbot	21.02	R	dedaff5b9d3ad455
+sealed	bluesky	5.50	R	65131365e8754d79
+sealed	tweets	0	?	d2ee5bb48892b47d
+sealed	tweets	109.58	R	70b7124027a4b23b
+open	tweets	105.77	R	24e4a7b2fe3bf40c
+open	chatbot	20.56	R	1290d174f46eeb7c
+sealed	tweets	109.58	L	790b3ab8fae5449f
+sealed	discord	4.18	L	5904923068305f67
+sealed	tweets	102.47	R	fdf91f4f399292b3
+open	hebrew comments	1.73	R	1c76d7ea9e5bba68
+sealed	bluesky	5.50	L	9f97209ed9946365
+sealed	hebrew comments	6.17	R	7d1897c5f3caffa7
+open	tweets	105.77	L	f784c01ed96d85c4
+open	chatbot	23.70	R	0a3247b1aea38f32
+open	hebrew comments	5.58	R	a71144824480c390
+sealed	bluesky	5.50	R	c196da87b23dc319
+open	tweets	105.77	R	bb071a7553fdd3ae
+open	chatbot	20.56	L	f29a0f66a65d7670
+open	discord	3.75	L	fa0866992f7bc2c4
+open	tweets	105.77	R	9ecd0f0b9d163378
+sealed	discord	4.18	L	d43af08d493db7b1
+sealed	chatbot	21.02	L	b89ac2c88a18b787
+sealed	chatbot	22.17	R	501bccd166b68b2b
+open	chatbot	23.70	R	27eab45c3fd5ef8e
+sealed	bluesky	6.00	R	36bde57e57fa0b3f
+open	hebrew comments	1.73	R	4ae5550bc2f693d0
+open	tweets	105.77	R	06943d8d0c00765e
+sealed	chatbot	22.17	R	177319c9920b124b
+open	hebrew comments	5.58	R	eebd7f8c5dea903a
+open	bluesky	5.35	L	1eddf7bd8b5e3cfe
+sealed	discord	6.95	L	32342c3ab7bc2b4b
+open	hebrew comments	1.73	R	fb16bf6b836ece8a
+sealed	tweets	0	?	245e518d61b32747
+open	chatbot	20.56	R	ff72dbf5bde7393a
+sealed	hebrew comments	6.17	R	811283ce74db4745
+open	bluesky	5.35	R	fc8ecb51ddc162f4
+open	bluesky	5.35	R	649752750b98e7a6
+sealed	discord	6.95	L	da62d259fe626f11
+open	hebrew comments	1.73	R	9ad94e30f44e8870
+sealed	persian reviews	1.38	R	dc13d5e022cc5057
+open	bluesky	5.35	R	09843a7805e8509a
+open	chatbot	20.56	R	37aabb9e97b134b2
+open	tweets	105.77	R	973c43516aaf7194
+open	chatbot	20.56	R	eddcfe41433544be
+sealed	tweets	109.58	R	35317d0109cf1d1f
+open	chatbot	23.70	R	3fa2f84ecc6ee64c
+open	chatbot	20.56	R	e16670d01ed6a990
+open	persian reviews	1.00	R	4776261117bd84a6
+open	tweets	102.91	R	ccd4d581fa1c0b2c
+sealed	discord	6.95	L	6c18d5c552b979e5
+open	tweets	0	?	c91fdae4c012a36a
+sealed	persian reviews	9.22	R	7d40bd6586fb82b7
+open	bluesky	5.35	R	c5b8273b4870574a
+open	chatbot	23.70	R	5e41e65ef3ad93e8
+open	tweets	105.77	R	4ba210893cf5a054
+open	discord	3.75	L	010064d972f12420
+open	chatbot	23.70	R	886dc75e53396e88
+sealed	tweets	109.58	R	36869e6910f19de9
+sealed	hebrew comments	1.30	R	a796b6d88e6cea43
+sealed	hebrew comments	6.17	R	2fa62e938a0e35c9
+open	chatbot	20.56	R	00a73175f6d05bf2
+sealed	hebrew comments	1.30	R	9bb45ed836f21d47
+sealed	discord	6.95	L	61935d0c5d385b73
+open	tweets	102.91	L	4a222e15f666a810
+open	bluesky	5.62	R	93d3cf89520b3ca4
+open	chatbot	23.70	R	3f5851af7f1a0974
+sealed	bluesky	6.00	R	80943f1c5845d545
+sealed	chatbot	21.02	L	28e203b247954f21
+open	chatbot	20.56	R	f46f9ad4870dc5a8
+sealed	chatbot	21.02	R	c72ef2a66bb317c7
+open	tweets	105.77	L	fcb065f89eaf8cae
+open	tweets	102.91	L	4a5f5ee7f5378f00
+sealed	hebrew comments	1.30	R	25489c753fc6fe1f
+sealed	discord	4.18	L	f59c4e972488a53d
+sealed	hebrew comments	1.30	R	d3afb3ebe8f00bd3
+open	tweets	102.91	R	4f3edf375151a772
+open	chatbot	20.56	R	c80c1a8e918abcce
+sealed	bluesky	6.00	R	e2668d976e8b98a9
+sealed	chatbot	21.02	R	1a2e5d5e8c79eced
+open	bluesky	5.35	R	622b8e20ae815b92
+sealed	tweets	109.58	R	301459f2c571dac5
+sealed	hebrew comments	1.30	R	8dcb2e837a05cf63
+open	discord	3.75	L	0aa7491c389e7c0e
+open	persian reviews	8.67	R	5853eefab3a958fa
+sealed	tweets	0	?	0b6d5ea695b11519
+open	bluesky	5.35	R	40ff4909d6a036aa
+sealed	chatbot	21.02	R	8d77a0b8d868286f
+sealed	discord	6.95	R	b2a39f7d9252fa37
+sealed	chatbot	0	?	e5be42513a218925
+sealed	bluesky	6.00	R	b9f88e49ea26dcc1
+open	persian reviews	1.00	R	d53738c3cd00d28c
+sealed	tweets	109.58	R	c8d1585f7a7dfe37
+sealed	tweets	109.58	L	76b8b05ce3353f99
+sealed	persian reviews	1.38	R	b64cb0a58b11409f
+sealed	persian reviews	1.38	R	0f05f914bbdfe1db
+sealed	chatbot	21.02	R	9678ae1c3de5a8d3
+sealed	bluesky	5.50	R	89f5af4d280ae453
+open	chatbot	20.56	R	c16b47ed9f1ae440
+open	chatbot	23.70	R	70785fb2fc52fba6
+sealed	tweets	109.58	R	ae4465ba0ad551ab
+sealed	persian reviews	1.38	R	9768ac94bad2b1d5
+open	discord	5.48	L	360c13b5a57155dc
+open	persian reviews	8.67	R	0c67cca87f5c94bc
+open	discord	0	?	c6c6f2e95a5818e0
+open	tweets	102.91	R	861fdcc3e8c9274c
+open	tweets	102.91	L	0e63a280eeb0cfb8
+sealed	tweets	102.47	L	d9b64de28e6cc88b
+sealed	hebrew comments	1.30	R	d8255983a87bb909
+sealed	hebrew comments	6.17	R	fef362e53dbd0503
+open	tweets	105.77	R	f8f28574f7de2c40
+sealed	discord	6.95	L	4db0ae275ed1eaab
+sealed	tweets	102.47	R	e0eb07888d9c87e9
+open	chatbot	20.56	R	0aa5c9f788be57e0
+sealed	tweets	109.58	R	e530113eb997feef
+open	discord	3.75	R	3f5bfbe56baf2f98
+open	tweets	105.77	R	6d0122474fdf3c70
+open	tweets	105.77	R	bda9da0714ffb444
+open	tweets	102.91	R	eec8152232ec9b8e
+open	tweets	102.91	R	24162e397c472f1a
+open	bluesky	5.62	R	ee795dd3af4a4bd8
+open	tweets	0	?	29786d8c1a16abf8
+sealed	tweets	0	?	baee253650cfcb8f
+sealed	bluesky	6.00	R	b0e6a40e28d51ad9
+open	tweets	0	?	b3544724a56cbfda
+sealed	chatbot	22.17	R	c4495c9c3889b0ab
+open	chatbot	20.56	R	429220920a4ae7a6
+sealed	tweets	102.47	R	dc6d6bacdf2110b5
+sealed	discord	0	?	79d3570adcb7f6fd
+open	discord	5.48	L	98233890868cc712
+sealed	chatbot	21.02	R	ad2036102b2b7bf7
+sealed	chatbot	21.02	R	d6a14022f78318eb
+open	discord	5.48	R	819a9bdd92f69b8a
+sealed	tweets	109.58	L	881fce3eca33d0c3
+open	tweets	105.77	R	105b22062755d86a
+open	discord	5.48	L	00b7bed15665c790
+sealed	chatbot	21.02	R	d83a7dfc0920d715
+sealed	tweets	0	?	5ce3a6af9cab3791
+open	chatbot	23.70	R	324d95c1b170fb1a
+sealed	tweets	102.47	R	e557013f181268ed
+sealed	chatbot	22.17	R	7a2d1d29ef0e5349
+sealed	bluesky	6.00	R	4c4321a185948151
+open	chatbot	20.56	R	a7ddb80b309a6bf0
+open	discord	5.48	L	1d358ff3572f2bfa
+sealed	chatbot	21.02	R	e9c54366f11081f1
+open	chatbot	20.56	R	f921038974950b6c
+sealed	tweets	109.58	R	3313acaf4aea7db9
+sealed	bluesky	6.00	R	adc80a928b1a5475
+sealed	chatbot	22.17	R	4a91e911fa193dd3
+open	discord	0	?	41cc2ea26e71fe50
+sealed	hebrew comments	6.17	R	99e5a3ec564b590f
+open	chatbot	20.56	R	aa0765f04437db2e
+open	tweets	0	?	f95fe8a991e5e730
+open	chatbot	20.56	R	091b42e48ac8d066
+sealed	persian reviews	1.38	R	adbdfbdc137ebfb9
+open	chatbot	20.56	L	55e4f53926ad83d2
+open	chatbot	23.70	R	ceeaed77d115857c
+open	tweets	105.77	R	34bf1df410282aa4
+sealed	tweets	102.47	R	7f0930744b4c6697
+open	chatbot	20.56	R	54ea27016281bd2e
+open	bluesky	5.35	R	6fec46e488126fce
+open	chatbot	20.56	L	87131ead92379230
+open	bluesky	5.35	R	89394de282b1dca2
+sealed	discord	4.18	L	bb9b5b99b6ef1f89
+sealed	discord	4.18	L	48ffcb154b9267b9
+open	hebrew comments	5.58	R	dfe3a201f2023984
+sealed	chatbot	21.02	R	ca40755b22a63c2b
+open	tweets	102.91	R	980ebdd99c98fb5a
+sealed	discord	4.18	L	55e1b436f0badb7b
+open	chatbot	20.56	L	5488c62c4ac28b7e
+sealed	discord	0	?	7989ffd44c95b041
+sealed	tweets	109.58	R	b855dfbf6be7421f
+sealed	chatbot	21.02	R	073169d3d9ea8e19
+open	chatbot	23.70	R	2fd55a238b4c73c6
+sealed	hebrew comments	1.30	R	4936b06ac694888b
+open	tweets	105.77	R	291fe117377bace2
+open	discord	5.48	L	d8f17cfe5a3c69c6
+sealed	tweets	109.58	R	c7bfaf8a0b970ca3
+open	discord	3.75	R	32e2b19dcc984514
+sealed	tweets	109.58	R	3c3014f33b08284d
+sealed	chatbot	21.02	R	16e5492d5c94231d
+sealed	persian reviews	9.22	R	09f7cc1360a9ca35
+open	discord	3.75	L	bc90a2e4d3de83ae
+sealed	tweets	109.58	L	ff6edbb9c6834ab9
+open	tweets	102.91	R	a63139d00ded2232
+sealed	hebrew comments	6.17	R	5f8886e6d80f3185
+sealed	chatbot	22.17	R	838ba2d242435d91
+sealed	tweets	102.47	R	346b13503378b893
+sealed	hebrew comments	1.30	R	b0623a2e4aaf82f1
+open	tweets	102.91	R	d488cff6490bad90
+open	bluesky	5.35	R	b6220487a91fda9c
+sealed	hebrew comments	1.30	R	44505e359a3c1441
+sealed	tweets	109.58	R	17abb116f0fa12e3
+open	tweets	102.91	R	56c5e86cc08a41b2
+open	bluesky	5.62	R	f1883992bce2b542
+open	chatbot	23.70	R	c672b65b020caadc
+open	discord	5.48	R	ad9f8ca27179ecc8
+sealed	discord	6.95	L	7725ccb9cac0ec05
+sealed	hebrew comments	1.30	R	6257f55304707c1b
+sealed	chatbot	21.02	R	bc33ca913700e731
+sealed	persian reviews	1.38	R	c70c2cc2e229f26b
+open	tweets	102.91	L	db8834654c500aa4
+open	tweets	102.91	R	7d780abd72a5bd8e
+sealed	hebrew comments	1.30	R	24b291320b2d138d
+open	bluesky	5.35	R	310aae034bfb3e38
+learnt	tweets	0	R	75b11d02fc58f70a
+learnt	chatbot	0	R	8a59366e18960342
+learnt	chatbot	0	?	c700cca5df83da84
+learnt	tweets	0	R	7487cb3cbd93823c
+left out	discord	0	?	5978c6b51e907b3a
+learnt	tweets	0	R	2d2a888a2061fe24
+left out	discord	0	?	96ae257e9079dc52
+learnt	tweets	0	R	d1b36a11f8b21656
+learnt	bluesky	0	?	8677b2330939e0e6
+learnt	chatbot	0	R	5c967b97a653b608
+learnt	chatbot	0	L	b15336529e73c92c
+learnt	tweets	0	R	4d68fb1bee2662ae
+left out	discord	0	?	3a5ec46b6380214c
+learnt	bluesky	0	?	dde4583f7896f740
+learnt	tweets	0	R	1740479a65c11432
+learnt	chatbot	0	R	c69794f185a37ebc
+learnt	chatbot	0	R	3441ae719ac5dd0a
+left out	discord	0	?	80a3434531680ea2
+learnt	tweets	0	?	316721d30b1afcfe
+learnt	tweets	0	?	ab21ed7fd0ccfd48
+left out	discord	0	?	12d00bf62ed67a40
+left out	discord	0	?	611a2571ef659628
+learnt	chatbot	0	R	b378de562589fea2
+learnt	tweets	0	?	b15c61cc05f23ece
+learnt	tweets	0	?	4d52ca69c526cab8
+learnt	bluesky	0	L	36d6bc75b3151df8
+learnt	chatbot	0	R	3c9944b3162ab6c0
+learnt	chatbot	0	R	4c5571426fb8b6d2
+left out	discord	0	?	a6c65eb2c4b598aa
+learnt	chatbot	0	R	842edf7d4795690e
+learnt	chatbot	0	R	a8e533c21b968fd0
+learnt	tweets	0	?	932ea74b9839b50c
+learnt	tweets	0	?	bbc54daafd465644
+learnt	tweets	0	L	75517dbdff9fc964
+learnt	chatbot	0	L	d7627247ac69465e
+learnt	hebrew comments	0	R	5e2b5c2df3a0d050
+learnt	tweets	0	R	d6279b21f0c0906e
+learnt	tweets	0	R	e67a3011cf864336
+learnt	tweets	0	?	68a53699aeec54da
+left out	discord	0	?	0ef80bfc6dffc4f8
+learnt	chatbot	0	R	5e5a3e79c30636e2
+learnt	tweets	0	L	8242b412f3cafe02
+learnt	bluesky	0	?	e640f84e518eb6d2
+learnt	tweets	0	L	cc71f1ec9a5357ea
+learnt	chatbot	0	L	50e864f8b4dcafbe
+left out	discord	0	?	64417406b03fa696
+learnt	chatbot	0	R	9d654500c30137d2
+learnt	tweets	0	?	b79bacb21cc2d4f4
+learnt	tweets	0	?	6bab5f42654e3368
+learnt	chatbot	0	R	6943f2844231d068
+learnt	chatbot	0	R	fffaeb2bbd1f31ac
+learnt	chatbot	0	L	44592a7892bcae70
+learnt	chatbot	0	R	d2da82fcb5cf0984
+learnt	tweets	0	?	f67d5430a537314e
+learnt	tweets	0	?	07df411618481aa8
+learnt	chatbot	0	R	9e665fec0f85f6f2
+learnt	chatbot	0	R	10937aab25478e46
+learnt	chatbot	0	R	9a90bd2cda80e134
+learnt	tweets	0	L	6903d6041ad0cc46
+learnt	tweets	0	R	8e8a04c16ed61114
+left out	discord	0	?	fa2f3b64d6730b5e
+learnt	bluesky	0	?	c3df478baeed7c54
+learnt	tweets	0	L	36671e065d997e86
+learnt	chatbot	0	R	06b3335be7007bd2
+learnt	chatbot	0	L	67f19345c5518516
+learnt	tweets	0	?	c5fb81ff34bec452
+learnt	tweets	0	?	007d2aafbebae000
+learnt	tweets	0	L	f5910aa55dbc7946
+left out	discord	0	?	228e07686fd4cc84
+learnt	chatbot	0	L	cde4dede7a9bb5ec
+learnt	tweets	0	?	a64d59f2e5395ddc
+learnt	tweets	0	?	d6af5f871f7064dc
+learnt	tweets	0	?	e8764d72e10e33a0
+learnt	bluesky	0	?	a8c15572f2af1614
+learnt	tweets	0	?	acc679fee3a5bc30
+learnt	tweets	0	L	71f3ff176313bbea
+learnt	tweets	0	L	264f542f368482da
+learnt	tweets	0	?	a110d214a53e85c6
+learnt	chatbot	0	R	9365b8a1155a33ac
+learnt	bluesky	0	?	0320dd709b196756
+learnt	chatbot	0	R	441ede62ddfa00be
+learnt	hebrew comments	0	R	3cc7b8fa276bfd52
+learnt	tweets	0	L	0ed6241d31d884b0
+learnt	chatbot	0	R	6c62e01b0ad27bde
+learnt	chatbot	0	R	53d54924e0f34458
+learnt	tweets	0	L	357b2d2b963244ae
+learnt	tweets	0	?	0ad83f65d0a3cf8a
+learnt	tweets	0	L	f55af89052829fbc
+learnt	tweets	0	L	9768dbc0331cef30
+learnt	tweets	0	?	0a8c3f6426267560
+learnt	tweets	0	?	cf7423b5c7291266
+learnt	chatbot	0	R	5cec918d6b4b6a5c
+learnt	tweets	0	?	fd1bbb96f0596eba
+left out	discord	0	?	9febe790f7e3762e
+learnt	tweets	0	?	e6a2b14a8f457918
+learnt	tweets	0	L	71d1c93a7d780f20
+learnt	tweets	0	L	5d02753d0e32ea0c
+learnt	tweets	0	L	f925d4f2aa23da66
+learnt	chatbot	0	R	403242ef783352d8
+learnt	chatbot	0	R	8e67e2edb511a4aa
+learnt	chatbot	0	R	23e96fe6885bd436
+learnt	chatbot	0	R	2c296b6e14256408
+learnt	chatbot	0	R	a1729aff06dc5196
+learnt	chatbot	0	R	f0091294d040cf6c
+learnt	tweets	0	?	50477395bcad1680
+learnt	tweets	0	R	4ca661311702a876
+learnt	bluesky	0	?	37c0796af3587e1c
+learnt	bluesky	0	?	7d48bc810231d11e
+learnt	tweets	0	L	a201a1d65c2d86f0
+learnt	bluesky	0	R	a458ae2f492fdf22
+learnt	chatbot	0	R	c5b8f444d6c0d792
+left out	discord	0	?	1abdfa66ff5e5582
+learnt	tweets	0	L	88d9bc847ea7500e
+learnt	tweets	0	L	9535791c6772ae6c
+left out	discord	0	?	1abdaf3db6dbd400
+learnt	chatbot	0	R	93aa0cb8917e1b6c
+learnt	bluesky	0	R	ec8755a64dc5c730
+learnt	chatbot	0	R	ba485eb0584cd918
+learnt	bluesky	0	L	dd6292c68388ed5e
+learnt	chatbot	0	L	a4584b19d087fff6
+learnt	tweets	0	?	1e9b0d16e77f73f0
+learnt	chatbot	0	R	6a825710691ceb32
+left out	discord	0	?	e1de0dfb7ab15d24
+learnt	tweets	0	L	ecaf12549becb966
+learnt	tweets	0	R	0dc9af96d348c350
+learnt	chatbot	0	R	20a8f79bb1b294d0
+learnt	hebrew comments	0	R	7173e942a4dc58e0
+left out	discord	0	?	2818ba85140f2374
+learnt	tweets	0	L	8e077f1ca190f458
+learnt	tweets	0	L	9bac0a681ead5d7e
+learnt	chatbot	0	R	0261b51624374d38
+learnt	bluesky	0	?	edfbb95c62378256
+learnt	tweets	0	?	db142ac0251c0a0c
+left out	discord	0	?	e55994ada4481900
+learnt	chatbot	0	L	c1a7face77ad840a
+learnt	tweets	0	?	b8eea2fe4d45036a
+learnt	chatbot	0	R	b044d692596ca3a8
+left out	discord	0	?	c1b253821a385530
+left out	discord	0	?	1b77eb08fed925a0
+learnt	chatbot	0	R	56c1b605f1bb5724
+left out	discord	0	?	b194b20066c2abf8
+left out	discord	0	?	4c05e22c383ae798
+learnt	tweets	0	R	df52e366e28c7b58
+learnt	bluesky	0	R	d249df25d294ab30
+learnt	chatbot	0	R	a41655280a8625f0
+left out	discord	0	?	8dc17f565916c892
+learnt	chatbot	0	R	a3d56a37f01a2960
+learnt	chatbot	0	R	4a0875dc035749d2
+learnt	bluesky	0	L	8cd3c687fd91bba6
+learnt	tweets	0	?	6de4e01b21df8046
+learnt	chatbot	0	R	a8a5a2abf3c18ea8
+learnt	bluesky	0	?	4addd7d0b45de1a4
+learnt	tweets	0	L	b568657fefe884b4
+left out	discord	0	?	9f7718162b304644
+learnt	hebrew comments	0	R	2a51fb241937dd66
+left out	discord	0	?	21ee8c06a2c55b86
+learnt	tweets	0	?	be89c4e71a355222
+learnt	tweets	0	L	02d7c7f8b37cf3cc
+learnt	chatbot	0	R	930b73fa69497d34
+learnt	tweets	0	R	bf5b9b4da100c5d8
+learnt	chatbot	0	L	cd71dc64518f36a0
+learnt	chatbot	0	L	854fa1a7051d5aee
+learnt	tweets	0	R	1a63b725d0db9288
+learnt	chatbot	0	R	d20359bf66107e3c
+learnt	tweets	0	?	374f1d6718881de6
+learnt	chatbot	0	L	94b4d6ab167a6b9c
+learnt	chatbot	0	L	b2443a6cc033290a
+learnt	chatbot	0	L	6ca274919dc973ac
+learnt	chatbot	0	L	b3c9a4ec43598d54
+learnt	tweets	0	?	01df680009c2611a
+learnt	tweets	0	L	3eae293119258970
+learnt	chatbot	0	R	2025162ef5d8123a
+learnt	chatbot	0	R	7a8ed3da2ced9d76
+left out	discord	0	?	550fcc085a394790
+learnt	chatbot	0	R	07f99af5434c4170
+learnt	tweets	0	L	b7b639bdbaea9154
+learnt	bluesky	0	R	1fd733451a7d5c4e
+learnt	chatbot	0	R	ef6de2bf6f472de6
+learnt	chatbot	0	R	77a853549c070d40
+left out	discord	0	?	94944085fe4725c6
+learnt	tweets	0	R	26be810b258bb6b0
+left out	discord	0	?	cf4ffeaf952de6a0
+learnt	tweets	0	L	f378103abb83fe14
+left out	discord	0	?	b82b0720dd3e70c0
+learnt	chatbot	0	R	8648d0f4b40caf0e
+learnt	tweets	0	R	2d863e6be347be0a
+learnt	chatbot	0	L	8d69e10769cd9440
+left out	discord	0	?	558234126c70240a
+learnt	tweets	0	?	3b1b34b3342e5ac6
+learnt	tweets	0	?	09d287860e8b4d34
+left out	discord	0	?	5d50a46622e121d6
+learnt	tweets	0	R	ec81a63f1c080588
+learnt	chatbot	0	R	502f9a09e377dbbe
+learnt	tweets	0	?	9457948cea49bb6a
+learnt	chatbot	0	R	b4752c27c89c6c02
+learnt	tweets	0	L	5234ab8d18b78282
+learnt	chatbot	0	L	b5d016090e7e4c02
+learnt	bluesky	0	L	7571e0e172356944
+left out	discord	0	?	b2dfd4b3a3cde25e
+learnt	tweets	0	R	81d731650b01bb26
+learnt	chatbot	0	R	ee3fab80906f8c60
+learnt	chatbot	0	R	08ef8cef5ae55954
+learnt	chatbot	0	?	162640f118e14eaa
+learnt	chatbot	0	L	df0e7b038f0258b8
+learnt	chatbot	0	R	02d56a5bf5ba1262
+learnt	bluesky	0	?	e9c3d71ebe951f96
+learnt	tweets	0	?	2f29d12c0208e9be
+learnt	chatbot	0	R	d8e77a933c42910e
+learnt	bluesky	0	?	dadf6d8ba2994212
+learnt	chatbot	0	R	a2f853dc58c263c6
+left out	discord	0	?	2663f5d3641dfe60
+learnt	chatbot	0	L	6a67606d9096289c
+left out	discord	0	?	2b272c3c2ae90904
+learnt	chatbot	0	R	e9469f6230690eba
+learnt	tweets	0	R	80ea8fd4bace6bf8
+learnt	tweets	0	?	4dd782613d73eaa6
+left out	discord	0	?	c4045a8bcfdb22b2
+learnt	chatbot	0	R	54a022de7cd16f4e
+learnt	tweets	0	L	70cf10de1af11cd0
+learnt	chatbot	0	R	e35942d47d8268ce
+learnt	tweets	0	L	302e1df20da3092e
+learnt	tweets	0	?	0b19c82d7f9d6ff2
+learnt	tweets	0	?	56c72adba66983ea
+learnt	chatbot	0	R	0b0e21a662c395e2
+learnt	tweets	0	R	c7dd07c0de9ed682
+left out	discord	0	?	278b7a5b4b16a06c
+learnt	tweets	0	?	b0ad7279a945a0f4
+learnt	tweets	0	R	00ea17c9cf5d3758
+learnt	tweets	0	L	d617862896d49d1c
+learnt	chatbot	0	R	85c58d7891b7fb28
+learnt	chatbot	0	L	38030cd0167c24ec
+learnt	chatbot	0	R	a2ecde3106c5f6a6
+learnt	chatbot	0	R	d4b8d68faa69bf38
+learnt	chatbot	0	R	8d31b72169967ed8
+learnt	chatbot	0	R	5dfaf31231ebb9f2
+learnt	chatbot	0	L	ca163be839bb8ae8
+learnt	chatbot	0	L	8e3e009a77ad23aa
+learnt	chatbot	0	L	32490c5b60b9b9ae
+learnt	chatbot	0	R	c7c964f5dc7acd3c
+learnt	chatbot	0	R	a284e1cffe85d5e0
+learnt	chatbot	0	L	5a28f3e09d18d216
+learnt	chatbot	0	L	f7103b271a1eb6d6
+learnt	chatbot	0	L	1ae6053eeac91ce8
+learnt	chatbot	0	L	6818f37e655a2adc
+learnt	chatbot	0	R	c286bec793b44eb8
+learnt	chatbot	0	R	8aff0499f5a4110a
+learnt	chatbot	0	R	a81d15e5dfd2ea6e
+learnt	chatbot	0	R	e2a4b5e5d2e96d92
+learnt	chatbot	0	L	1493e77b2487352a
+learnt	chatbot	0	R	33cbc1973a68ac40
+learnt	chatbot	0	R	2ea5007867880634
+learnt	chatbot	0	R	c582d5eb273bd128
+learnt	chatbot	0	R	b583ebef76d71e84
+learnt	chatbot	0	R	4072df4f36c508f8
+learnt	chatbot	0	R	7eff62d33db742d0
+learnt	chatbot	0	R	552ec3883dbd2a5e
+learnt	chatbot	0	R	c5385d1c58c4b5ba
+learnt	chatbot	0	R	d0b0cc6759c76c96
+learnt	chatbot	0	R	dceebb0147968d52
+learnt	chatbot	0	R	2494ea3501c6d7de
+learnt	chatbot	0	R	d56327a231a49018
+learnt	chatbot	0	R	e4ef73bd439f88fe
+learnt	chatbot	0	R	ab7c05f8d6ee3908
+learnt	chatbot	0	L	50f2294b45ff0d90
+learnt	chatbot	0	R	f139e677b39fec8a
+learnt	chatbot	0	R	0945ca83a18e39b0
+learnt	chatbot	0	R	51d6c47f1e81a3fc
+learnt	chatbot	0	R	76a935463d58548c
+learnt	chatbot	0	R	a159d46acc90e1d8
+learnt	chatbot	0	L	f10b64f62b4a9c64
+learnt	chatbot	0	R	e7c94bd7142d8fe8
+learnt	chatbot	0	L	c5ca38a96aa181fc
+learnt	chatbot	0	L	e27f9964c677b100
+learnt	chatbot	0	R	a7c6315ba19e6e64
+learnt	chatbot	0	R	97198cb87e7b3804
+learnt	chatbot	0	R	33b54a0a6bfcaa6e
+learnt	chatbot	0	L	dde394198bb3c4ee
+learnt	chatbot	0	L	8a1f3f0d5c94935a
+learnt	chatbot	0	R	ef6998b6e32c9402
+learnt	chatbot	0	L	f35a64662c0e42cc
+learnt	chatbot	0	L	ba4b67ad1139d290
+learnt	chatbot	0	R	2ee0dcfdeb00a47a
+learnt	chatbot	0	L	34db80161e9c33ea
+learnt	chatbot	0	L	ff1f4dcda4d7f0b2
+learnt	chatbot	0	R	71d47126f70b22ee
+learnt	chatbot	0	L	86b2a59fe6e6c10a
+learnt	chatbot	0	L	47b1b76578d579ee
+learnt	chatbot	0	L	82f5595bb4cefeb2
+learnt	chatbot	0	L	a2bffd59050d552c
+learnt	chatbot	0	R	d079f307e8b22866
+learnt	chatbot	0	R	e032b1b424731c50
+learnt	chatbot	0	L	4a57c053d89f5df0
+learnt	chatbot	0	R	ebbd41bdb57a852e
+learnt	chatbot	0	R	78733b25422975dc
+learnt	chatbot	0	L	0788c6240d879f82
+learnt	chatbot	0	R	83b89534cc4ede64
+learnt	chatbot	0	R	b042e934352f9376
+learnt	chatbot	0	L	6b18b10eb28545a4
+learnt	chatbot	0	R	cae7fbea53a1d9ee
+learnt	chatbot	0	R	2c3a09f06639dcfe
+learnt	chatbot	0	R	86ee558d5e2d33ae
+learnt	chatbot	0	R	7115f48e317b08d2
+learnt	chatbot	0	R	5c12597b266381c8
+learnt	chatbot	0	R	c80bdeda801bed0c
+learnt	chatbot	0	R	1c21f18ff1b48cba
+learnt	chatbot	0	R	55822f8e45ffe910
+learnt	chatbot	0	R	5c05836f4bd59986
+learnt	chatbot	0	R	67a36fee3cec6a7a
+learnt	chatbot	0	R	14ba2c13da0f671a
+learnt	chatbot	0	R	2ee7675c1ef2a4b8
+learnt	chatbot	0	R	e83c96f4489fe602
+learnt	chatbot	0	L	74e99ea3cd3ba48c
+learnt	chatbot	0	L	eea84b4d13cf99ca
+learnt	chatbot	0	L	421ca3646e372044
+learnt	chatbot	0	L	984ee144c25c5b34
+learnt	chatbot	0	L	f6f998a9f5a8bb76
+learnt	chatbot	0	R	7a47f981483f6ca0
+learnt	chatbot	0	R	0aa009735cda771e
+learnt	chatbot	0	L	c1b42a932cf711c2
+learnt	chatbot	0	R	e670e3204ef9fefe
+learnt	chatbot	0	R	845b27ee90a9f66c
+learnt	chatbot	0	R	53ebe423210774be
+learnt	chatbot	0	R	95f2d49063288348
+learnt	chatbot	0	R	80110b68def205d4
+learnt	chatbot	0	R	79435a91d6e6246a
+learnt	chatbot	0	L	39c8affba0c67dac
+learnt	chatbot	0	R	bc5e7f7dcad6e7fa
+learnt	chatbot	0	R	1876cb269a9bcc5e
+learnt	chatbot	0	L	8cbcc775dbb73052
+learnt	chatbot	0	L	4c3b783724b59568
+learnt	chatbot	0	R	8db3ad3dc0d3cf7e
+learnt	chatbot	0	L	c337ab037c8ea374
+learnt	chatbot	0	L	2a2b4bbf68d81332
+learnt	chatbot	0	R	079d52997622ef78
+learnt	chatbot	0	L	475714917b335d76
+learnt	chatbot	0	L	ed2c24453b1a0fd0
+learnt	chatbot	0	R	ab11ba3141a9568a
+learnt	bluesky	0	R	01dd7140d266adc4
+learnt	bluesky	0	R	427861a572549b2c
+learnt	bluesky	0	R	e37ade4acd2dc56c
+learnt	bluesky	0	R	0615881f6f0d080c
+learnt	tweets	0	R	236e8497835f5732
+learnt	tweets	0	L	3d73e63900543f52
+learnt	tweets	0	L	9afee661ba21b478
+learnt	tweets	0	L	8efd0bdc709b279c
+learnt	tweets	0	L	839d7bf5b66a11d6
+learnt	tweets	0	R	002af491a1a7d4d8
+learnt	tweets	0	L	0d6b0d0230a40dd4
+learnt	tweets	0	R	3769a85ff496ab26
+learnt	tweets	0	R	bfc4fbd2536e88d6
+learnt	tweets	0	L	9d70139db799f4fe
+learnt	tweets	0	L	7fc006a60dd4fa7c
+learnt	tweets	0	L	123bdc11cf218c1e
+learnt	tweets	0	R	f27674b2707df774
+learnt	tweets	0	L	d04a8f6263ac0ff6
+learnt	tweets	0	L	e1695e37a54c4fb0
+learnt	tweets	0	L	00764bbe8a2973a8
+learnt	tweets	0	R	eb12141c4d8e3d14
+learnt	tweets	0	R	7b513702fd38eed4
+learnt	tweets	0	L	b866f7a20c18ed0c
+learnt	tweets	0	L	44e7ac424d6b7284
+learnt	tweets	0	L	55f7d7d74607fc06
+learnt	tweets	0	R	7352e1e0fb3b8520
+learnt	tweets	0	L	a4dbaa93f113d42e
+learnt	tweets	0	R	73dc48e4ea5ea428
+learnt	tweets	0	R	2a26d8976c5f2742
+learnt	tweets	0	L	3c9f9e6d68dec380
+learnt	tweets	0	R	e1022852b6e4c2b8
+learnt	tweets	0	R	c95c729451a88204
+learnt	tweets	0	R	57ab03401b662ba8
+learnt	tweets	0	L	26c8ed319fd26736
+learnt	tweets	0	L	b583f94acf8f22de
+learnt	tweets	0	L	24006fe0403ef31e
+learnt	tweets	0	R	891942f1df74a106
+learnt	tweets	0	R	7f331f2eb5e5f92c
+learnt	tweets	0	R	23f371d691b260f0
+learnt	tweets	0	R	b277db9a5011a04a
+learnt	tweets	0	L	1617f2cba2b4e604
+learnt	tweets	0	R	b2bd60246815f35c
+learnt	tweets	0	L	7493b6d0958bc6f2
+learnt	tweets	0	L	514ba9a01da97c8e
+learnt	tweets	0	L	05d00ddf607e961e
+learnt	tweets	0	L	237ae26ba217a676
+learnt	tweets	0	L	58de028ce4b4b3c2
+learnt	tweets	0	L	1fb7e41f161d4084
+learnt	tweets	0	L	0bd681eea458f2b4
+learnt	tweets	0	L	296fa57aecd5796a
+learnt	tweets	0	L	6a63e05c09971baa
+learnt	tweets	0	L	64e413ce9f592ec2
+learnt	tweets	0	R	09c946ffc89da7ce
+learnt	tweets	0	L	adbc2cafc85717b2
+learnt	tweets	0	L	502503081f3973b2
+learnt	tweets	0	R	22051f5e42646d6e
+learnt	tweets	0	L	4d35861d4175a4d6
+learnt	tweets	0	L	8efd2a6db61e257c
+learnt	tweets	0	L	ae2798406206e3e4
+learnt	tweets	0	L	8f46b60cbf3b76d6
+learnt	tweets	0	L	21f435fd25dff6ca
+learnt	tweets	0	L	97aab3432c8de480
+learnt	tweets	0	R	b422ea84c2e69318
+learnt	tweets	0	L	3bf3f73645d597d4
+learnt	tweets	0	L	24375cbe6d62c560
+learnt	tweets	0	L	5ca24bf37ac5a866
+learnt	tweets	0	L	b27179e87e07907a
+learnt	tweets	0	R	4593f9d8f2f3d92e
+learnt	tweets	0	L	7293b299930f6cb4
+learnt	tweets	0	L	941ecae130ce56a6
+learnt	tweets	0	R	ff83c43beea857e0
+learnt	tweets	0	R	bf345ab193df798e
+learnt	tweets	0	L	a9f41ff21fb7020c
+learnt	tweets	0	R	17e1e0f45c23dfce
+learnt	tweets	0	R	50809cc7040f63d4
+learnt	tweets	0	L	6f4d81927fb303d4
+learnt	tweets	0	R	4d2ba26132a89060
+learnt	tweets	0	L	026f20a8f6bbe73a
+learnt	tweets	0	L	788be68c89be9fb0
+learnt	tweets	0	L	479edd4c0e6919fa
+learnt	tweets	0	L	427508a950b98224
+learnt	tweets	0	L	6b7c9b288491526e
+learnt	tweets	0	L	fb1a206584ccc8f0
+learnt	tweets	0	R	8a18f34ec3a91544
+learnt	tweets	0	L	799cccbbd7483330
+learnt	tweets	0	R	687694db070e70a4
+learnt	tweets	0	L	d72559a05fb6e292
+learnt	tweets	0	L	722ca3ea771dee42
+learnt	tweets	0	R	f69ced761540dd50
+learnt	tweets	0	L	871c1b1351dffe80
+learnt	tweets	0	R	98e52dfc9b7e22bc
+learnt	tweets	0	L	9c48dde7e8bcb83c
+learnt	tweets	0	L	746e59988635c5b8
+learnt	tweets	0	R	e81df773d123c8ce
+learnt	tweets	0	L	4ea0e87a72010a26
+learnt	tweets	0	L	7236c1d88a4157a0
+learnt	tweets	0	L	fd5bca8aa4e12ef4
+learnt	tweets	0	R	98a203509fba39bc
+learnt	tweets	0	L	1b692837148b39e2
+learnt	tweets	0	L	09b734fbc0e8c762
+learnt	tweets	0	R	c53f0d64101c330c
+learnt	tweets	0	L	78ba7ea74b72e090
+learnt	chatbot	0	R	0f9b33dfccdb97ce
+learnt	tweets	0	L	d1166bc267b278d2
+learnt	chatbot	0	L	5a5201c07ddb74a2
+learnt	tweets	0	L	e80571e0db14b5ae
+learnt	tweets	0	R	d06b3e3c5db9e03a
+learnt	tweets	0	L	d376e7a2fc0e46a6
+learnt	tweets	0	L	15d2e406e7adf9d2
+learnt	tweets	0	L	d36f1104470e4802
+learnt	tweets	0	L	df6d1a937f3c0e42
+learnt	chatbot	0	R	4cf1a89a2390bd92
+learnt	tweets	0	L	d86165d258d125b6
+learnt	tweets	0	R	2614f48f42298d50
+learnt	tweets	0	L	25d904eb8b525a44
+learnt	tweets	0	L	7b043902f8404f2c
+learnt	tweets	0	R	e6f4aa145ff94ae8
+learnt	tweets	0	R	31fd8d86cb116bca
+learnt	tweets	0	L	f67c731da8fcd530
+learnt	tweets	0	R	8c8e87c8ad733dc4
+learnt	tweets	0	L	a40e9e4dcd8f0098
+learnt	tweets	0	L	c2f11fb8c117cf78
+learnt	tweets	0	L	16b5b13d39c9bdd0
+learnt	tweets	0	L	b85b7951363f6dc6
+learnt	tweets	0	R	78d4052367f003e8
+learnt	tweets	0	L	9a26e4b695fb2532
+learnt	chatbot	0	R	5f5d035f8f587008
+learnt	tweets	0	R	c5cbf296219fae18
+learnt	tweets	0	L	227fb316976fb912
+learnt	tweets	0	R	863bde254082fa78
+learnt	chatbot	0	R	4d98f317f773add0
+learnt	tweets	0	L	560a47a36f7555cc
+learnt	tweets	0	L	5f7881c29c80fd00
+learnt	tweets	0	L	1ecfc675602bf19c
+learnt	tweets	0	L	97860c6c57e930c0
+learnt	tweets	0	L	ad97ecf953ed71f0
+learnt	tweets	0	R	8d4bc9762ae4260c
+learnt	tweets	0	L	367252efa6bdd658
+learnt	tweets	0	R	5b800ab6b7ba9e82
+learnt	tweets	0	L	1162709e1691d594
+learnt	tweets	0	L	f3cce1e532922862
+learnt	tweets	0	L	51166d3c7fd15b4c
+learnt	chatbot	0	R	27c8d4f4a3385e30
+learnt	tweets	0	L	e71224a4791e776a
+learnt	tweets	0	L	5d037e0ccfc11ce2
+learnt	tweets	0	L	598d5138821db6d2
+learnt	tweets	0	L	a6a2179ebe93df58
+learnt	tweets	0	L	fe67917627eace3a
+learnt	tweets	0	R	bbf733895befc7ac
+learnt	tweets	0	R	f3228b84471a8b7a
+learnt	tweets	0	L	75ec80950fedaa58
+learnt	tweets	0	R	498b962a4091c90a
+learnt	tweets	0	L	91d7ee59a94558f8
+learnt	tweets	0	L	00c6f7632bb55032
+learnt	tweets	0	L	6ad8da339972830a
+learnt	tweets	0	L	f547ba029bd3dc1e
+learnt	tweets	0	L	b5626901f6ee389a
+learnt	tweets	0	R	5d4bf76a5e448fe6
+learnt	tweets	0	R	67e39451b796f4e4
+learnt	tweets	0	R	4f7acc8709c3939e
+learnt	tweets	0	R	12c092db9bd821b2
+learnt	tweets	0	L	48d6e9405e46e8e2
+learnt	tweets	0	L	d4fae06bbd54c17e
+learnt	tweets	0	L	03158f8f3b447d8a
+learnt	tweets	0	L	e11062b20aba2c5a
+learnt	tweets	0	L	0b403ec1059c7ae0
+learnt	chatbot	0	L	0923ed719f96ff5a
+learnt	tweets	0	L	1fc2c4087815c528
+learnt	tweets	0	R	d9d267b37c5c07d2
+learnt	tweets	0	R	a5d8dd92f2c7b172
+learnt	tweets	0	L	69c89edda8a6f2c0
+learnt	tweets	0	L	299b7f26482ca74a
+learnt	tweets	0	L	44b2176e5b302dde
+learnt	tweets	0	L	02c9cbf3308f4d02
+learnt	tweets	0	R	732b1ae83cffee02
+learnt	tweets	0	L	42bce3a86280aeb0
+learnt	tweets	0	R	af454ea4d397bca6
+learnt	tweets	0	L	7954589cf9badb62
+learnt	tweets	0	L	3ca43a46f8231110
+learnt	tweets	0	R	a97635d25f225988
+learnt	tweets	0	L	a3b5b51eac33fb1e
+learnt	tweets	0	L	0121b52b6130347a
+learnt	tweets	0	L	c3bb599819aea5c2
+learnt	tweets	0	L	cfa6b48ee5b3aff2
+learnt	tweets	0	R	b409e71d15d5ef54
+learnt	tweets	0	R	905c7a158fa36aae
+learnt	tweets	0	R	46f7bf16d20a3eda
+learnt	tweets	0	L	be112ab0dbab365c
+learnt	tweets	0	R	8af008f2511c9fae
+learnt	tweets	0	R	8f97b93b3c23e92e
+learnt	tweets	0	L	bf2b8b27fefac8ec
+learnt	tweets	0	L	235eb4c0b42d7584
+learnt	tweets	0	L	3591ea9a6e7001ca
+learnt	tweets	0	R	8c97bcba725e9d38
+learnt	tweets	0	L	3402230cb6fdd734
+learnt	chatbot	0	R	8f514c5e62ecf086
+learnt	tweets	0	R	525fc466c82a3a1e
+learnt	chatbot	0	R	0a39be97ca71a66c
+learnt	tweets	0	R	f5157dec54e598da
+learnt	tweets	0	R	941fd2d13d34d64a
+learnt	tweets	0	L	2b66e36cfd44ad0a
+learnt	tweets	0	R	50f445780605de9a
+learnt	tweets	0	R	7a5a47e817df9474
+learnt	tweets	0	R	3b5ffc7b80d9f178
+learnt	tweets	0	L	7c4a1b64e857d93c
+learnt	chatbot	0	R	1ad32dc5b7578266
+learnt	tweets	0	R	db155737c3946ddc
+learnt	tweets	0	R	32c7181a728e79a4
+learnt	tweets	0	L	777b3c86162c37c8
+learnt	tweets	0	R	d7a87ea51026a494
+learnt	tweets	0	L	5b6c0f32d2770870
+learnt	tweets	0	L	345d8d41d6e4d2f2
+learnt	tweets	0	R	e5f2c7cb51b9695c
+learnt	tweets	0	L	8aed46e5cd4848de
+learnt	tweets	0	L	6c52e77ac5198ea2
+learnt	tweets	0	L	635fe9f5d8b3f6d2
+learnt	tweets	0	L	ad739b1cb2cdcd1e
+learnt	tweets	0	L	adbf8a5c77e6597c
+learnt	tweets	0	R	e8030c340771caa2
+learnt	tweets	0	L	6edc18dd7a74b7ac
+learnt	tweets	0	L	d94aba8c8e8ad184
+learnt	tweets	0	L	0ea51884a399320e
+learnt	tweets	0	R	b14aaf6b951a6330
+learnt	tweets	0	L	0fe57d6a3f9dc840
+learnt	tweets	0	L	b29120d6b001244c
+learnt	tweets	0	L	d748a5a98213f9ee
+learnt	tweets	0	R	03434d65e35d03c2
+learnt	chatbot	0	R	b04559bd40424ff6
+learnt	tweets	0	L	fc5c65bf787e4d9a
+learnt	tweets	0	R	c45435776f64748c
+learnt	tweets	0	L	34a05fd4dabd1742
+learnt	tweets	0	L	2e13b3b741283722
+learnt	tweets	0	R	0e9484e1590d1f2a
+learnt	tweets	0	L	2b872c8a795f4a26
+learnt	tweets	0	R	ee65d2289df1209e
+learnt	tweets	0	R	1ac777e8e195cbd8
+learnt	tweets	0	R	ad8c00db2edfc62e
+learnt	tweets	0	L	dd63836fd6d6743a
+learnt	tweets	0	L	1a12c95beae3f126
+learnt	tweets	0	R	e41d5830a6a4f9d8
+learnt	tweets	0	R	821a618935a07b64
+learnt	tweets	0	L	61fb134014187944
+learnt	tweets	0	R	afddf3f47057dabc
+learnt	tweets	0	L	32af8a1127fd7ba0
+learnt	chatbot	0	R	088b0b23e6d46644
+learnt	tweets	0	L	5f38d98e9e8815c4
+learnt	tweets	0	L	29e716795dcd85ce
+learnt	tweets	0	L	9c8a61c5841ed5e2
+learnt	tweets	0	L	d874d59d21d26952
+learnt	tweets	0	L	c185d2526470d30e
+learnt	tweets	0	R	83f1c155227188dc
+learnt	tweets	0	R	f35023696840ba5c
+learnt	tweets	0	R	8e03c625043e5bc4
+learnt	tweets	0	L	f8b5a1a58751be2c
+learnt	tweets	0	R	819558e65d43b296
+learnt	tweets	0	L	fd225e9c30e73dc2
+learnt	tweets	0	L	67b27a20692df53a
+learnt	tweets	0	L	1c16bc3b27b64a2c
+learnt	chatbot	0	R	15395efeba62b0c4
+learnt	tweets	0	L	b49c38d9d5dcf6a8
+learnt	tweets	0	R	0b27c40861e9a8d0

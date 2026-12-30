@@ -208,9 +208,11 @@ fn main() {
             let msgs = c.msgs;
             let m = Sim::new(c).run();
             println!("M9 seed {seed}: {devices} accounts, {days} days, {msgs} messages; delivered {:.1} %, median {:.0} min; transfers by case {:?} ({:.0} s)", m.delivered_pct(), m.median_delay(), m.tx_by_case, t.elapsed().as_secs_f64());
-            for l in m.m9.lines() {
+            for l in m.m9.lines().into_iter().chain(m.m9.head_lines()).chain(m.m9.rule_lines()) {
                 println!("{l}");
             }
+            let left = m.hops_used.keys().next_back().copied().unwrap_or(0);
+            println!("  hand-overs for each message {:.1}; hops used by the delivered, at most {left}: {:?}", m.tx_per_msg(), m.hops_used);
         }
         return;
     }

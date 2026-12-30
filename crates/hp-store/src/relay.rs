@@ -1,9 +1,12 @@
 //! Relay store with hard quotas (HLD §13; M1a spec §3.3). Contents come in M2; this is the
 //! bucket and quota mechanism.
 
+use std::collections::BTreeMap;
+
 use hp_wire::consts::{BACKUP_PIECES_MAX, BACKUP_PIECE_MAX, RELAY_ITEM_OVERHEAD};
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::db;
 use crate::error::StoreError;
 use crate::Result;
 
@@ -113,6 +116,24 @@ pub struct OwnRow {
     pub place: u8,
 }
 
+/// SQLCipher 4's page (M1a §2.4).
+const PAGE: u64 = 4096;
+
+/// Free pages that go in one step of [`RelayStore::shrink`], at first and at most. Each step moves as
+/// many pages at most, and needs so much room in the log.
+const SHRINK_PAGES: (i64, i64) = (256, 4096);
+
+/// Rows of `item` that one transaction of [`RelayStore::empty`] goes through: at least, at first and at
+/// most. The first ones need some 2 MiB for the log, most of it for the indexes.
+const EMPTY_ROWS: (usize, usize, usize) = (32, 512, 24 * 1024);
+
+/// So many bundles lie on a page of `item`.
+const ROWS_PER_PAGE: usize = 8;
+
+/// The page cache meanwhile (KiB). It holds all that the largest of them changes: a page that is
+/// thrown out of it goes to the log, also one that the file will not have any more.
+const EMPTY_CACHE_KIB: i64 = 32 * 1024;
+
 /// The relay store. Owns its connection (`relay.db`, `synchronous = NORMAL`).
 pub struct RelayStore {
     pub(crate) conn: Connection,
@@ -122,10 +143,36 @@ fn charge(len: usize) -> i64 {
     len as i64 + RELAY_ITEM_OVERHEAD as i64
 }
 
+/// At most `pages` free pages go from the end of the file, 0: all; what lies there moves first.
+fn cut(c: &Connection, pages: i64) -> Result<()> {
+    let mut st = c.prepare(&format!("PRAGMA incremental_vacuum({pages})"))?;
+    // each row that it returns is a page
+    let mut rows = st.query([])?;
+    while rows.next()?.is_some() {}
+    Ok(())
+}
+
+fn write_low_cap(c: &Connection, low: Option<(u64, u64)>) -> Result<()> {
+    let sql = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+    c.execute("UPDATE totals SET low_cap = ?1, low_ms = ?2 WHERE id = 1", params![low.map(|l| sql(l.0)), low.map(|l| sql(l.1))])?;
+    Ok(())
+}
+
 impl RelayStore {
     pub(crate) fn new(conn: Connection, cap: u64) -> Result<Self> {
         conn.execute("INSERT OR IGNORE INTO totals (id, used, cap) VALUES (1, 0, ?1)", [cap as i64])?;
         conn.execute("UPDATE totals SET cap = ?1 WHERE id = 1", [cap as i64])?;
+        if !db::can_shrink(&conn)? {
+            // A file from before §2.9 is written anew, once. Without room for that it stays as it is,
+            // and the next start tries again
+            if let Err(e) = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;") {
+                let e = StoreError::from(e);
+                if !e.is_storage() {
+                    return Err(e);
+                }
+            }
+            let _ = db::checkpoint(&conn);
+        }
         Ok(Self { conn })
     }
 
@@ -283,6 +330,165 @@ impl RelayStore {
         }
         tx.commit()?;
         Ok(rejected)
+    }
+
+    /// Bytes charged to the carried bundles, and the bytes of the file's free pages: what the
+    /// strangers' part takes of the disk. No free pages in a file that can't give them back.
+    pub fn strangers_part(&self) -> Result<(u64, u64)> {
+        let carried = self.kind_used(BucketKind::Carried)?;
+        let spare = if db::can_shrink(&self.conn)? { self.pragma("freelist_count")?.saturating_mul(PAGE) } else { 0 };
+        Ok((carried, spare))
+    }
+
+    fn pragma(&self, name: &str) -> Result<u64> {
+        let n: i64 = self.conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))?;
+        Ok(n.max(0) as u64)
+    }
+
+    /// The lower cap of the carried bundles after a full disk and when it was set (M1a §2.9); `None`:
+    /// the platform's holds.
+    pub fn low_cap(&self) -> Result<Option<(u64, u64)>> {
+        let (c, at): (Option<i64>, Option<i64>) = self.conn.query_row("SELECT low_cap, low_ms FROM totals WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(c.map(|c| (c.max(0) as u64, at.unwrap_or(0).max(0) as u64)))
+    }
+
+    pub fn set_low_cap(&mut self, low: Option<(u64, u64)>) -> Result<()> {
+        write_low_cap(&self.conn, low)
+    }
+
+    /// The size of the file as SQLite has it, in bytes.
+    pub fn file_len(&self) -> Result<u64> {
+        Ok(self.pragma("page_count")? * PAGE)
+    }
+
+    /// As [`Self::apply`], for a full disk (M1a §2.9): `ops` removes most of what is carried, `low` is
+    /// stored with it, and the file gives the room back as it goes. In parts, each a transaction and
+    /// a checkpoint: a stop between two leaves a whole store. The `Remove`s come first, then the rest
+    /// in one. An error leaves what was done; the same `ops` can be given again.
+    ///
+    /// One part deletes its rows and cuts the file, so that the log gets only the pages that the file
+    /// still has afterwards. The rows that lie last in it go first: then few pages have to move. A
+    /// part that finds no room is tried with fewer rows. `part` is called after each: whoever waits for
+    /// this to end sees that it goes on.
+    pub fn empty(&mut self, ops: &[RelayOp<'_>], low: (u64, u64), part: &dyn Fn()) -> Result<u32> {
+        let rest: Vec<RelayOp<'_>> = ops.iter().filter(|op| !matches!(op, RelayOp::Remove { .. })).copied().collect();
+        self.shrink(part);
+        let cache: i64 = self.conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
+        self.conn.execute_batch(&format!("PRAGMA cache_size = -{EMPTY_CACHE_KIB};"))?;
+        let r = self.rows_of(ops).and_then(|rows| {
+            part();
+            self.empty_rows(&rows, low, part)
+        });
+        self.conn.execute_batch(&format!("PRAGMA cache_size = {cache};"))?;
+        r?;
+        self.apply(&rest)
+    }
+
+    /// All items' rows in the order of the file, and whether `ops` removes them.
+    #[doc(hidden)]
+    pub fn rows_of(&self, ops: &[RelayOp<'_>]) -> Result<Vec<(i64, bool)>> {
+        let mut gone: BTreeMap<i64, bool> = self.conn.prepare("SELECT rowid FROM item")?.query_map([], |r| Ok((r.get(0)?, false)))?.collect::<core::result::Result<_, _>>()?;
+        let mut find = self.conn.prepare("SELECT rowid FROM item WHERE bucket_id = ?1 AND item_id = ?2")?;
+        for op in ops {
+            if let RelayOp::Remove { bucket, item_id } = op
+                && let Some(row) = find.query_row(params![bucket, &item_id[..]], |r| r.get(0)).optional()?
+            {
+                gone.insert(row, true);
+            }
+        }
+        Ok(gone.into_iter().collect())
+    }
+
+    fn empty_rows(&mut self, mut rows: &[(i64, bool)], low: (u64, u64), part: &dyn Fn()) -> Result<()> {
+        let (least, mut n, most) = EMPTY_ROWS;
+        loop {
+            let (before, last) = rows.split_at(rows.len().saturating_sub(n));
+            let r = self.empty_part(last, low);
+            part();
+            match r {
+                Ok(()) => {
+                    rows = before;
+                    n = (2 * n).min(most);
+                }
+                Err(e) if e.is_full() && n > least => n /= 2,
+                Err(e) => return Err(e),
+            }
+            if rows.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// One transaction of [`Self::empty`], and its checkpoint. What stays of a part moves together, to
+    /// new pages: SQLite joins two pages only once they are two thirds empty, so between the rows of
+    /// a mailbox, say, those that go would leave no page free.
+    #[doc(hidden)]
+    pub fn empty_part(&mut self, rows: &[(i64, bool)], low: (u64, u64)) -> Result<()> {
+        let going = rows.iter().filter(|r| r.1).count();
+        let tx = self.conn.transaction()?;
+        {
+            // not `RETURNING`, which makes it ten times slower
+            let mut find = tx.prepare("SELECT bucket_id, length(bytes) FROM item WHERE rowid = ?1")?;
+            let mut del = tx.prepare("DELETE FROM item WHERE rowid = ?1")?;
+            let mut gone: BTreeMap<i64, i64> = BTreeMap::new();
+            for (row, _) in rows.iter().filter(|r| r.1) {
+                let (bucket, len): (i64, i64) = find.query_row([row], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                del.execute([row])?;
+                *gone.entry(bucket).or_default() += len + RELAY_ITEM_OVERHEAD as i64;
+            }
+            for (bucket, bytes) in gone {
+                tx.execute("UPDATE bucket SET used = used - ?1 WHERE bucket_id = ?2", params![bytes, bucket])?;
+                tx.execute("UPDATE totals SET used = used - ?1 WHERE id = 1", [bytes])?;
+            }
+            // not for less than a row of each page
+            if going * ROWS_PER_PAGE >= rows.len() {
+                let last: i64 = tx.query_row("SELECT coalesce(max(rowid), 0) FROM item", [], |r| r.get(0))?;
+                let mut to_end = tx.prepare("UPDATE item SET rowid = ?1 WHERE rowid = ?2")?;
+                for ((row, _), end) in rows.iter().filter(|r| !r.1).zip(last + 1..) {
+                    to_end.execute([end, *row])?;
+                }
+            }
+        }
+        write_low_cap(&tx, Some(low))?;
+        cut(&tx, 0)?;
+        tx.commit()?;
+        db::checkpoint(&self.conn)
+    }
+
+    /// Gives the file's free pages back to the disk, and returns how many bytes that were. In steps,
+    /// each a transaction and a checkpoint that cuts the file: a stop between two leaves a whole
+    /// store. One that fails (it needs a little room itself) ends it.
+    pub fn shrink(&mut self, part: &dyn Fn()) -> u64 {
+        let mut given = 0;
+        let mut n = SHRINK_PAGES.0;
+        while let Ok(Some(more)) = self.shrink_step(n) {
+            part();
+            given += more;
+            n = (2 * n).min(SHRINK_PAGES.1);
+        }
+        given
+    }
+
+    /// One step of [`Self::shrink`]: at most `pages` go. `None`: there was none left.
+    #[doc(hidden)]
+    pub fn shrink_step(&mut self, pages: i64) -> Result<Option<u64>> {
+        // what the last transactions wrote is in the log yet
+        db::checkpoint(&self.conn)?;
+        let before = self.pragma("page_count")?;
+        if !db::can_shrink(&self.conn)? || self.pragma("freelist_count")? == 0 {
+            return Ok(None);
+        }
+        cut(&self.conn, pages)?;
+        db::checkpoint(&self.conn)?;
+        let gone = before.saturating_sub(self.pragma("page_count")?);
+        Ok((gone > 0).then_some(gone * PAGE))
+    }
+
+    /// Tests only: the disk is full (`on`), as far as this file sees it: it can't grow.
+    #[cfg(feature = "insecure-plain-for-tests")]
+    pub fn fill_for_test(&self, on: bool) -> Result<()> {
+        let most = if on { self.pragma("page_count")? } else { u64::from(u32::MAX / 2) };
+        Ok(self.conn.query_row(&format!("PRAGMA max_page_count = {most}"), [], |_| Ok(()))?)
     }
 
     /// Tests only: every write fails while `on`, as with a full disk.
@@ -527,7 +733,8 @@ impl RelayStore {
         Ok(n == 0)
     }
 
-    /// Deletes every item whose `expires_ms` has passed; returns the count.
+    /// Deletes every item whose `expires_ms` has passed; returns the count. No product code calls
+    /// it: the router drops what it holds itself, and [`Self::expire_sets`] the backups.
     pub fn expire(&mut self, now_ms: u64) -> Result<u32> {
         let tx = self.conn.transaction()?;
         let rows: Vec<(i64, i64)> = {
@@ -543,6 +750,23 @@ impl RelayStore {
         tx.execute("DELETE FROM item WHERE expires_ms <= ?1", [now_ms as i64])?;
         tx.commit()?;
         Ok(rows.len() as u32)
+    }
+
+    /// Deletes what is held of backups whose time is over (M5a §6.1: 90 days after their week), and says
+    /// how many pieces. The items of the other buckets are the router's to drop, which counts them too.
+    pub fn expire_sets(&mut self, now_ms: u64) -> Result<u32> {
+        let rows: Vec<(i64, Vec<u8>)> = {
+            let mut st = self.conn.prepare_cached("SELECT i.bucket_id, i.item_id FROM item i CROSS JOIN bucket b ON b.bucket_id = i.bucket_id WHERE b.kind = ?1 AND i.expires_ms <= ?2")?;
+            let it = st.query_map(params![BucketKind::Recovery as i64, now_ms as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            it.collect::<core::result::Result<_, _>>()?
+        };
+        let ids: Vec<(i64, [u8; 16])> = rows.iter().filter_map(|(b, id)| Some((*b, id.as_slice().try_into().ok()?))).collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let ops: Vec<RelayOp<'_>> = ids.iter().map(|(bucket, item_id)| RelayOp::Remove { bucket: *bucket, item_id }).collect();
+        self.apply(&ops)?;
+        Ok(ids.len() as u32)
     }
 
     /// Bytes charged to a bucket.
@@ -615,6 +839,48 @@ impl RelayStore {
 #[cfg(test)]
 mod apply_tests {
     use super::*;
+
+    /// A file from before M1a §2.9 can't give a page back: the next start writes it anew, once, with
+    /// all that is in it, and from then on it gets smaller.
+    #[test]
+    fn an_older_file_is_written_anew_once_and_gets_smaller_then() {
+        let path = std::env::temp_dir().join(format!("hp-store-older-{}.db", std::process::id()));
+        let tidy = || ["", "-wal", "-shm"].map(|end| drop(std::fs::remove_file(format!("{}{end}", path.display()))));
+        tidy();
+        let key = hp_crypto::SecretBytes::from_array([3; 32]);
+        let open = || {
+            let mut c = db::open(&path, Some(&key), db::Sync::Normal, 2048).unwrap();
+            crate::schema::migrate(&mut c, crate::schema::Db::Relay).unwrap();
+            c
+        };
+        let old = open();
+        old.execute_batch("PRAGMA auto_vacuum = NONE; VACUUM;").unwrap();
+        assert!(!db::can_shrink(&old).unwrap());
+        drop(old);
+        let ids: Vec<[u8; 16]> = (0..8_000u64).map(|i| hp_crypto::hash(&i.to_be_bytes())[..16].try_into().unwrap()).collect();
+        {
+            // as an older version filled it
+            let c = open();
+            assert!(!db::can_shrink(&c).unwrap(), "opening alone changes no file that is there");
+            c.execute("INSERT INTO totals (id, used, cap) VALUES (1, 0, ?1)", [64 << 20]).unwrap();
+            let mut r = RelayStore { conn: c };
+            let b = r.ensure_bucket(BucketKind::Carried, b"", 64 << 20).unwrap();
+            let puts: Vec<_> = ids.iter().map(|id| RelayOp::Put { bucket: b, item_id: id, rank: 0, arrival_ms: 1, expires_ms: 9, bytes: &[7; 487] }).collect();
+            assert_eq!(r.apply(&puts).unwrap(), 0);
+        }
+        let mut r = RelayStore::new(open(), 64 << 20).unwrap();
+        assert!(db::can_shrink(&r.conn).unwrap());
+        assert_eq!(r.items(BucketKind::Carried).unwrap().len(), ids.len());
+        let (len, b) = (std::fs::metadata(&path).unwrap().len(), r.ensure_bucket(BucketKind::Carried, b"", 64 << 20).unwrap());
+        let gone: Vec<_> = ids[1_000..].iter().map(|id| RelayOp::Remove { bucket: b, item_id: id }).collect();
+        r.empty(&gone, (1, 1), &|| ()).unwrap();
+        let after = std::fs::metadata(&path).unwrap().len();
+        assert!(after < len / 4, "{len} B, then {after} B");
+        assert_eq!(r.items(BucketKind::Carried).unwrap().len(), 1_000);
+        r.check_invariant().unwrap();
+        drop(r);
+        tidy();
+    }
 
     #[test]
     fn apply_is_one_transaction_with_quotas() {
@@ -862,7 +1128,11 @@ mod set_tests {
         r.check_invariant().unwrap();
         // a new post is taken, however old: nothing is held
         assert!(put(&mut r, A, (W - 9, at(W - 9), D1), 1, 1));
-        assert_eq!(r.expire(NOW + HOLD).unwrap(), 4);
+        assert_eq!(r.expire_sets(NOW + HOLD - 1).unwrap(), 0);
+        let old = r.used(m).unwrap();
+        assert_eq!(r.expire_sets(NOW + HOLD).unwrap(), 3);
+        assert_eq!((r.recovery_tags(0).unwrap(), r.used(m).unwrap()), (vec![], old), "the mailbox is the router's");
+        assert_eq!(r.expire(NOW + HOLD).unwrap(), 1);
         assert_eq!(r.held_set(B, NOW).unwrap(), None);
         r.check_invariant().unwrap();
     }

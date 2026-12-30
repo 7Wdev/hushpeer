@@ -2561,3 +2561,63 @@ fn a_bound_links_peer_that_keeps_asking_for_too_much_is_named() {
     assert_eq!(floods(false, true, (0..2_000).map(|i| i * 50)), (None, 0));
     assert!(floods(true, true, (0..2_000).map(|i| i * 50)).0.is_some());
 }
+
+/// M4 §6.1, *Senders*: a sender's anchor takes its bundles to the recipients'. A new one gets an own
+/// bundle also when its copies are spent, once, and nobody else does; not while the recipient, or its
+/// anchor, is on a link.
+#[test]
+fn a_spent_own_bundle_goes_to_the_senders_anchor_alone() {
+    for (spent, recipient_there) in [(1, false), (1, true), (8, false)] {
+        let mut rng = TestRng::seeded(90);
+        let (mut a, mut n, mut r, mut b) = (node(1, vec![]), node(2, vec![]), node(3, vec![]), node(4, vec![]));
+        let x = bundle([dev_tag(4, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 90, spent, 2, T0);
+        let id = *x.bundle_id();
+        a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+        a.step(Input::SetCouriers(vec![2, 3]), T0, &mut rng);
+        if recipient_there {
+            let _ = swap_frames(&mut [&mut a, &mut b], 9, T0, &mut rng, true);
+        }
+        let sent = |s: &Seen| s.transfers.iter().filter(|t| t.0 == 0 && t.1 == id).map(|t| t.2).collect::<Vec<_>>();
+        let first = sent(&contact(&mut [&mut a, &mut n], 1, T0, &mut rng, &|_, _| None));
+        assert_eq!(first, if spent == 8 { vec![Case::R] } else { vec![] }, "a stranger");
+        let second = sent(&contact(&mut [&mut a, &mut r], 2, T0, &mut rng, &|_, _| None));
+        assert_eq!(second, if recipient_there { vec![] } else if spent == 8 { vec![Case::R] } else { vec![Case::T] }, "the anchor");
+        assert_eq!(r.holds(&id), !recipient_there);
+        // the next anchor gets it too, the same one no second time
+        let again = sent(&contact(&mut [&mut a, &mut r], 3, T0 + 60_000, &mut rng, &|_, _| None));
+        assert_eq!(again, vec![]);
+        assert!(a.holds(&id), "it stays with its author until the ack");
+    }
+}
+
+/// M4 §6.1, *Senders*: whoever is announced for a tag can be anybody. One that takes the bundle and
+/// says nothing doesn't keep it from the recipient's anchor: a relay keeps its last copy at a
+/// hand-over by case D, until the ack.
+#[test]
+fn what_an_anchor_takes_there_stays_until_the_ack() {
+    let mut rng = TestRng::seeded(91);
+    let (mut a, mut r, mut x, mut y) = (node(1, vec![]), node(2, vec![]), node(3, vec![]), node(4, vec![]));
+    let t = dev_tag(9, T0);
+    let secret = [7; 16];
+    let b = bundle([t, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), commit_of(&secret)], 91, 2, 2, T0);
+    let id = *b.bundle_id();
+    a.step(Input::Own { bundle: b, ack_secret: Some(secret) }, T0, &mut rng);
+    // one copy to the anchor
+    let _ = contact(&mut [&mut a, &mut r], 1, T0, &mut rng, &|_, _| None);
+    assert!(r.holds(&id));
+    for n in [&mut x, &mut y] {
+        n.step(Input::SetServedTags(served(&[t])), T0, &mut rng);
+    }
+    let now = T0 + 5_000;
+    r.step(Input::Tick, now, &mut rng);
+    let s = contact(&mut [&mut r, &mut x], 2, now, &mut rng, &|_, _| None);
+    assert_eq!(s.transfers, vec![(0, id, Case::D)], "to the one that is there first");
+    let s = contact(&mut [&mut r, &mut y], 3, now, &mut rng, &|_, _| None);
+    assert_eq!(s.transfers, vec![(0, id, Case::D)], "and to the recipient's anchor");
+    assert!(r.holds(&id));
+    // and to nobody after the ack
+    let mut z = node(5, vec![]);
+    let _ = r.step(Input::OracleAck { ack_secret: secret }, now, &mut rng);
+    z.step(Input::SetServedTags(served(&[t])), now, &mut rng);
+    assert_eq!(contact(&mut [&mut r, &mut z], 5, now, &mut rng, &|_, _| None).transfers, vec![]);
+}

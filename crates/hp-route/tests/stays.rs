@@ -744,6 +744,41 @@ fn a_store_full_of_bundles_without_copies_announces_room() {
     }
 }
 
+/// A disk that is full (M1a §2.9): what is carried makes room in the order of any full store, so a
+/// bundle handed over whole goes whether it is an own one or a relay's, and an own one with copies
+/// stays. With the lower cap the store says that it is full, and takes a bundle only for a lower one.
+#[test]
+fn what_makes_room_on_a_full_disk_tells_no_author_from_a_relay() {
+    for author in [true, false] {
+        let others: Vec<Bundle> = (10..13u8).map(|s| stranger(s, T0)).chain([symbol(13, T0)]).collect();
+        let (mut t, id) = holder(params(), author, &others);
+        let (now, mut rng) = (t.now, TestRng::seeded(5));
+        let own = stranger(20, now);
+        t.r[0].step(Input::Own { bundle: own.clone(), ack_secret: None }, now, &mut rng);
+        t.r[0].set_relay_cap(3 * ITEM_SIZE);
+        assert!(t.r[0].holds(&id) && others.iter().all(|b| t.r[0].holds(b.bundle_id())), "the cap alone drops nothing");
+        t.r[0].trim_relay(3 * ITEM_SIZE);
+        let held = |t: &Net| others.iter().map(|b| t.r[0].holds(b.bundle_id())).collect::<Vec<_>>();
+        assert!(!t.r[0].holds(&id), "author {author}: without a copy it goes first");
+        assert_eq!(held(&t), [true, true, true, false], "then the symbol");
+        assert!(t.r[0].holds(own.bundle_id()));
+        // the store is full, one below another cap too: nothing lower comes in, and one for one
+        for cap in [3, 1] {
+            t.r[0].set_relay_cap(cap * ITEM_SIZE);
+            let before = held(&t);
+            t.r[0].step(Input::OracleBundle { bundle: symbol(30 + cap as u8, now) }, now, &mut rng);
+            assert_eq!(held(&t), before);
+            assert_eq!(t.r[0].stores().relay_bytes(), 3 * ITEM_SIZE);
+            t.r[0].step(Input::OracleBundle { bundle: urgent([7; 8], 40 + cap as u8, 8, 0, now) }, now, &mut rng);
+            assert_eq!(t.r[0].stores().relay_bytes(), 3 * ITEM_SIZE, "one for one");
+        }
+        assert_eq!(held(&t).iter().filter(|h| **h).count(), 1);
+        t.up(12, 0, 1, Way::Alive);
+        t.run(1);
+        assert_eq!(hellos(&t, 12).pop().unwrap().store_free_kib, 0);
+    }
+}
+
 /// An own store full of bundles handed over takes a new own bundle, and the oldest of them goes.
 #[test]
 fn an_own_bundle_without_a_copy_makes_room_for_a_new_one() {

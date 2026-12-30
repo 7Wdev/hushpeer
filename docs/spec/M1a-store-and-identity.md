@@ -158,6 +158,7 @@ Executed in this order on every open:
 | 2 | `PRAGMA cipher_compatibility = 4` | pins SQLCipher 4 defaults (AES-256-CBC, HMAC-SHA512, 4096 B pages), so a later SQLCipher with new defaults still opens the file ⚑ |
 | 3 | `PRAGMA cipher_memory_security = ON` | SQLCipher wipes memory it frees ⚑ (cost to be measured in the benchmarks; if it exceeds 20% of a message write, report and ask) |
 | 4 | `SELECT count(*) FROM sqlite_master` | key check; failure → `StoreError::WrongKey` |
+| 4a | `PRAGMA auto_vacuum = INCREMENTAL` (relay only) | the file can give room back (§2.9); it holds from the making of a file, and an older one is written anew once (`VACUUM`) |
 | 5 | `PRAGMA journal_mode = WAL` | HLD §13; the result must read back `wal` |
 | 6 | `PRAGMA synchronous = FULL` (main) / `NORMAL` (relay) | answer 9 |
 | 7 | `PRAGMA secure_delete = ON` | HLD §13; read back |
@@ -205,9 +206,21 @@ Every pragma that returns a value is read back, and a mismatch is `StoreError::C
 
 - **Why.** A delete needs room as well: `secure_delete` writes each page that it clears into the WAL first.
 - **The reserve.** `reserve.bin` holds `STORE_RESERVE` (4 MiB) of random bytes, synced: a file system that compresses, or keeps empty blocks as holes, would give zeros no room. It is made only if the disk has room for two, so that the disk isn't full again at the next commit.
-- **Its use.** A step's commit or a checkpoint that finds the disk full deletes the file and is tried once more. So does opening the databases, which needs some room for the WAL's index. The node then tries every `STORE_RESERVE_EVERY` to make the file again.
+- **Its use.** A step's commit or a checkpoint that finds the disk full, where what strangers left here can't make room (below), deletes the file and is tried once more. So does opening the databases, which needs some room for the WAL's index. The node then tries every `STORE_RESERVE_EVERY` to make the file again.
 - **What removes a lot goes in parts.** One commit takes the texts of at most `EXPIRE_PER_COMMIT` expired messages, or `EXPIRE_BYTES_PER_COMMIT` of them; the next ones follow at once. Each part is a state that is fine to stop in.
-- **Limits.** A delete frees pages inside the database file, which doesn't shrink, so the disk gets no space back from it. With the reserve used up as well, every write waits. A start on a full disk without a reserve can't open the databases.
+- **Limits.** A delete frees pages inside the main database file, which doesn't shrink, so the disk gets no space back from it. With the reserve used up as well, every write waits. A start on a full disk without a reserve can't open the databases.
+- **What strangers left here makes room first** (the stand-in, issue #1, 8116574800, point 3; *built 2026-12-28, for review:* `RelayStore::empty`, `engine/relay_room.rs`). Bundles carried for others could take a phone's last room, and then the user's own messages stopped. So a write that finds the disk full, the reserve that finds no room, and a relay transaction that does, first have the relay part of `relay.db` emptied down to a lower cap, and its room goes back to the disk. The write is then tried again. The user notices one thing only: the app doesn't answer for as long as it takes, 2 to 4 s for a phone's cap on a PC (*Limits*).
+  - *What goes:* what the router's relay quota counts, lowest first by the order of every full store (M2 §10.2), in the router and in `relay.db` alike. That includes an own bundle that was handed over whole (M5a §5.3): it goes when a relay's would and stays in the outbox. So nobody can tell the two apart by what is missing.
+  - *What never goes:* own bundles that still have copies, the buckets of mailbox owners, the pieces of their backups, what an anchor holds for its clients' tags and for reserved tags, the table of own bundles, and what the router remembers of bundles and acks it has seen. A bundle that is dropped here counts as any that a full store evicted: it stays among those seen, so nobody brings it back at once, and later it only comes in for a lower one. After a restart an anchor's hold is a relay's copy until its client is back, as before (M4 §6).
+  - *The lower cap* is a tenth (`MAILBOX_TOTAL_CAP_FREE_DISK_PERCENT`, the mailboxes' share) of what the part takes together with the free disk, which is nothing now; at least `STORE_RESERVE`, about 7,700 bundles, and never more than the cap before. Not zero: with nothing of others here, whoever is offered a bundle by this device would know that it wrote it (HLD §9).
+  - *Only if it gives at least `STORE_RESERVE` back.* Otherwise the reserve is used as before. So it can't happen again and again: each time as much has to have come first, and with the lower cap it doesn't.
+  - *The cap comes up again* by itself: once in `RELAY_CAP_RISE_EVERY` (1 day) to at most twice as much, and where the platform tells the free disk, not over a tenth of that and of what the part takes. It is never lowered there. It lies in `relay.db` with the time it was set (§3.3), so it holds over a restart. A cap below what is held drops nothing: a new bundle takes the place of a lower one, or is refused.
+  - *How SQLite gives the room.* Deleted pages stay in a file, and overwriting them (`secure_delete`) needs as much room in the log. So one transaction deletes a part of the rows and cuts the file (`incremental_vacuum`): pages behind the new end don't get into the log. The rows that lie last in the file go first. What stays of a part moves together, since SQLite joins only pages that are two thirds empty. Then a checkpoint cuts the file. A part that finds no room is tried with half the rows, down to 32. The room for all this can be what is left in a full disk's last block, or else the reserve's: it is freed, and made again at once from what came back.
+  - *A stop between two parts* leaves a whole store that holds more than its cap, which only doesn't grow; the next full disk goes on. The cap is stored with the first part, and what the router had to write besides comes last.
+  - *Whoever ends the process meanwhile* waits for it: each part counts as a step of the engine (M3 §7.2).
+  - *If it fails,* the reserve is used as before, and the emptying is tried again `STORE_RESERVE_EVERY` later at the earliest.
+  - *What others learn or can cause.* Only the state of this disk starts it. A stranger can fill the relay part, as always, and now gets less by it. A neighbour sees that this device has no room for more, as of any full store. It also sees that much of what was here is gone at once, and so that this device's disk has just run full. That's harmless.
+  - *Limits.* It runs in one step of the engine, so the app's commands and the links wait meanwhile. Measured on a Linux machine with 4 cores (2026-12-29; one bundle in ten stays, spread over the file): 64 MiB, a phone's cap, in 2.3 s with few mailbox rows between them and 3.7 s with many; 200 MiB, a desktop's, in 16.7 s with many. An old phone will take longer; *not measured*. The pages cut off aren't overwritten on the disk: they hold sealed bundles of strangers, under the store's key. A file from before has to be written anew once, which needs its size in free room; until that works, it gives none back.
 
 ---
 
@@ -490,6 +503,8 @@ CREATE INDEX item_evict ON item (bucket_id, rank, arrival_ms);
 CREATE INDEX item_expiry ON item (expires_ms);
 CREATE TABLE totals (id INTEGER PRIMARY KEY CHECK (id = 1), used INTEGER NOT NULL, cap INTEGER NOT NULL);
 ```
+
+Migration 2 (M5a §7.7) adds to `totals` the lower cap of the carried bundles after a full disk and its time (`low_cap`, `low_ms`; §2.9).
 
 **Quota mechanism** ⚑ (content comes in M2):
 

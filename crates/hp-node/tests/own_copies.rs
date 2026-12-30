@@ -140,7 +140,7 @@ fn link(e: &mut Node, n: &mut Node) {
     let code = e.wait(30, "code", |e| if let Event::LinkCode { code } = e { Some(code.clone()) } else { None });
     n.tx.send(Command::JoinWithCode { code, label: "phone".into() });
     let digits = n.wait(60, "digits", |e| if let Event::LinkDigits { digits } = e { Some(*digits) } else { None });
-    e.tx.send(Command::ConfirmLink { digits, copy_history: true });
+    e.tx.send(Command::ConfirmLink { digits, copy_history: true, auth: hp_node::api::Secret::new("any".into()) });
     n.wait(60, "account", |e| matches!(e, Event::LinkAccount { .. }).then_some(()));
     n.tx.send(Command::ConfirmJoin { accept: true });
     n.wait(60, "linked", |e| matches!(e, Event::LinkDone { .. }).then_some(()));

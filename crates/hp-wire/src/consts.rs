@@ -334,6 +334,9 @@ pub const IDENTITY_OP_STARTS: u32 = 2;
 pub const STORE_RESERVE: u64 = 4 * MIB;
 /// How often it is tried to make it, while it is missing. Implementation.
 pub const STORE_RESERVE_EVERY: Duration = Duration::from_secs(30);
+/// How often the relay store's cap may double again after a full disk has lowered it (M1a §2.9).
+/// Implementation.
+pub const RELAY_CAP_RISE_EVERY: Duration = secs(DAY);
 /// Expired messages whose texts go in one commit, and how many bytes of texts: it must fit into
 /// `STORE_RESERVE` (M1a §2.9). The rest goes with the next ones. Implementation.
 pub const EXPIRE_PER_COMMIT: usize = 64;
@@ -442,6 +445,10 @@ pub const ACK_PUSH_MAX: u32 = 64;
 /// Frames of route messages that may wait for a link before what its peer asks for is answered later
 /// (M2 §6.4): more than three answers of the largest kind on an S link. An implementation constant.
 pub const ANSWERS_WAIT_MAX: usize = 128;
+/// Interest filters and ack offers of one peer that are answered at once, each kind for itself (M2
+/// §6.4); after them one in `ANSWER_EVERY`, always the newest. Implementation constants.
+pub const ANSWERS_AT_ONCE: u32 = 4;
+pub const ANSWER_EVERY: Duration = secs(1);
 /// A peer is given the sketch at most this often on one link, however often it asks (M2 §6.4). It
 /// asks with its summary: once in `CONTACT_REEVALUATE`, and after an `Interest`. An implementation
 /// constant.
@@ -503,8 +510,10 @@ pub const LINK_QUIET: Duration = secs(2);
 pub const EXCHANGE_OFFER: Duration = secs(1);
 /// Its answer goes this long after the other end's offer came,
 pub const EXCHANGE_ANSWER: Duration = secs(1);
-/// or this long after the link came up if none came.
-pub const EXCHANGE_ANSWER_LATEST: Duration = secs(3);
+/// or this long after the link came up if none came. It was 3 s until 2026-12-30 (orch). An end that
+/// is held up for longer than that made its offer after the other one's answer had gone, and the link
+/// was never proven.
+pub const EXCHANGE_ANSWER_LATEST: Duration = secs(10);
 /// Each is made at the first tick from this long before its time, and goes `EXCHANGE_COMMIT` after
 /// that at the earliest: the commit of what it was sealed from comes in between.
 pub const EXCHANGE_MAKE: Duration = millis(500);
@@ -702,7 +711,7 @@ pub const RELAY_POW_BITS: u32 = 11;
 /// M4 §4.2: a relay announces on `IH_relay(day)` this often.
 pub const RELAY_ANNOUNCE: Duration = secs(20 * MIN);
 /// M4 §5: the net channel's message format version (first byte of every net message).
-pub const NET_VERSION: u8 = 2;
+pub const NET_VERSION: u8 = 3;
 /// M4 §6.1: tags an anchor serves for one client. Two key sets, own and old, with 20 invites are 64.
 pub const ANCHOR_CLIENT_TAGS_MAX: u32 = 64;
 /// M4 §8: tags per `Register` / `Registered` / `Unregister` message.

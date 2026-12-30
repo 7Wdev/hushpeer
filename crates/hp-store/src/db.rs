@@ -73,6 +73,10 @@ pub(crate) fn open(path: &Path, key: Option<&SecretBytes<32>>, sync: Sync, cache
         Err(e) if is_not_a_db(&e) => return Err(StoreError::WrongKey),
         Err(e) => return Err(e.into()),
     }
+    if sync == Sync::Normal {
+        // the relay store gives its room back on a full disk (§2.9): settled when the file is made
+        c.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+    }
     if pragma_text(&c, "PRAGMA journal_mode = WAL")? != "wal" {
         return Err(StoreError::Config("journal_mode"));
     }
@@ -97,6 +101,11 @@ pub(crate) fn open(path: &Path, key: Option<&SecretBytes<32>>, sync: Sync, cache
         return Err(StoreError::Config("temp_store"));
     }
     Ok(c)
+}
+
+/// Whether the file of `c` can give free pages back (`PRAGMA auto_vacuum = INCREMENTAL`).
+pub(crate) fn can_shrink(c: &Connection) -> Result<bool> {
+    Ok(pragma_text(c, "PRAGMA auto_vacuum")? == "2")
 }
 
 /// `PRAGMA wal_checkpoint(TRUNCATE)`: moves every WAL frame into the database file and truncates

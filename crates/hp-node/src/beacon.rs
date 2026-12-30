@@ -6,7 +6,10 @@
 //!
 //! **One read** ([`Request`]) looks under all keys of one account at once. The first beacon that
 //! opens and is worth a fetch is fetched at once, without waiting for the lookups to end; one with
-//! a newer manifest that comes meanwhile takes its place.
+//! a newer manifest that comes meanwhile takes its place. With [`Request::early`] the object is given out
+//! as soon as it is here and checked, and the read makes room for another: its lookups take ten times as
+//! long as their first answer. They go on beside the others, and an object with a newer manifest that they
+//! still bring is given out as well.
 //!
 //! **The object** is asked of one holder at a time: the links to that account's devices first, then
 //! the anchors that the beacon names. A piece proves nothing, only the whole object does (its hash
@@ -29,6 +32,10 @@ use hp_wire::SecretKey32;
 const READ_WAIT_MS: u64 = 20_000;
 /// So long one holder has for a whole object, its dial included, before the next is asked.
 const HOLDER_WAIT_MS: u64 = 10_000;
+/// Reads that go on at once, with those that have given their object and only wait for their lookups to
+/// end: each lookup asks dozens of nodes, which a home router has to keep track of. *Provisional, for
+/// orch;* what a router bears wasn't measured.
+const READS_MAX: usize = 2 * REINTRO_PARALLEL;
 /// Beacons of one read that can wait for their fetch. An account has one for each of its sets and
 /// two epochs; whoever knows a set's `beacon_seed` can sign more.
 const FOUND_MAX: usize = 4;
@@ -51,6 +58,8 @@ pub(crate) struct Request {
     pub skip: Vec<[u8; 32]>,
     /// Links to devices of that account.
     pub links: Vec<u64>,
+    /// Its object is wanted at once, and not only when the lookups have ended.
+    pub early: bool,
 }
 
 /// An object that passed its checks, for the engine to take.
@@ -61,10 +70,12 @@ pub(crate) struct Object {
     pub checked: CheckedObject,
 }
 
-/// What a read came to.
+/// What a read came to, or an object that was wanted early while its lookups go on.
 #[derive(Debug)]
 pub(crate) struct End {
     pub account: [u8; 32],
+    /// The read has brought an object, this one or one that was given out before.
+    pub brought: bool,
     /// The highest item number seen under each key, in the request's order: whoever publishes there
     /// has to go above it.
     pub seqs: Vec<Option<i64>>,
@@ -113,6 +124,9 @@ struct Job {
     /// Hashes of the objects fetched or given up in this read.
     tried: Vec<[u8; 32]>,
     got: Option<Box<Object>>,
+    early: bool,
+    /// An object was given out before the lookups ended.
+    gave: bool,
 }
 
 #[derive(Default)]
@@ -165,6 +179,22 @@ impl Job {
                 None => return,
             }
         }
+    }
+
+    /// What it came to so far.
+    fn end(&mut self) -> Out {
+        let object = self.got.take();
+        Out::End(Box::new(End { account: self.account, brought: self.gave || object.is_some(), seqs: self.seqs.clone(), claims: self.claims.clone(), object }))
+    }
+
+    /// The object that is wanted early, once it is here.
+    fn give(&mut self) -> Option<Out> {
+        let g = self.got.as_ref().filter(|_| self.early && self.reading.is_some())?;
+        // from now on as good as stored: only a newer one is worth a fetch
+        self.stored = Some((g.checked.manifest.version, g.object.object_hash));
+        let out = self.end();
+        self.gave = true;
+        Some(out)
     }
 
     fn over(&self) -> bool {
@@ -250,11 +280,17 @@ impl Job {
 impl Reader {
     /// How many more reads may start.
     pub fn room(&self) -> usize {
-        REINTRO_PARALLEL.saturating_sub(self.jobs.len())
+        let gave = self.jobs.iter().filter(|j| j.gave).count();
+        (REINTRO_PARALLEL + gave).min(READS_MAX).saturating_sub(self.jobs.len())
     }
 
     pub fn busy(&self, account: &[u8; 32]) -> bool {
         self.jobs.iter().any(|j| j.account == *account)
+    }
+
+    /// A read of `account` goes on that has brought no object yet.
+    pub fn waits(&self, account: &[u8; 32]) -> bool {
+        self.jobs.iter().any(|j| j.account == *account && !j.gave)
     }
 
     /// Starts a read. The caller asks [`Self::room`] and [`Self::busy`] first.
@@ -277,7 +313,7 @@ impl Reader {
     fn job(&mut self, r: Request, reading: Option<u64>) -> u64 {
         self.next += 1;
         let (seqs, claims) = (vec![None; r.keys.len()], vec![None; r.keys.len()]);
-        self.jobs.push(Job { ask: self.next, account: r.account, keys: r.keys, stored: r.stored, links: r.links, seqs, claims, reading, waiting: Vec::new(), fetch: None, tried: r.skip, got: None });
+        self.jobs.push(Job { ask: self.next, account: r.account, keys: r.keys, stored: r.stored, links: r.links, seqs, claims, reading, waiting: Vec::new(), fetch: None, tried: r.skip, got: None, early: r.early, gave: false });
         self.next
     }
 
@@ -325,13 +361,15 @@ impl Reader {
         }
     }
 
-    pub fn tick(&mut self, now: u64) -> Vec<Out> {
+    /// The waits that are over. `heard`: whatever came before then has been told here. On a slow device with
+    /// much to do that is some time ago, and an answer that lies in its queue is no holder's fault.
+    pub fn tick(&mut self, now: u64, heard: u64) -> Vec<Out> {
         for j in &mut self.jobs {
             // a clock set back must not hold a read for good
-            j.reading = j.reading.map(|t| t.min(now.saturating_add(READ_WAIT_MS))).filter(|t| now < *t);
+            j.reading = j.reading.map(|t| t.min(now.saturating_add(READ_WAIT_MS))).filter(|t| heard < *t);
             if let Some(f) = j.fetch.as_mut().filter(|f| f.from.is_some()) {
                 f.until = f.until.min(now.saturating_add(HOLDER_WAIT_MS));
-                if now >= f.until {
+                if heard >= f.until {
                     f.from = None;
                 }
             }
@@ -339,9 +377,10 @@ impl Reader {
         self.settle(now)
     }
 
-    /// The internet node went: nothing asked is answered.
-    pub fn clear(&mut self) {
-        self.jobs.clear();
+    /// The internet node went: nothing asked is answered. Whose lookups were under way and have brought
+    /// nothing yet.
+    pub fn clear(&mut self) -> Vec<[u8; 32]> {
+        std::mem::take(&mut self.jobs).into_iter().filter(|j| !j.keys.is_empty() && !j.gave).map(|j| j.account).collect()
     }
 
     /// Every read goes on as far as it can; those that are over end.
@@ -349,10 +388,11 @@ impl Reader {
         let mut out = Vec::new();
         for j in &mut self.jobs {
             j.go(now, &mut out);
+            out.extend(j.give());
         }
         let (over, go): (Vec<Job>, Vec<Job>) = std::mem::take(&mut self.jobs).into_iter().partition(Job::over);
         self.jobs = go;
-        out.extend(over.into_iter().map(|j| Out::End(Box::new(End { account: j.account, seqs: j.seqs, claims: j.claims, object: j.got }))));
+        out.extend(over.into_iter().map(|mut j| j.end()));
         out
     }
 }

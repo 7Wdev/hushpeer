@@ -13,6 +13,12 @@ pub enum CopyBack {
     Both,
 }
 
+/// HLD §9.1, M2 §7.2: whoever hands on somebody else's bundle that still has the hop count it started
+/// with takes one off in one case of so many, by lot, and its author never does. Counted from the first
+/// hand-over on, the byte named the author to every neighbour (`docs/reports/spec-audit.md`, 5).
+/// Node-local. *Provisional, for orch.*
+pub(crate) const FIRST_HOP_ONE_IN: u32 = 16;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteParams {
     pub(crate) min_postage_msg: u8,

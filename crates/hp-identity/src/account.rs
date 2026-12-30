@@ -23,6 +23,7 @@ use crate::keys::{AccountKeys, DeviceKeys};
 use crate::lanes::{self, classify, FloodEvent, FloodState, Lane, TokenMatcher};
 use crate::manifest::{build_manifest, decide, verify_manifest, ManifestDecision};
 use crate::names::{normalize_name, skeleton};
+use crate::own_again::Dropped;
 use crate::prekey::{create_spk, rotation_due, verify_prekey, PrekeyOutcome};
 
 /// One transaction with the identity error type.
@@ -2331,6 +2332,22 @@ pub fn load_aks(store: &Store, account_id: &[u8; 32], version: u64) -> Result<Op
     Ok(Some(AddressKeySet::decode(v.expose_secret())?))
 }
 
+/// M4 §6.1: whether somebody who was blocked, removed or revoked still knows the own set that stands,
+/// because the next one isn't here yet: the rotation waits for its hour (`KEY_ROTATION_BATCH`), or
+/// another own device blocked, and its set is on its way. Until then this device follows nobody's
+/// word that something is held under its tags.
+///
+/// A block that another own device made is dated by that one's clock. If it runs ahead, this says yes
+/// for as much longer; nothing is lost by that, since the device goes back to its own anchors.
+pub fn own_set_is_known_outside(store: &Store, account_id: &[u8; 32]) -> Result<bool> {
+    Ok(store.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM rotation_state WHERE pending_since_ms IS NOT NULL) \
+         OR EXISTS (SELECT 1 FROM blocklist WHERE blocked_ms > (SELECT received_ms FROM address_key_set WHERE account_id = ?1 AND from_device IS NULL ORDER BY aks_version DESC LIMIT 1))",
+        [&account_id[..]],
+        |r| r.get(0),
+    )?)
+}
+
 /// The newest own address key set.
 pub fn own_aks(store: &Store, account: &Account) -> Result<AddressKeySet> {
     Ok(own_aks_full(store, account)?.set)
@@ -2487,8 +2504,40 @@ pub fn block(store: &mut Store, account_id: &[u8; 32], source: u8, now_ms: u64) 
     Ok(())
 }
 
+/// The outbox rows that wait for `account_id`, with the bundles already built of them: messages,
+/// receipts and identity objects, an address key set among them.
+pub fn waiting_rows(conn: &Connection, account_id: &[u8; 32]) -> Result<Dropped> {
+    let mut st = conn.prepare("SELECT out_id, bundle_id FROM outbox WHERE to_account = ?1 ORDER BY out_id")?;
+    let rows = st.query_map([&account_id[..]], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<core::result::Result<Vec<(i64, Option<Vec<u8>>)>, _>>()?;
+    let bundles = rows.iter().filter_map(|(_, b)| b.as_deref()).map(|b| arr(b, "outbox.bundle_id")).collect::<Result<_>>()?;
+    Ok(Dropped { rows: rows.iter().map(|(r, _)| *r).collect(), bundles })
+}
+
+/// [`waiting_rows`] of every account but the own one. Read before a restore's step, which may block
+/// any of them.
+pub fn all_waiting_rows(conn: &Connection) -> Result<std::collections::BTreeMap<[u8; 32], Dropped>> {
+    let mut st = conn.prepare("SELECT DISTINCT to_account FROM outbox WHERE to_account IS NOT NULL AND to_account NOT IN (SELECT account_id FROM account)")?;
+    let accounts = st.query_map([], |r| r.get(0))?.collect::<core::result::Result<Vec<Vec<u8>>, _>>()?;
+    accounts
+        .iter()
+        .map(|a| {
+            let a = arr(a, "outbox.to_account")?;
+            Ok((a, waiting_rows(conn, &a)?))
+        })
+        .collect()
+}
+
+/// M5a §5.3: a row of the outbox ends with a block, in the block's own transaction. Returns what
+/// went, for the driver to drop it from the router too.
+pub(crate) fn drop_waiting_rows(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<Dropped> {
+    let gone = waiting_rows(tx, account_id)?;
+    tx.execute("DELETE FROM outbox WHERE to_account = ?1", [&account_id[..]])?;
+    Ok(gone)
+}
+
 /// [`block`]'s rows, in the caller's transaction (with its sync op: `syncstore::block_with_op`).
-/// The caller deletes the blocked owner's mailbox bucket after the commit (M5a §5.6).
+/// The caller deletes the blocked owner's mailbox bucket after the commit (M5a §5.6), and takes
+/// what waited for the account ([`waiting_rows`], read before) out of what it holds in memory.
 pub(crate) fn block_rows(tx: &Transaction<'_>, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
     tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&account_id[..], now_ms as i64, source])?;
     tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
@@ -2506,6 +2555,7 @@ pub(crate) fn block_rows(tx: &Transaction<'_>, account_id: &[u8; 32], source: u8
     end_join(tx, account_id)?;
     drop_pending(tx, account_id)?;
     drop_claims(tx, account_id)?;
+    drop_waiting_rows(tx, account_id)?;
     tx.execute("UPDATE rotation_state SET pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
     Ok(())
 }

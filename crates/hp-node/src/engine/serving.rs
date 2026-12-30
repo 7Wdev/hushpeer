@@ -2,6 +2,9 @@
 //! pieces held for the owners, announces the first ones, and gets a piece from the store when a
 //! restorer asks for it by its tag. Whoever knows a piece's tag gets it, as with an anchor's
 //! cached bundle; the piece alone opens to nothing.
+//!
+//! A mailbox that strangers can't reach is asked through its anchors (`hp-net`, `node/passing.rs`).
+//! Several restorers come on one link then, and each has a number there.
 
 use super::*;
 use hp_net::node::NetCmd;
@@ -41,6 +44,10 @@ impl Live {
             return None;
         }
         self.pieces.next_ms = now.saturating_add(AGAIN_MS);
+        // what is refused by now goes for good, so nobody's old backup stays here
+        if let Err(e) = self.store.relay().expire_sets(now) {
+            trace(format_args!("backups whose time is over: {e:?}"));
+        }
         let held = match self.store.relay().recovery_tags(now) {
             Ok(v) => v,
             Err(e) => {
@@ -57,13 +64,14 @@ impl Live {
         Some(NetCmd::SetKept { tags: Tags(new.0), first: Tags(new.1) })
     }
 
-    /// The answer to a restorer's question on `link`.
-    pub(super) fn piece_for(&mut self, link: u64, tag: Tag, now: u64) -> NetCmd {
+    /// The answer to the question of restorer `who`.
+    pub(super) fn piece_for(&mut self, who: Asker, tag: Tag, now: u64) -> NetCmd {
+        let (link, ask) = who;
         let relay = self.store.relay();
         // a link that went down meanwhile leaves nothing behind
         let known = self.link_node.contains_key(&link);
         let turns = &mut self.turns;
-        let piece = relay.filed_under(&tag.0, now).and_then(|filed| match turns.pick(link, known, &tag.0, &filed) {
+        let piece = relay.filed_under(&tag.0, now).and_then(|filed| match turns.pick(who, known, &tag.0, &filed) {
             Some(p) => relay.filed_piece(&tag.0, p, now),
             None => Ok(None),
         });
@@ -71,9 +79,17 @@ impl Live {
             trace(format_args!("a backup piece: {e:?}"));
             None
         });
-        NetCmd::SendPiece { link, tag, piece: piece.map(Sealed) }
+        NetCmd::SendPiece { link, ask, tag, piece: piece.map(Sealed) }
     }
 }
+
+/// A restorer: the link it is asked on, and its number there if an anchor passes its questions on.
+pub(super) type Asker = (u64, Option<u32>);
+
+/// Restorers whose turns are remembered on one anchor's link; the one that asked longest ago makes
+/// room. An anchor gives four a place at once (`hp-net`, `ASKERS_MAX`), but as long as one is free any
+/// number may ask for a first piece at the same moment.
+const ASKERS_KEPT: usize = 64;
 
 /// First pieces' tags whose turn is remembered on one link: a restorer asks for one per week of
 /// `RECOVERY_LOOKBACK_WEEKS`, and for the next when the week turns.
@@ -87,11 +103,16 @@ const FIRSTS_MAX: usize = 2 * hp_wire::consts::RECOVERY_LOOKBACK_WEEKS as usize;
 /// further pieces come from the set whose first piece was asked for last. A restorer asks for no
 /// first piece while it fetches a set, and begins again with a first piece.
 ///
+/// Those who come by one anchor are told apart by their numbers, or one of them could turn another
+/// one's set away under it, and put in pieces of its own.
+///
 /// In memory only, a few hundred bytes a link, and gone with it. No link learns from it what
 /// another one asked.
 #[derive(Default)]
 pub(super) struct Turns {
-    links: BTreeMap<u64, OnLink>,
+    links: BTreeMap<Asker, OnLink>,
+    /// Counts the questions, for who asked last.
+    clock: u64,
 }
 
 #[derive(Default)]
@@ -100,11 +121,13 @@ struct OnLink {
     firsts: Vec<([u8; 8], i64)>,
     /// What was given of that last one's set.
     given: BTreeSet<[u8; 8]>,
+    /// `Turns::clock` at its last question.
+    last: u64,
 }
 
 impl Turns {
     pub(super) fn link_down(&mut self, link: u64) {
-        self.links.remove(&link);
+        self.links.retain(|(l, _), _| *l != link);
     }
 
     /// How many links have any.
@@ -114,13 +137,24 @@ impl Turns {
     }
 
     /// Which of the pieces `filed` under `tag` (owner and place in its set, the newest owner first)
-    /// `link` gets. Only a `known` link's turns are remembered.
-    fn pick(&mut self, link: u64, known: bool, tag: &[u8; 8], filed: &[(i64, u8)]) -> Option<(i64, u8)> {
+    /// `who` gets. Only a `known` link's turns are remembered.
+    fn pick(&mut self, who: Asker, known: bool, tag: &[u8; 8], filed: &[(i64, u8)]) -> Option<(i64, u8)> {
         if filed.is_empty() {
             return None;
         }
         let mut unknown = OnLink::default();
-        let l = if known { self.links.entry(link).or_default() } else { &mut unknown };
+        if known && who.1.is_some() && !self.links.contains_key(&who) {
+            let there = self.links.range((who.0, Some(0))..=(who.0, Some(u32::MAX)));
+            let oldest = there.clone().min_by_key(|(_, l)| l.last).map(|(k, _)| *k);
+            if there.count() >= ASKERS_KEPT
+                && let Some(k) = oldest
+            {
+                self.links.remove(&k);
+            }
+        }
+        self.clock += 1;
+        let l = if known { self.links.entry(who).or_default() } else { &mut unknown };
+        l.last = self.clock;
         let further = |owner: i64| filed.iter().find(|(o, i)| *o == owner && *i > 0).copied();
         // each only once: an owner may have filed its further pieces under others' first tags
         if let Some((first, owner)) = l.firsts.last()
@@ -161,18 +195,18 @@ mod tests {
         let mut t = Turns::default();
         let (first, further) = ([(9, 0), (5, 0), (2, 0)], [(9, 1), (5, 1), (2, 1)]);
         for owner in [9, 5, 2, 9] {
-            assert_eq!(t.pick(1, true, &T0, &first), Some((owner, 0)));
-            assert_eq!(t.pick(1, true, &T1, &further), Some((owner, 1)));
-            assert_eq!(t.pick(1, true, &T1, &further), Some((owner, 1)), "asked again");
+            assert_eq!(t.pick((1, None), true, &T0, &first), Some((owner, 0)));
+            assert_eq!(t.pick((1, None), true, &T1, &further), Some((owner, 1)));
+            assert_eq!(t.pick((1, None), true, &T1, &further), Some((owner, 1)), "asked again");
         }
         // another link has its own turns
-        assert_eq!(t.pick(2, true, &T0, &first), Some((9, 0)));
-        assert_eq!(t.pick(1, true, &T0, &first), Some((5, 0)));
+        assert_eq!(t.pick((2, None), true, &T0, &first), Some((9, 0)));
+        assert_eq!(t.pick((1, None), true, &T0, &first), Some((5, 0)));
         // whose turn it was is gone; one that left and came again has a new number
-        assert_eq!(t.pick(1, true, &T0, &[(10, 0), (2, 0)]), Some((2, 0)));
-        assert_eq!(t.pick(1, true, &T0, &[(10, 0), (2, 0)]), Some((10, 0)));
-        assert_eq!(t.pick(1, true, &T0, &[(11, 0), (2, 0)]), Some((2, 0)), "it does not jump the turn");
-        assert_eq!(t.pick(1, true, &T0, &[]), None);
+        assert_eq!(t.pick((1, None), true, &T0, &[(10, 0), (2, 0)]), Some((2, 0)));
+        assert_eq!(t.pick((1, None), true, &T0, &[(10, 0), (2, 0)]), Some((10, 0)));
+        assert_eq!(t.pick((1, None), true, &T0, &[(11, 0), (2, 0)]), Some((2, 0)), "it does not jump the turn");
+        assert_eq!(t.pick((1, None), true, &T0, &[]), None);
     }
 
     /// Somebody who knows several weeks' tags mixes them in its set.
@@ -180,35 +214,60 @@ mod tests {
     fn a_set_filed_across_two_weeks_does_not_mix_with_the_one_asked_for_last() {
         let mut t = Turns::default();
         // owner 9's first piece is under the next week's tag, its further ones under this week's
-        assert_eq!(t.pick(1, true, &T0, &[(9, 1), (5, 0)]), Some((5, 0)));
-        assert_eq!(t.pick(1, true, &NEXT_WEEK, &[(9, 0)]), Some((9, 0)));
+        assert_eq!(t.pick((1, None), true, &T0, &[(9, 1), (5, 0)]), Some((5, 0)));
+        assert_eq!(t.pick((1, None), true, &NEXT_WEEK, &[(9, 0)]), Some((9, 0)));
         // asked for again it is this week's owner's turn, also with a further piece in the way
-        assert_eq!(t.pick(1, true, &T0, &[(9, 1), (5, 0)]), Some((9, 1)));
-        assert_eq!(t.pick(1, true, &T0, &[(9, 1), (5, 0)]), Some((5, 0)));
-        assert_eq!(t.pick(1, true, &T1, &[(9, 2), (5, 1)]), Some((5, 1)));
+        assert_eq!(t.pick((1, None), true, &T0, &[(9, 1), (5, 0)]), Some((9, 1)));
+        assert_eq!(t.pick((1, None), true, &T0, &[(9, 1), (5, 0)]), Some((5, 0)));
+        assert_eq!(t.pick((1, None), true, &T1, &[(9, 2), (5, 1)]), Some((5, 1)));
         // and with a first piece in the way of a further one
-        assert_eq!(t.pick(1, true, &[7; 8], &[(9, 0), (5, 2)]), Some((5, 2)));
+        assert_eq!(t.pick((1, None), true, &[7; 8], &[(9, 0), (5, 2)]), Some((5, 2)));
         // all weeks' first pieces were asked for, then the further ones of the first
-        assert_eq!(t.pick(1, true, &NEXT_WEEK, &[(9, 0)]), Some((9, 0)));
-        assert_eq!(t.pick(1, true, &[8; 8], &[(5, 3)]), Some((5, 3)));
+        assert_eq!(t.pick((1, None), true, &NEXT_WEEK, &[(9, 0)]), Some((9, 0)));
+        assert_eq!(t.pick((1, None), true, &[8; 8], &[(5, 3)]), Some((5, 3)));
+    }
+
+    /// Owner 9 files a set of its own under this week's further tags, and comes by the same anchor as
+    /// owner 5's new device while that one fetches.
+    #[test]
+    fn those_who_come_by_one_anchor_do_not_take_each_others_turns() {
+        let mut t = Turns::default();
+        let (honest, bad) = ((1, Some(70)), (1, Some(71)));
+        assert_eq!(t.pick(honest, true, &T0, &[(5, 0)]), Some((5, 0)));
+        for i in 1..=3u8 {
+            assert_eq!(t.pick(bad, true, &NEXT_WEEK, &[(9, 0)]), Some((9, 0)));
+            assert_eq!(t.pick(honest, true, &[10 + i; 8], &[(9, i), (5, i)]), Some((5, i)));
+            assert_eq!(t.pick(bad, true, &[10 + i; 8], &[(9, i), (5, i)]), Some((9, i)));
+        }
+        // no more of them than a few, and those who asked longest ago go
+        for ask in 0..100 {
+            assert_eq!(t.pick((1, Some(ask)), true, &T0, &[(5, 0)]), Some((5, 0)));
+            assert!(t.pick(honest, true, &T0, &[(9, 0), (5, 0)]).is_some());
+        }
+        assert_eq!(t.links(), ASKERS_KEPT);
+        assert!(t.links.contains_key(&honest));
+        assert_eq!(t.pick((1, None), true, &T0, &[(5, 0)]), Some((5, 0)));
+        assert_eq!(t.links(), ASKERS_KEPT + 1, "the anchor itself is another matter");
+        t.link_down(1);
+        assert!(t.links.is_empty());
     }
 
     #[test]
     fn what_a_link_leaves_in_memory_is_bounded_and_goes_with_it() {
         let mut t = Turns::default();
         for i in 0..3 * FIRSTS_MAX as u64 {
-            t.pick(1, true, &i.to_be_bytes(), &[(1, 0)]);
+            t.pick((1, None), true, &i.to_be_bytes(), &[(1, 0)]);
         }
-        assert_eq!(t.links[&1].firsts.len(), FIRSTS_MAX);
+        assert_eq!(t.links[&(1, None)].firsts.len(), FIRSTS_MAX);
         for i in 0..1000u64 {
-            t.pick(1, true, &(1 << 32 | i).to_be_bytes(), &[(1, 1)]);
+            t.pick((1, None), true, &(1 << 32 | i).to_be_bytes(), &[(1, 1)]);
         }
-        assert_eq!(t.links[&1].given.len(), 1000, "no more than the owner's pieces");
-        t.pick(1, true, &T0, &[(1, 0)]);
-        assert!(t.links[&1].given.is_empty());
+        assert_eq!(t.links[&(1, None)].given.len(), 1000, "no more than the owner's pieces");
+        t.pick((1, None), true, &T0, &[(1, 0)]);
+        assert!(t.links[&(1, None)].given.is_empty());
         t.link_down(1);
-        assert_eq!(t.pick(2, false, &T0, &[(1, 0)]), Some((1, 0)));
-        assert_eq!(t.pick(3, true, &T0, &[]), None);
+        assert_eq!(t.pick((2, None), false, &T0, &[(1, 0)]), Some((1, 0)));
+        assert_eq!(t.pick((3, None), true, &T0, &[]), None);
         assert!(t.links.is_empty(), "nor does a link that is gone, or a tag nobody filed under");
     }
 }

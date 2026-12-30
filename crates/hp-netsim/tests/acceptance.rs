@@ -7,7 +7,7 @@
 //! - item 3, "B sends a request and a message": a joiner has no conversation until the inviter
 //!   replies, and first messages carried with a request are not built;
 //! - item 3, "A returns through a different relay" is read as HLD §7.4 states it: A returns
-//!   anchored at another relay (R2) and collects from the holder (R1) through `IH_held`. The test
+//!   anchored at another relay (R2) and collects from the holder (R1), its anchor of before. The test
 //!   blocks A from R1 until A has anchored at R2 (`World::block`), then lets the collection reach R1;
 //! - item 6, "presence lookups fail": the internet node's clock is real time and the simulated DHT
 //!   never expires items, so the lapse of the old record cannot be shown here yet.
@@ -190,10 +190,10 @@ fn behind(world: &World, public: Ipv4Addr) -> HostId {
     world.add_host(Ipv4Addr::new(10, 0, 0, 2), Some(nat))
 }
 
-/// A contact request's fragments (M4c D7: 24; 13 before M4c).
-const REQUEST_FRAGMENTS: u32 = hp_wire::consts::CONTACT_REQUEST_LEN.div_ceil(hp_wire::consts::FRAGMENT_DATA_LEN) as u32;
+/// A contact request's fragments: 25 (M1b §6.4).
+const REQUEST_FRAGMENTS: u32 = hp_wire::consts::fragment_count(hp_wire::consts::CONTACT_REQUEST_LEN).unwrap() as u32;
 
-/// B's contact request is built (its 24 fragments in the outbox), whichever way the invite bundle
+/// B's contact request is built (its fragments in the outbox), whichever way the invite bundle
 /// came: fetched from the anchor (`InviteBundle`) or delivered by the router from fragments this
 /// device already carried (M4 §15.19, the held-bundle fix). Panics after `secs`.
 fn request_built(b: &mut App, secs: u64, what: &str) {
@@ -254,7 +254,8 @@ fn registered(e: &Event) -> Option<()> {
 /// until B's identity arrives, after B's return (orch, 2026-12-08: the end state is what counts).
 ///
 /// `different_relay`: A comes back unable to reach R1, so it anchors at R2 only; then R1 becomes
-/// reachable and A collects the request from it as a holder (`IH_held`), as HLD §7.4 describes.
+/// reachable and A collects the request from it, as HLD §7.4 describes: it remembers its anchors of
+/// before (M4 §6.1), over the restart too.
 ///
 /// "B sends a request and a message": right after opening the link, before the bundle is in hand,
 /// B writes a first message into the inviter's conversation (`JoinStarted`). It is queued, then sent
