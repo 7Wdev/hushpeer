@@ -1601,6 +1601,19 @@ pub(crate) fn make_op_in(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut 
     Ok((id, applied))
 }
 
+/// This device's own op under an id that it took before ([`next_id_in`]): applied here, and waiting for the
+/// own other devices if it stands. It need not, unlike one that is made with the newest id ([`make_op_in`]).
+pub(crate) fn put_op_in(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn CryptoRng, own: &OwnDevices, op: &SyncOp, now_ms: u64) -> Result<bool> {
+    let key = key_of(op, &own.account).ok_or(IdentityError::InvalidInput("sync op kind"))?;
+    let stored = apply_op_in(tx, sealer, rng, None, own, &mut RepairMemory::default(), None, op, now_ms)?.stored;
+    if stored {
+        for d in own.others() {
+            tx.execute("INSERT OR IGNORE INTO sync_pending (to_device, kind, key) VALUES (?1, ?2, ?3)", params![&d[..], op.body.kind(), &key])?;
+        }
+    }
+    Ok(stored)
+}
+
 /// [`next_id`], inside a transaction.
 pub(crate) fn next_id_in(tx: &Transaction<'_>, device: Dev) -> Result<OpId> {
     let mut c = clock(tx)?;

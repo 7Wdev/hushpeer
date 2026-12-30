@@ -23,8 +23,8 @@ CREATE TABLE sync_pending (          -- M5a §4.4: an op that has not yet left f
 -- 1: this contact came in by itself and the user has not answered yet (layouts §6). 0 with everybody whom the
 -- user has invited or let in
 ALTER TABLE contact ADD COLUMN unanswered INTEGER NOT NULL DEFAULT 0 CHECK (unanswered IN (0, 1));
--- by which ways it came in, each at_ms (8, BE) ‖ way (39, as in a Came), while no Came says so: not before the
--- account is proven, and until then they go with the contact
-ALTER TABLE contact ADD COLUMN came BLOB CHECK (came IS NULL OR (length(came) > 0 AND length(came) % 47 = 0));
+-- by which ways it came in, each at_ms (8, BE) ‖ counter (8, BE) of the op id taken then ‖ way (39, as in a Came),
+-- while no Came says so: not before the account is proven, and until then they go with the contact
+ALTER TABLE contact ADD COLUMN came BLOB CHECK (came IS NULL OR (length(came) > 0 AND length(came) % 55 = 0));
 -- a personal link's secret for the word in each copy (M5c §3.1). row_key = u64(invite_id), as its seed's; goes with it
 ALTER TABLE invite ADD COLUMN key_secret_sealed BLOB CHECK (key_secret_sealed IS NULL OR kind = 2);

@@ -539,7 +539,7 @@ mod tests {
         // a contact held before was invited by the user, so it counts as answered
         assert_eq!(c.query_row("SELECT unanswered FROM contact", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert!(ok("UPDATE contact SET unanswered = 2").is_err());
-        for (len, fits) in [(0, false), (46, false), (47, true), (94, true)] {
+        for (len, fits) in [(0, false), (47, false), (54, false), (55, true), (110, true)] {
             assert_eq!(ok(&format!("UPDATE contact SET came = zeroblob({len})")).is_ok(), fits, "{len} B of ways");
         }
         let invite = |kind: u8, tag: &str, secret: &str| {
