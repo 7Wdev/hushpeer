@@ -58,7 +58,7 @@ impl World {
 
     fn request(&self, stored: Option<usize>, links: &[u64]) -> Request {
         let keys = (0..2).map(|k| Key { lookup: [k; 32], addr_key: addr_key(k), epoch: 100 - u64::from(k) }).collect();
-        Request { account: self.account, keys, stored: stored.map(|i| (self.manifests[i].version, [0; 32])), skip: Vec::new(), links: links.to_vec() }
+        Request { account: self.account, keys, stored: stored.map(|i| (self.manifests[i].version, [0; 32])), skip: Vec::new(), links: links.to_vec(), early: false }
     }
 }
 
@@ -255,4 +255,53 @@ fn a_named_object_is_fetched_without_a_read() {
     let mut q = w.request(Some(2), &[]);
     q.keys.clear();
     assert!(ended(r.fetch(q, w.manifests[1].version, copy(&o), vec![anchor(8)], T0)).unwrap().object.is_none());
+}
+
+/// An object that is wanted early is given out while the lookups go on, and its read makes room for
+/// another one. A newer one that comes 3 s later is fetched and given out too; an older one is not.
+#[test]
+fn an_early_object_is_not_the_last_word() {
+    let mut w = world("early");
+    let (a, b) = (w.object(1), w.object(2));
+    let (ba, bb, again) = (w.beacon(1, 1, &a, &[8]), w.beacon(0, 2, &b, &[9]), w.beacon(1, 1, &a, &[8]));
+    let mut r = Reader::default();
+    let mut q = w.request(None, &[]);
+    q.early = true;
+    let ask = start(&mut r, q);
+    assert_eq!(r.room(), REINTRO_PARALLEL - 1);
+    assert_eq!(asked(&r.item(ask, 1, 1, &ba, T0 + 250))[0].0, Holder::Anchor(anchor(8)));
+    assert!(r.waits(&w.account));
+    let e = ended(give(&mut r, 8, &a, T0 + 400)).expect("at once");
+    assert_eq!((e.brought, e.object.unwrap().checked.manifest.version), (true, w.manifests[1].version));
+    assert!(r.busy(&w.account) && !r.waits(&w.account));
+    assert_eq!(r.room(), REINTRO_PARALLEL);
+    assert!(r.item(ask, 1, 2, &again, T0 + 500).is_empty(), "the same object");
+    assert_eq!(asked(&r.item(ask, 0, 1, &bb, T0 + 3_250))[0].0, Holder::Anchor(anchor(9)));
+    let e = ended(give(&mut r, 9, &b, T0 + 3_400)).expect("the newer one");
+    assert_eq!((e.object.unwrap().checked.manifest.version, r.busy(&w.account)), (w.manifests[2].version, true));
+    let e = ended(r.end(ask, T0 + 5_000)).unwrap();
+    assert!(e.brought && e.object.is_none(), "nothing new at its end");
+    assert_eq!((e.seqs, r.busy(&w.account)), (vec![Some(1), Some(2)], false));
+}
+
+/// Reads that have given their object make room, but only so far.
+#[test]
+fn the_lookups_that_go_on_are_bounded() {
+    let mut w = world("bounded");
+    let o = w.object(1);
+    let b = w.beacon(0, 1, &o, &[8]);
+    let mut r = Reader::default();
+    let mut started = 0;
+    while r.room() > 0 {
+        let mut q = w.request(None, &[]);
+        q.early = true;
+        let ask = start(&mut r, q);
+        started += 1;
+        assert!(started <= READS_MAX);
+        r.item(ask, 0, 1, &b, T0);
+        assert!(ended(give(&mut r, 8, &o, T0)).is_some());
+    }
+    assert_eq!(started, READS_MAX);
+    let out = r.clear();
+    assert_eq!(out, [[0; 32]; 0], "none of them has to be read anew");
 }

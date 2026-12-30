@@ -5716,6 +5716,10 @@ impl Live {
         if hp_session::device::peer_may_send(ct) && evs.iter().any(|e| matches!(e, SEv::Msg { .. })) {
             self.beacon.wrote(peer, now);
         }
+        // it goes nowhere while no device of the contact is known here
+        if hp_session::device::peer_may_send(ct) && !self.dev.known.iter().any(|k| k.account == *peer) {
+            self.beacon.needed(peer, now);
+        }
         self.emit_rows(peer, evs)
     }
 

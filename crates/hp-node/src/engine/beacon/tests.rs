@@ -452,7 +452,8 @@ fn whom(net: &mut Net, live: &Live, all: &[[u8; 32]], now: u64) -> Vec<[u8; 32]>
 }
 
 /// A contact that was not found is read again until it is: after 10 s, then every 30 s while the pull goes
-/// on, then after 5 min, 15 min and every hour, over a restart too. One whose beacon the DHT gives only later
+/// on, then after 5 min and more and more rarely, down to once a day. After a restart the next read is an
+/// hour after the last one at the earliest. One whose beacon the DHT gives only later
 /// is found so, and not looked for after that. Nobody writes anything here.
 #[test]
 fn a_contact_that_was_not_found_is_read_again_until_it_is() {
@@ -496,7 +497,7 @@ fn a_contact_that_was_not_found_is_read_again_until_it_is() {
     }
     at += AGAIN_MS;
     assert_eq!(step(&mut net, &mut p, at), rest, "the last one that was due in the pull");
-    for wait in [5 * MIN, 15 * MIN, HOUR, HOUR] {
+    for wait in [5 * MIN, 15 * MIN, HOUR, 2 * HOUR, 4 * HOUR, 8 * HOUR, 24 * HOUR, 24 * HOUR] {
         assert_eq!(step(&mut net, &mut p, at + wait - 1), [[0; 32]; 0], "before {wait} ms");
         at += wait;
         assert_eq!(step(&mut net, &mut p, at), rest, "after {wait} ms");
@@ -506,8 +507,12 @@ fn a_contact_that_was_not_found_is_read_again_until_it_is() {
     p.e.e.open_existing().unwrap();
     at += MIN;
     net.join(E, &mut p.e, at);
-    assert_eq!(step(&mut net, &mut p, at + 4 * MIN - 1), [[0; 32]; 0]);
-    assert_eq!(step(&mut net, &mut p, at + 4 * MIN), rest);
+    at -= MIN;
+    for wait in [HOUR, 2 * HOUR] {
+        assert_eq!(step(&mut net, &mut p, at + wait - 1), [[0; 32]; 0], "before {wait} ms");
+        at += wait;
+        assert_eq!(step(&mut net, &mut p, at), rest, "after {wait} ms");
+    }
 }
 
 /// Who goes first: of those that were not found and are due, the most active before those that were not
@@ -586,4 +591,115 @@ fn a_new_internet_node_loses_no_read() {
     let own = p.e.key().0;
     let queue: Vec<_> = p.e.live().beacon.queue.iter().copied().filter(|a| *a != own).collect();
     assert_eq!(queue, order);
+}
+
+/// The first answer of a read is an old beacon, and the newer one comes 3 s later: the old manifest is used
+/// in between, and the newer one takes its place.
+#[test]
+fn a_newer_manifest_that_comes_later_in_a_read_replaces_the_first() {
+    let (mut p, _, t) = posting("bc-later", 691);
+    let mut net = Net::default();
+    let ek = p.e.key().0;
+    p.unlink(7);
+    let mut seen = Vec::new();
+    for i in 1..=2u8 {
+        let live = p.e.e.live.as_mut().unwrap();
+        let keys = live.account.aik(&live.store, &mut *p.e.e.plat.vault, &mut NoAuth).unwrap();
+        let (m, _) = account::load_manifest(&live.store, &ek).unwrap().unwrap();
+        let next = hp_identity::manifest::build_manifest(&keys.aik, m.devices.clone(), vec![], m.version, t / 1000, &mut TestRng::seeded(u64::from(i))).unwrap();
+        account::accept_manifest(&mut live.store, &next, Some(&ek), t).unwrap();
+        let at = net.at(&p.clock, t + u64::from(i) * MIN);
+        net.join(E, &mut p.e, at);
+        seen.push((manifest(&mut p.e, &ek).unwrap().version, net.items.clone()));
+    }
+    let t = net.at(&p.clock, t + 3 * MIN);
+    net.step(M, &mut p.m, t);
+    p.m.live().beacon.want(ek, true);
+    let asks = p.m.e.beacon_work(true, t);
+    let (ask, keys) = asks.into_iter().find_map(|c| if let NetCmd::ReadBeacon { ask, keys } = c { Some((ask, keys)) } else { None }).expect("the read");
+    let mut last = 0;
+    for (i, (version, items)) in seen.into_iter().enumerate() {
+        let now = net.at(&p.clock, t + 250 + 3_000 * i as u64);
+        let (at, (seq, v)) = keys.iter().enumerate().find_map(|(at, k)| Some((at, items.get(k)?))).expect("E's item");
+        p.m.e.input(EngineInput::Net(NetEvent::BeaconItem { ask, at, seq: *seq, value: Sealed(v.clone()) }));
+        net.step(M, &mut p.m, now);
+        assert_eq!(manifest(&mut p.m, &ek).unwrap().version, version);
+        assert!(version > last && p.m.live().beacon.reader.busy(&ek), "its lookups go on");
+        last = version;
+    }
+    p.m.e.input(EngineInput::Net(NetEvent::BeaconEnd { ask }));
+    net.step(M, &mut p.m, t + 5_000);
+    assert!(!p.m.live().beacon.reader.busy(&ek) && p.m.live().beacon.again.is_empty());
+    assert_eq!(manifest(&mut p.m, &ek).unwrap().version, last);
+}
+
+/// The user writes to a contact right after the restore's read has missed it: it is read at once, and again
+/// after 10 s and 30 s, before all others, over a restart too. Once it is found it gets the message.
+#[test]
+fn a_message_to_a_contact_that_was_not_found_has_it_looked_for_at_once() {
+    let (mut p, _, t) = posting("bc-needed", 701);
+    let mk = p.m.key();
+    let mut net = Net::default();
+    let t = net.at(&p.clock, t.next_multiple_of(ms(PRESENCE_EPOCH)));
+    net.join(M, &mut p.m, t);
+    net.join(E, &mut p.e, t);
+    p.unlink(7);
+    let live = p.e.live();
+    // as after a restore: M is a contact, and no manifest and no session is here
+    let mut order = strangers(live, 40);
+    order.push(mk.0);
+    live.store.conn().execute("DELETE FROM manifest WHERE account_id = ?1", [&mk.0[..]]).unwrap();
+    live.store.conn().execute("DELETE FROM prekey WHERE account_id = ?1", [&mk.0[..]]).unwrap();
+    crate::engine::forget_account(&live.store, &mut live.dev, &mk.0);
+    p.e.e.refresh_contacts();
+    let live = p.e.live();
+    assert!(!live.dev.known.iter().any(|k| k.account == mk.0));
+    net.lost = live.contact_request(&mk.0, t).unwrap().keys.iter().map(|k| k.lookup).collect();
+    live.beacon.restored(order.iter().copied());
+    net.looked.clear();
+    let step = |net: &mut Net, p: &mut Pair, t: u64| {
+        net.at(&p.clock, t);
+        net.step(E, &mut p.e, t);
+        whom(net, p.e.live(), &order, t)
+    };
+    let t = t + LOOK_MS;
+    assert_eq!(step(&mut net, &mut p, t).len(), 41, "each once, and nobody is found");
+    // a second later
+    let t = net.at(&p.clock, t + 1_000);
+    write(&mut p.e, &mk.0, "are you there?");
+    assert_eq!(step(&mut net, &mut p, t), [mk.0], "at once");
+    assert_eq!(step(&mut net, &mut p, t + 10_000).first(), Some(&mk.0), "after 10 s, the first of all");
+    assert!(manifest(&mut p.e, &mk.0).is_none(), "control: lost each time");
+    // a restart
+    p.e.e.live = None;
+    p.e.e.open_existing().unwrap();
+    let at = net.at(&p.clock, t + 11_000);
+    net.join(E, &mut p.e, at);
+    assert!(whom(&mut net, p.e.live(), &order, at).contains(&mk.0), "the message still waits");
+    net.lost.clear();
+    assert!(step(&mut net, &mut p, at + 10_000).contains(&mk.0));
+    assert_eq!(devices(&manifest(&mut p.e, &mk.0).unwrap()), [mk.1]);
+    assert_eq!(addressed(&mut p.e, &mk.0), BTreeSet::from([mk.1]), "and what was written goes to it");
+    assert!(!p.e.live().beacon.again.contains_key(&mk.0));
+}
+
+/// A message that waits has its contact read ever more rarely, down to once a day, also on a metered
+/// network, and never more rarely than one for whom nothing waits.
+#[test]
+fn a_message_that_waits_long_has_its_contact_read_now_and_then() {
+    let mut b = State::default();
+    let a = [7; 32];
+    let mut now = 1_000;
+    b.needed(&a, now);
+    let mut gaps = Vec::new();
+    for _ in 0..12 {
+        let at = (now..).step_by(10_000).find(|t| b.next_read(*t, true).is_some()).unwrap();
+        gaps.push((at - now) / 1_000);
+        now = at;
+        b.missed(a, now);
+    }
+    assert_eq!(gaps, [0, 10, 30, 120, 300, 900, 3_600, 7_200, 14_400, 28_800, 86_400, 86_400]);
+    // the user writes again
+    b.needed(&a, now + 1);
+    assert_eq!(b.next_read(now + 1, true), Some((a, true)));
 }
