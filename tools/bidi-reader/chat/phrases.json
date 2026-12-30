@@ -177,6 +177,26 @@
       "hola", "gracias", "danke", "guten morgen", "hallo", "merhaba", "teşekkürler", "günaydın", "ciao", "grazie"
     ]
   },
+  "begun": {
+    "rtl": [
+      "بكرا", "بكرة", "غدا", "امس", "مبارح", "الليلة", "هلق", "الآن", "الان", "هسه", "توا", "دلوقتي", "انا",
+      "أنا", "انت", "انتي", "احنا", "نحن", "هو", "هي", "وين", "فين", "متى", "امتى", "شو", "ايش", "وش", "ليش",
+      "ليه", "كيف", "شلون", "هل", "ممكن", "لازم", "عندي", "معي", "بدي", "ابي", "عايز", "اريد", "ابغى", "رح",
+      "راح", "سوف", "وصلت", "رايح", "جاي", "خلصت", "نسيت", "شفت", "سمعت", "عرفت", "بعدين", "لسا", "هذا", "هاد",
+      "هاي", "الاجتماع", "الدوام", "المدير", "فردا", "امروز", "امشب", "دیروز", "من", "تو", "ما", "چرا", "کجا",
+      "کی", "میشه", "باید", "دارم", "میام", "رسیدم", "این", "جلسه", "کل", "آج", "میں", "تم", "کہاں", "کب",
+      "کیوں", "کیا", "یہ", "مجھے", "מחר", "אתמול", "הערב", "עכשיו", "אני", "אתה", "אנחנו", "איפה", "מתי",
+      "למה", "איך", "אפשר", "צריך", "יש", "הגעתי", "שכחתי", "ראית", "הפגישה"
+    ],
+    "ltr": [
+      "today", "tomorrow", "yesterday", "tonight", "now", "I", "I'm", "we", "we're", "you", "they", "where",
+      "when", "why", "what", "can you", "could you", "did you", "do you", "are you", "is it", "let's",
+      "please", "need", "just", "the meeting", "the car", "my phone", "this", "that", "there is", "it's",
+      "don't", "I'll", "have you", "demain", "aujourd'hui", "je", "j'ai", "tu", "on", "où", "quand",
+      "pourquoi", "c'est", "bugün", "yarın", "ben", "nerede", "neden", "morgen", "heute", "ich", "wir", "wo",
+      "wann", "warum", "mañana", "hoy", "yo", "dónde", "cuándo", "por qué"
+    ]
+  },
   "greeted": {
     "rtl": [
       "حبيبي", "حبيبتي", "يا غالي", "يا جماعة", "يا شباب", "اخي", "دكتور", "استاذ", "يا بطل", "يا قمر", "ابو محمد",
@@ -425,8 +445,8 @@
         "Hebrew: %", "Arabic: %", "Persian: %", "- Arabic: %", "- Hebrew: %", "- Urdu: %", "Name: %",
         "name: %", "Username: %", "Title: %", "Song: %", "Artist: %", "Location: %", "Address: %", "Server: %",
         "Channel: %", "Group name: %", "Subject: %", "Re: %", "Fwd: %", "IGN: %", "Word of the day: %",
-        "King = %", "peace = %", "book = %", "thank you = %", "love means %", "hello -> %",
-        "good morning => %", "my name in arabic: %", "Team A: %", "Player #: %", "Category: %", "Playlist: %",
+        "King = %", "peace = %", "book = %", "thank you = %", "love means %",
+        "my name in arabic: %", "Team A: %", "Player #: %", "Category: %", "Playlist: %",
         "Status: %"
       ],
       "rtl": [

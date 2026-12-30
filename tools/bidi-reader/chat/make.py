@@ -165,6 +165,18 @@ def greetings(count):
     return list(dict.fromkeys(out))
 
 
+def begun(count):
+    """A greeting with the first word of a sentence of the other language: a greeting says nothing
+    about what comes after it, so the sentence decides."""
+    rng, out = random.Random(43), []
+    for _ in range(count):
+        rtl = rng.randint(0, 1)
+        g = rng.choice(PHRASES["greetings"]["ltr" if rtl else "rtl"])
+        w = rng.choice(PHRASES["begun"]["rtl" if rtl else "ltr"])
+        out.append((f"bg-{rtl}", rtl, g + rng.choice([" ", " ", " ", ", "]) + w))
+    return list(dict.fromkeys(out))
+
+
 def chatter(count):
     """Short lines as people write them to each other: something of the other language in a sentence,
     what somebody said, an exclamation beside a sentence. The sentence decides, or the one who
@@ -333,7 +345,7 @@ if WHAT == "lessons":
     made = {
         "frames": frames(60000),
         "closers": closers(40000),
-        "greetings": greetings(9000),
+        "greetings": greetings(9000) + begun(6000),
         "chatter": chatter(20000),
         "structures": structures(9000),
     }

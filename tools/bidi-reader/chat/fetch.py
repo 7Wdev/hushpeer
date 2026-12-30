@@ -1,11 +1,11 @@
 """Reads public collections of messages and keeps those with words of both directions.
 
-    python fetch.py TEXTS [FILES]
+    python fetch.py TEXTS [FILES [SOURCE ...]]
 
 Writes TEXTS/chats/<source>.txt, one message a line, without user names, links, addresses and phone
 numbers, and TEXTS/chats/answered.*.tsv: questions to a chatbot with the direction it answered in.
 A file is deleted as soon as it is read. FILES limits how many files of each collection are read
-(all: about 60 GB pass through). README.md names the collections and their licences.
+(all: about 60 GB pass through); with SOURCEs only those are read, so that several can run side by side. README.md names the collections and their licences.
 """
 
 import csv
@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+import time
 
 import pyarrow.parquet as parquet
 import requests
@@ -20,6 +21,7 @@ import requests
 from texts import RTL, clean, key, mixed, sealed, write
 
 T, MOST = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 10**6
+ONLY = sys.argv[3:]
 HUB = "https://huggingface.co"
 SOURCES = {
     "tweets": [("Zenodo-ML/Twitter100m-Tweets", "tweet")],
@@ -41,10 +43,43 @@ web = requests.Session()
 web.headers["User-Agent"] = "dataset-fetch/1.0"
 
 
+def ask(url, **more):
+    """An answer, after waiting where the site asks for patience or has a bad moment."""
+    for again in range(12):
+        try:
+            r = web.get(url, timeout=120, **more)
+            if r.status_code != 429 and r.status_code < 500:
+                r.raise_for_status()
+                return r
+            pause = int(r.headers.get("Retry-After") or 0)
+        except requests.ConnectionError:
+            pause = 0
+        time.sleep(max(pause, min(300, 5 * 2**again)))
+    raise SystemExit(f"no answer: {url}")
+
+
 def files(repository):
-    found = web.get(f"{HUB}/api/datasets/{repository}/tree/main?recursive=true", timeout=60)
-    found.raise_for_status()
+    found = ask(f"{HUB}/api/datasets/{repository}/tree/main?recursive=true")
     return sorted(f["path"] for f in found.json() if f["path"].endswith((".parquet", ".jsonl", ".csv")))
+
+
+def fetch(url, path):
+    """A file, going on where a broken connection left off."""
+    with open(path, "wb") as f:
+        while True:
+            at = f.tell()
+            try:
+                with ask(url, stream=True, headers={"Range": f"bytes={at}-"}) as r:
+                    size = int(r.headers["Content-Range"].rsplit("/", 1)[1]) if r.status_code == 206 else None
+                    if size is None:
+                        f.seek(0)
+                        f.truncate()
+                    for piece in r.iter_content(1 << 22):
+                        f.write(piece)
+                if size is None or f.tell() == size:
+                    return
+            except (requests.ConnectionError, requests.exceptions.ChunkedEncodingError):
+                pass
 
 
 def rows(path, column):
@@ -72,18 +107,16 @@ def rows(path, column):
 
 os.makedirs(f"{T}/chats", exist_ok=True)
 for source, repositories in SOURCES.items():
+    if ONLY and source not in ONLY:
+        continue
     seen, answered = set(), []
     with open(f"{T}/chats/{source}.txt", "w", encoding="utf8") as out:
         for repository, column in repositories:
             for name in files(repository)[:MOST]:
-                path = f"{T}/chats/part{os.path.splitext(name)[1]}"
-                with web.get(f"{HUB}/datasets/{repository}/resolve/main/{name}", stream=True, timeout=120) as r:
-                    r.raise_for_status()
-                    with open(path, "wb") as f:
-                        for piece in r.iter_content(1 << 22):
-                            f.write(piece)
+                path = f"{T}/chats/part.{source}{os.path.splitext(name)[1]}"
+                fetch(f"{HUB}/datasets/{repository}/resolve/main/{name}", path)
                 for t, answer in rows(path, column):
-                    if t and mixed(t := clean(" ".join(t.split("\n")))) and (k := key(t)) not in seen:
+                    if t and RTL.search(t) and mixed(t := clean(" ".join(t.split("\n")))) and (k := key(t)) not in seen:
                         seen.add(k)
                         out.write(t + "\n")
                         if answer is not None and not ABOUT.search(t) and not 0.02 < answer < 0.5:
