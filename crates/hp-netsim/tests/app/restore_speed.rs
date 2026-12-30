@@ -363,7 +363,7 @@ fn restore(run: &Run) -> Measured {
         a.until_store(180, "the second device at A", |s| (devices_of(s, &w_id).len() == 2).then_some(()));
         (n, *conv)
     });
-    a.tx.send(Command::ShowPhrase);
+    a.tx.send(Command::ShowPhrase { auth: hp_node::api::Secret::new("any".into()) });
     let words = a.wait(10, "the phrase", |e| if let Event::Phrase(p) = e { Some(p.clone()) } else { None });
     let keys = RecoveryKeys::derive(&words.with_words(hp_crypto::bip39::seed_from_mnemonic).expect("the phrase"));
     let id = |n: &App| n.peek(|s| hp_identity::Account::load(s).unwrap().account_id);

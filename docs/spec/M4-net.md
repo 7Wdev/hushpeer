@@ -939,7 +939,7 @@ Until now the engine answered `Command::Block` with "blocking end to end is M4".
 ### 15.8 Account-state backup and phrase recovery (§6.6, 2026-12-02; stand-in session, owner decisions)
 
 **Owner decisions (2026-12-02, through the stand-in session):**
-- Add the user command to restore an account from its 24 words (`Command::RestoreAccount { words, display_name }`), with `Command::ShowPhrase` → `Event::Phrase`. The words travel in `api::Phrase`, which is wiped on drop and whose `Debug` shows only the word count. This amends §6.7 "no new user commands" (written about relaying, D17).
+- Add the user command to restore an account from its 24 words (`Command::RestoreAccount { words, display_name }`), with `Command::ShowPhrase { auth }` → `Event::Phrase`. The words travel in `api::Phrase`, which is wiped on drop and whose `Debug` shows only the word count. This amends §6.7 "no new user commands" (written about relaying, D17).
 - Keep the backup recoverable for much longer than the 7-day reserved hold: new HLD §17 constants `RECOVERY_BACKUP_HOLD` = 90 days and `RECOVERY_LOOKBACK_WEEKS` = 14.
 
 **Built:**

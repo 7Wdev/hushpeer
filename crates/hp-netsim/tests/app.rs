@@ -730,7 +730,7 @@ fn a_block_survives_phrase_recovery_through_the_backup_at_the_anchor() {
     b.tx.send(Command::OpenInvite { link });
     b.wait(120, "contact at B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
     let ab: ConvId = a.wait(60, "contact at A", |e| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None });
-    a.tx.send(Command::ShowPhrase);
+    a.tx.send(Command::ShowPhrase { auth: hp_node::api::Secret::new("any".into()) });
     let words = a.wait(10, "the phrase", |e| if let Event::Phrase(p) = e { Some(p.clone()) } else { None });
     assert_eq!(words.word_count(), 24);
     assert_eq!(format!("{words:?}"), "Phrase(24 words)", "Debug never shows the words"); // word for word: "word" is a word of the list, too
@@ -1460,7 +1460,7 @@ fn backup_from_a_mailbox(tag: &str, dht: Option<DhtTiming>) -> Duration {
     }
     drop(x);
     a.tx.send(Command::SetSetting(hp_node::api::Setting::ReadReceipts(false)));
-    a.tx.send(Command::ShowPhrase);
+    a.tx.send(Command::ShowPhrase { auth: hp_node::api::Secret::new("any".into()) });
     let words = a.wait(10, "the phrase", |e| if let Event::Phrase(p) = e { Some(p.clone()) } else { None });
     let keys = RecoveryKeys::derive(&words.with_words(hp_crypto::bip39::seed_from_mnemonic).expect("the phrase"));
     let r_id = r.peek(|s| hp_identity::Account::load(s).unwrap().account_id);
@@ -1624,7 +1624,7 @@ fn recovery(tag: &str, Case { reachable, one_left, liars }: Case) {
     a.tx.send(Command::Block { conv: ae });
     a.wait(10, "the block", |e| matches!(e, Event::Blocked { blocked: true, .. }).then_some(()));
     drop(e);
-    a.tx.send(Command::ShowPhrase);
+    a.tx.send(Command::ShowPhrase { auth: hp_node::api::Secret::new("any".into()) });
     let words = a.wait(10, "the phrase", |e| if let Event::Phrase(p) = e { Some(p.clone()) } else { None });
     let keys = RecoveryKeys::derive(&words.with_words(hp_crypto::bip39::seed_from_mnemonic).expect("the phrase"));
     let a_id = a.peek(|s| hp_identity::Account::load(s).expect("A's account").account_id);
@@ -2219,7 +2219,7 @@ fn m10_every_contact_drops_the_old_device_that_still_runs() {
         a.conv_named(120, name);
         convs.push(peer.conv_named(60, "A"));
     }
-    a.tx.send(Command::ShowPhrase);
+    a.tx.send(Command::ShowPhrase { auth: hp_node::api::Secret::new("any".into()) });
     let words = a.wait(10, "the phrase", |e| if let Event::Phrase(p) = e { Some(p.clone()) } else { None });
     let keys = RecoveryKeys::derive(&words.with_words(hp_crypto::bip39::seed_from_mnemonic).expect("the phrase"));
     let id = |n: &App| n.peek(|s| hp_identity::Account::load(s).unwrap().account_id);
