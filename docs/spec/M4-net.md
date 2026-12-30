@@ -254,6 +254,8 @@ The class goes into presence (`NatClass` of M0) and the race planner (§4.1).
 Link-control frames carry route parts (M2 §6.1). M4 adds **`CHANNEL_NET = 0x02`**, with the same part header (channel, `msg_type`, `msg_seq`, `part`, `parts`), so long messages span frames.
 - `NET_VERSION` is the first byte of every net message body: 1, 2 since `InvitePunch` (§15.28, 2026-12-09), and **3 since `AskClient`, `ClientReply` and `FetchPiece` (M5a §6.3) and `TakeThere` (§6.1), 2026-12-29**. A peer refuses the bodies of another version, so both sides of a friend test take the same build.
 - Unknown types are ignored; a malformed known type closes the link with `FrameError` (M3 rule).
+- **Numbers are big-endian** (M0), and a body ends with its last field: a byte more is malformed.
+- **`found`** is 0 or 1; anything else is malformed. **`len`** is 1 to `INVITE_BUNDLE_MAX` (7 200) wherever a message of this channel carries a bundle. A bundle is never empty: an empty answer is `found` = 0. *(These two lines were missing; our reference found it, 2026-12-30.)*
 - Endpoints use M0's `Endpoint`: address 16 B (IPv4 as IPv4-mapped IPv6) ‖ port u16 = **18 B**. (Corrected at C2; this line said "family u8 ‖ 16 B ‖ port = 19 B".)
 
 | type | name | direction | body after the version byte |
@@ -277,8 +279,8 @@ Link-control frames carry route parts (M2 §6.1). M4 adds **`CHANNEL_NET = 0x02`
 | 0x11 | `ProbeDone` | peer → device | `nonce` 16, `sent` u8 |
 | 0x12 | `InvitePunch` | joiner → anchor | `invite_tag` 8, `len` u16 (= `PUNCH_SEALED_LEN`, 151), `sealed` under `derive_key(LABEL_INVITE_PUNCH, seed)` (§15.28; single-use invites only) |
 | 0x13 | `AskClient` | anchor → client | `ask` u32, `tag` 8 (M5a §6.3: somebody's `FetchBundle`, passed on; `ask` tells the askers apart) |
-| 0x14 | `ClientReply` | client → anchor | `ask` u32, `tag` 8, `found` u8, then (if found) `len` u16 and the bytes, as `BundleReply` |
-| 0x15 | `FetchPiece` | any → any | `first` 8, `tag` 8 (M5a §6.3: a further piece of the backup whose first one the other end gave under `first`; answered with `BundleReply`) |
+| 0x14 | `ClientReply` | client → anchor | `ask` u32, `tag` 8, `found` u8, then (if found) `len` u16 and the bytes, as `BundleReply`. One whose `ask` and `tag` the anchor didn't ask of this client, or no longer waits for, is dropped |
+| 0x15 | `FetchPiece` | any → any | `first` 8, `tag` 8 (M5a §6.3: a further piece of the backup whose first one the other end gave under `first`; answered with `BundleReply` under `tag`, not `first`) |
 | 0x16 | `TakeThere` | sender → its anchor | `n` u8 (≤ `REGISTER_MAX`), n × `tag` 8: recipients whose anchors it is to look up and take bundles to (§6.1, *Senders*). No answer. |
 
 - **Relayed circuits are bounded** (orch, 2026-12-28; `hp-net` `node/circuits.rs`; the numbers are implementation constants).
