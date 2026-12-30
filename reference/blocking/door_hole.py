@@ -48,10 +48,11 @@ def cases():
 
 
 def aim(ops, rng):
-    """Up to two blocked accounts with a word get one more Came by a public copy, dated up to two
+    """Up to two blocked accounts with a word get one more Came by a public copy or a friend, dated up to two
     days after the word (a device ahead, or one that hadn't heard of the block), with a counter
     from the whole range."""
-    pubs = sorted({o[4] for o in ops if o[2] == "came" and o[4][0] == "public"}) or [("public", "p0")]
+    pubs = sorted({o[4] for o in ops if o[2] == "came" and o[4][0] in ("public", "intro")},
+                  key=str) or [("public", "p0")]
     ws = [o for o in ops if o[2] == "word"]
     top = max(o[1][0] for o in ops) + 3
     extra = []

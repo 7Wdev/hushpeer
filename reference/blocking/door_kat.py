@@ -1,8 +1,8 @@
 """Cases for the door under RIDC (orch, 2026-12-30), with op ids, so that door.rs can be checked:
 hand cases (door_time.py's a1, a2, a3, d1, d2, seed 98, and two devices that let the same account
 in, the later one with a lower counter, and orch's hole of 2026-12-31: a Came dated after its own
-account's word, with both orders of the counters) and random histories (door_laws_ridc.py's), each
-asked at several moments. Answers by door.py with RIDC.
+account's word, with both orders of the counters, and the same for a friend's rests) and random
+histories (door_laws_ridc.py's), each asked at several moments. Answers by door.py with RIDC.
 
     python door_kat.py [inputs_path [results_path]]
         defaults: ../vectors/m5c-door-ridc-inputs.kat and ../transcripts/m5c-door/m5c-door-ridc.kat
@@ -184,6 +184,17 @@ def hand_cases():
         ]
         cases.append((f"hole_came_{cc}_block_{cb}", ops,
                       [T0 + HOUR, T0 + 4 * HOUR + 1, T0 + DAY + HOUR, T0 + 2 * DAY]))
+    # the same for a friend's rests: x0 came by friend F and is blocked with the word on day 1; the
+    # laptop, a day ahead, lets x1 in by F (dated day 3, counter 9) after the phone blocked x1 with
+    # the word on day 2.5 (counter 5). "Again" for x1's rest: a year by B, 90 days by the time
+    fr = ("intro", "F")
+    ops = [
+        (0, (1, 0, 1), "came", "x0", fr),
+        (DAY, (2, 0, 2), "block", "x0", "X"), (DAY, (2, 0, 3), "word", "x0"),
+        (3 * DAY, (9, 1, 4), "came", "x1", fr),
+        (int(2.5 * DAY), (5, 0, 5), "block", "x1", "X"), (int(2.5 * DAY), (5, 0, 6), "word", "x1"),
+    ]
+    cases.append(("hole_friend_came_later", ops, [2 * DAY, 3 * DAY + HOUR, 100 * DAY]))
     # seed 98 of door_time: device 0's store at day 16.6, two devices a day off either way
     sc = T.draw(98)
     tau = 1435533656

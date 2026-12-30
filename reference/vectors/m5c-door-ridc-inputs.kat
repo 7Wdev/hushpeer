@@ -1,8 +1,8 @@
 # Cases for the door under RIDC (orch, 2026-12-30), with op ids, so that door.rs can be checked:
 # hand cases (door_time.py's a1, a2, a3, d1, d2, seed 98, and two devices that let the same account
 # in, the later one with a lower counter, and orch's hole of 2026-12-31: a Came dated after its own
-# account's word, with both orders of the counters) and random histories (door_laws_ridc.py's), each
-# asked at several moments. Answers by door.py with RIDC.
+# account's word, with both orders of the counters, and the same for a friend's rests) and random
+# histories (door_laws_ridc.py's), each asked at several moments. Answers by door.py with RIDC.
 #
 #     python door_kat.py [inputs_path [results_path]]
 #         defaults: ../vectors/m5c-door-ridc-inputs.kat and ../transcripts/m5c-door/m5c-door-ridc.kat
@@ -183,6 +183,15 @@ ask now=867600000
 ask now=878400001
 ask now=954000000
 ask now=1036800000
+
+case hole_friend_came_later
+op 1.0 came who=x0 way=friend:F at=0
+op 2.0 block who=x0 person=X again=1 at=86400000
+op 5.0 block who=x1 person=X again=1 at=216000000
+op 9.1 came who=x1 way=friend:F at=259200000
+ask now=172800000
+ask now=262800000
+ask now=8640000000
 
 case seed_98_device_0
 op 1.0 came who=tom0 way=public:P at=90000000

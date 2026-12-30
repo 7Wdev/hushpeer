@@ -113,7 +113,8 @@ class Readings:
     # which public Cames of a blocked account count as "at or before" its word (for whether the
     # word is one at the door, and for rule 3): those at or before the word's time ("time"); also
     # those whose op id is below the word's block's (orch's cure A, "id_below"); every Came of the
-    # account, whatever its time (cure B, "any"). A Came that counts so has the word's time at most
+    # account, whatever its time (cure B, "any"). A Came that counts so has the word's time at most.
+    # The same for the Cames by a friend in "again" of a friend's rests
     came_before_block: str = "time"
 
 
@@ -395,12 +396,17 @@ def answer(ops, now, cfg=TEXT, knew=None):
             # "for a year from the second time on": a year if an earlier word (about another
             # person, or any earlier word) stands; every word has a rest of its own
             if cfg.intro_count == "came_after_word":
-                cs = [c for c, q in came.get(w[3], []) if q == k and c <= w[0]]
+                # the Cames by the friend that count as at or before the word: by time, and with
+                # the cures as for the door (B: every one, its time taken as the word's at most)
+                fc = [(min(ct, w[0]), i) for ct, q, i in came_ids.get(w[3], []) if q == k and (
+                    ct <= w[0] or cfg.came_before_block == "any" or (
+                        cfg.came_before_block == "id_below" and tuple(i[:2]) < tuple(w[1][:2])))]
+                cs = [c for c, _ in fc]
                 c = max(cs) if cs else -1
                 me = hits.index(w)
                 again = any(c >= h[0] for h in hits[:me])
                 if cfg.intro_after == "counter_any" and not again:
-                    cn = [i[0] for ct, q, i in came_ids.get(w[3], []) if q == k and ct <= w[0]]
+                    cn = [i[0] for _, i in fc]
                     again = bool(cn) and any(max(cn) >= h[1][0] for h in hits[:me])
             elif cfg.intro_count == "person":
                 again = any(h[0] < w[0] and person_of[h[3]] != person_of[w[3]] for h in hits)
