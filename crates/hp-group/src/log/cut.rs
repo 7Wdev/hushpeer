@@ -47,7 +47,7 @@ impl Judged<'_> {
         let above = |c: &Cutoffs| seq > c.of(&cut_id(&c.salt, account, device));
         let sees = |a: usize, b: usize| self.log.sees(a, b);
         let role = self.state().people.get(account).map(|p| p.role);
-        let revoked = self.log.revokes.get(&(x, *device)).is_some_and(|d| d.iter().any(|&d| self.stands[d]));
+        let revoked = self.revoked.contains(&(x, *device));
         if role == Some(Role::Owner) {
             return if revoked { Hearing::Late } else { Hearing::Heard };
         }

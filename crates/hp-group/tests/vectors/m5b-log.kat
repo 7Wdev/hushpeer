@@ -4,6 +4,7 @@
 #   honest N           a group that changes hands N times, with nobody cheating
 #   nine more by hand and by search, each for a mistake that the others don't show
 #   reigns.py N, transfers N, reference N     random histories, solved by reigns.py or by the reference's draft2.py
+# Nine were solved anew by the reference (349a70a6), since a revoked device's `Leave` has no effect any more.
 # Both models had their pruning corrected first: the starts of a reign are pruned from the last reign to the first (see `find_reigns`).
 #
 # cap N                                       room for N people; 250 if it isn't there
@@ -225,15 +226,15 @@ op 5 0000000046896fe8 A 1 remove M 3
 op 6 00000000bf6756ac O 1 remove A 4
 is owners=O people=M:member,O:owner add=admins write=all
 stands 1 2 3 6
-case r20 who left with one phone can't come back by revoking it
+case r20 who left with one phone comes back by revoking it (8221547670, 2)
 op 0 000000005d9ed05d O 1 create - -
 op 1 00000000fbd64a0e O 1 add A 0
 op 2 000000009a0dc3bf O 1 add M 1
 op 3 0000000038453d70 A 1 leave - 2
 op 4 00000000d67cb721 A 2 devices 1 2
-is owners=O people=M:member,O:owner add=admins write=all
+is owners=O people=A:member,M:member,O:owner add=admins write=all
 stands 1 2
-case r21 an admin who left takes back what they did, dated back: works until ...
+case r21 an admin who left takes back what they did, dated back, by revoking the phone that they left with
 op 0 0000000074b430d2 O 1 create - -
 op 1 0000000012ebaa83 O 1 add A 0
 op 2 00000000b1232434 O 1 add V 1
@@ -241,7 +242,7 @@ op 3 000000004f5a9de5 O 1 promote A 2
 op 4 00000000ed921796 A 1 remove V 3
 op 5 000000008bc99147 A 1 leave - 4
 op 6 000000002a010af8 A 2 devices 1 3
-is owners=O people=O:owner,V:member add=admins write=all
+is owners=O people=A:admin,O:owner,V:member add=admins write=all
 stands 1 2 3
 case r22 ... the owner removes them too, which the owner's app does by itself
 op 0 0000000074b430d2 O 1 create - -
@@ -1376,7 +1377,7 @@ op 18 00000000bfe518c5 A 2 devices 1 7
 op 19 000000009a8b85d8 D 2 add A 18,11
 op 20 00000000ee0fd9af B 1 devices 2 15,17,19
 came 14
-is owners=O,B people=B:owner,D:member,O:admin add=all write=all
+is owners=O,B people=A:member,B:owner,D:member,O:admin add=all write=all
 stands 1 2 3 4 6 7 9 16 19
 case reigns.py 10
 cap 3
@@ -1666,8 +1667,8 @@ op 16 00000000ca2f8d0d O 2 policy add=admins 8
 op 17 00000000a4d5fa20 A 1 mute C 8
 op 18 000000007f7c6733 C 2 accept 13 15,16,17
 came 18
-is owners=O people=A:member,O:owner add=admins write=all
-stands 1 2 3 5 7 10 16
+is owners=O,C people=A:member,C:owner,O:admin add=admins write=all
+stands 1
 case reigns.py 25
 op 0 000000001db3e0e4 O 1 create - -
 op 1 00000000bbeb5a95 O 1 add A 0
@@ -2026,8 +2027,8 @@ op 10 00000000ccf221e1 O 1 mute A 5
 op 11 000000006b299b92 A 1 add C 9,10
 op 12 0000000045d008a5 O 2 remove A 7
 op 13 00000000fb1ce2cb B 1 leave - 4
-is owners=O people=A:admin,C:member/muted,O:owner add=all write=all
-stands 1 2 3 4 6 8 11
+is owners=O people=O:owner add=all write=all
+stands 1 2 3 4 6 12
 case reigns.py 43
 op 0 0000000099545c7c O 1 create - -
 op 1 00000000378bd62d O 1 add A 0
@@ -2228,7 +2229,7 @@ op 13 000000002c5802e0 C 1 mute B 11
 op 14 00000000ca8f7c91 C 2 devices 1 7
 op 15 0000000068c6f642 C 1 leave - 13
 came 8
-is owners=O people=A:member,D:admin,O:owner add=all write=all
+is owners=O people=A:member,C:admin,D:admin,O:owner add=all write=all
 stands 1 2 3 4 5 10 11
 case reigns.py 53
 cap 3
@@ -2333,7 +2334,7 @@ op 12 00000000e4377a18 B 1 promote C 10,11
 op 13 00000000826ef3c9 D 2 promote A 12
 came 10
 is owners=O people=A:admin,B:member,D:admin,O:owner add=all write=all
-stands 1 2 3 4 5 7 8 13
+stands 1 2 3 4 5 7 8
 case reigns.py 59
 op 0 0000000020a66d7a O 1 create - -
 op 1 00000000bedde72b O 1 add A 0
@@ -2368,7 +2369,7 @@ op 13 00000000a040a742 D 2 policy add=all 10
 op 14 00000000b75607b7 B 2 leave - 12,13
 op 15 00000000f3c4fb19 B 2 leave - 14
 op 16 000000003033ee7b O 2 offer B 15
-is owners=O people=A:admin,D:admin,O:owner add=all write=admins
+is owners=O people=A:admin,B:admin,D:admin,O:owner add=all write=admins
 stands 1 2 3 4 5 6 12 13
 case transfers 1
 op 0 000000009e3779b1 O 1 create - -
@@ -4207,7 +4208,7 @@ op 16 ac9f97e32340cad8 C 1 leave - 11
 op 17 c865d6d2c8592971 B 1 add C 12
 op 18 9206f9f38dba32a6 B 1 offer D 14,17
 op 19 d70dae49a4925728 O 2 timer 7200 17,18
-is owners=O people=B:member,O:owner add=admins write=all timer=7200
+is owners=O people=A:admin,B:member,O:owner add=admins write=all timer=7200
 stands 1 2 3 4 6 7 19
 case reference 43
 op 0 6e1e45cb5cebd4d5 O 1 create - -

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use hp_crypto::test_rng::TestRng;
 use hp_group::log::{
-    AccountId, AllKnown, Body, Cutoffs, DeviceId, Hearing, Inserted, Keys, Level, Log, Op, OpHash, Reason, Refused, Role, Verdict, Who,
+    AccountId, Added, Body, Cutoffs, DeviceId, Hearing, Inserted, KeyHash, Keys, Level, Log, Op, OpHash, Reason, Refused, Role, Verdict, Who,
     WAITING_BYTES_MAX, WAITING_MAX,
 };
 use rand_core::Rng;
@@ -17,6 +17,36 @@ fn dev(c: char, n: u8) -> DeviceId {
     let mut d = [c as u8; 16];
     d[15] = n;
     d
+}
+
+/// The true key of a device.
+fn key(d: &DeviceId) -> KeyHash {
+    hp_crypto::kdf::hash(d)
+}
+
+/// What an app knows that has a session with every device.
+struct AllKnown;
+
+impl Keys for AllKnown {
+    fn said(&self, _: &AccountId, d: &DeviceId) -> Option<KeyHash> {
+        Some(key(d))
+    }
+
+    fn in_manifest(&self, _: &AccountId, _: &DeviceId) -> bool {
+        true
+    }
+
+    fn manifest_agrees(&self, _: &OpHash) -> bool {
+        true
+    }
+}
+
+fn add(who: impl IntoIterator<Item = AccountId>) -> Body {
+    Body::Add { people: who.into_iter().map(|account| Added { account, join_key: [0; 32] }).collect() }
+}
+
+fn revoke(d: DeviceId) -> Body {
+    Body::Devices { keys: vec![], revoked: vec![d], join_key: None }
 }
 
 /// A history under construction. Operations are named by their hash; the last byte counts.
@@ -37,12 +67,12 @@ impl Made {
         // scattered, so that the order of the hashes says nothing about the history
         hash[..4].copy_from_slice(&n.wrapping_mul(2_654_435_761).to_be_bytes());
         hash[28..].copy_from_slice(&n.to_be_bytes());
-        self.ops.push(Op { hash, account: id(by), device: dev(by, d), parents: parents.to_vec(), body });
+        self.ops.push(Op { hash, account: id(by), device: dev(by, d), key: key(&dev(by, d)), parents: parents.to_vec(), body });
         hash
     }
 
     fn add(&mut self, by: char, d: u8, parents: &[OpHash], who: &str) -> OpHash {
-        self.op(by, d, parents, Body::Add { accounts: who.chars().map(id).collect() })
+        self.op(by, d, parents, add(who.chars().map(id)))
     }
 
     fn log(&self) -> Log {
@@ -55,7 +85,7 @@ impl Made {
 }
 
 fn promote(x: char) -> Body {
-    Body::Promote { account: id(x) }
+    Body::Promote { account: id(x), keys: vec![] }
 }
 
 fn remove(x: char, c: &[(char, u8, u64)]) -> Body {
@@ -67,7 +97,7 @@ fn leave(c: &[(char, u8, u64)]) -> Body {
 }
 
 fn demote(x: char, c: &[(char, u8, u64)]) -> Body {
-    Body::Demote { account: id(x), cutoffs: cut(c) }
+    Body::Demote { account: id(x), keys: vec![], cutoffs: cut(c) }
 }
 
 fn mute(x: char, c: &[(char, u8, u64)]) -> Body {
@@ -195,7 +225,7 @@ fn a_leave_ends_a_mute_too() {
 fn a_revoked_device_is_late_and_not_cut_off() {
     let (mut m, c) = Made::new(Who::All, Who::Admins);
     let a = m.add('O', 1, &[c], "N");
-    m.op('N', 2, &[a], Body::Devices { revoked: vec![dev('N', 1)] });
+    m.op('N', 2, &[a], revoke(dev('N', 1)));
     assert_eq!(hears(&m.log(), 'N', 1, &[1]), [Late]);
     assert_eq!(hears(&m.log(), 'N', 2, &[1]), [Heard]);
 }
@@ -307,64 +337,204 @@ fn a_group_that_begins_read_only() {
     assert_eq!(hears(&m.log(), 'O', 1, &[1]), [Heard]);
 }
 
-// ---- keys (layouts §4.3) ----
+// ---- keys (layouts §4.3); the histories with keys are in log_vectors.rs ----
 
-/// Keys that aren't known at a level, or at none.
-struct Unknown(Vec<(OpHash, Option<Level>)>);
+/// What an app knows beside the log: sessions, the devices in each manifest, and the `Devices`
+/// whose manifest isn't here or says something else.
+#[derive(Default)]
+struct App {
+    said: Vec<(DeviceId, KeyHash)>,
+    not_named: Vec<DeviceId>,
+    no_manifest: Vec<OpHash>,
+}
 
-impl Keys for Unknown {
-    fn known(&self, op: &Op, level: Level) -> bool {
-        !self.0.iter().any(|(h, l)| *h == op.hash && l.is_none_or(|l| l == level))
+impl Keys for App {
+    fn said(&self, _: &AccountId, d: &DeviceId) -> Option<KeyHash> {
+        self.said.iter().find(|(e, _)| e == d).map(|(_, k)| *k)
+    }
+
+    fn in_manifest(&self, _: &AccountId, d: &DeviceId) -> bool {
+        !self.not_named.contains(d)
+    }
+
+    fn manifest_agrees(&self, h: &OpHash) -> bool {
+        !self.no_manifest.contains(h)
     }
 }
 
-#[test]
-fn an_operation_whose_key_is_not_known_has_no_effect_and_holds_nothing_up() {
+const JOIN: KeyHash = [0x4a; 32];
+
+/// O adds M with a join key, and M's first `Devices` lists both devices of M, with these keys.
+fn newcomer(keys: [KeyHash; 2]) -> (Made, OpHash, OpHash) {
     let (mut m, c) = Made::new(Who::All, Who::All);
-    let a = m.add('O', 1, &[c], "MN");
-    let bad = m.op('O', 1, &[a], remove('N', &[]));
-    let z = m.add('M', 1, &[bad], "Z");
+    let a = m.op('O', 1, &[c], Body::Add { people: vec![Added { account: id('M'), join_key: JOIN }] });
+    let d = m.op('M', 1, &[a], Body::Devices { keys: vec![(dev('M', 1), keys[0]), (dev('M', 2), keys[1])], revoked: vec![], join_key: Some(JOIN) });
+    m.ops.last_mut().unwrap().key = keys[0];
+    (m, a, d)
+}
+
+/// Made-up keys, for the times.
+fn key_no(i: usize) -> KeyHash {
+    let mut k = [7; 32];
+    k[..8].copy_from_slice(&(i as u64).to_be_bytes());
+    k
+}
+
+fn trues(c: char) -> [KeyHash; 2] {
+    [key(&dev(c, 1)), key(&dev(c, 2))]
+}
+
+#[test]
+fn a_newcomer_is_known_by_the_join_key_once_the_manifest_is_here() {
+    let (mut m, _, d) = newcomer(trues('M'));
+    let z = m.add('M', 2, &[d], "Z");
     let log = m.log();
-    let j = log.judge(&Unknown(vec![(bad, None)]));
-    assert_eq!(j.verdict(&bad), Some(Verdict::KeyUnknown));
+    let j = log.judge(&App::default());
     assert_eq!(j.verdict(&z), Some(Verdict::Stands(Level::Member)));
-    assert_eq!(j.state().people.len(), 4);
-    // once it's known it counts
-    assert_eq!(log.judge(&AllKnown).state().people.len(), 3);
+    let both = [(dev('M', 1), trues('M')[0]), (dev('M', 2), trues('M')[1])];
+    assert_eq!(j.keys_of(&id('M')), both);
+    assert_eq!(j.keys_of(&id('Z')), []);
+    // without the manifest that goes with it the `Devices` does nothing, and nothing by M counts
+    let j = log.judge(&App { no_manifest: vec![d], ..App::default() });
+    assert_eq!(j.verdict(&d), Some(Verdict::NoEffect));
+    assert_eq!(j.verdict(&z), Some(Verdict::NoEffect));
+    assert_eq!(j.keys_of(&id('M')), []);
+    // a key for a device that the manifest doesn't name counts for nothing
+    let j = log.judge(&App { not_named: vec![dev('M', 2)], ..App::default() });
+    assert_eq!(j.verdict(&z), Some(Verdict::NoEffect));
+    assert_eq!(j.keys_of(&id('M')), &both[..1]);
 }
 
-/// orch, 8205259894: a join key is good for what a plain member does, and for nothing else.
+/// Whoever has the key of a device for this group, and not the account's, revokes nothing with it.
 #[test]
-fn a_key_can_be_good_for_a_member_and_not_for_an_admin() {
-    let (mut m, c) = Made::new(Who::All, Who::All);
-    let a = m.add('O', 1, &[c], "AN");
-    let before = m.add('A', 1, &[a], "Y");
-    let p = m.op('O', 1, &[before], promote('A'));
-    let r = m.op('A', 1, &[p], remove('N', &[]));
-    let t = m.op('O', 1, &[r], Body::TransferOwner { to: id('A') });
-    let take = m.op('A', 1, &[t], Body::Accept { offer: t });
+fn a_revocation_needs_the_manifest_too() {
+    let (mut m, _, d) = newcomer(trues('M'));
+    let z = m.add('M', 1, &[d], "Z");
+    let r = m.op('M', 2, &[d], revoke(dev('M', 1)));
     let log = m.log();
-    let only_member = |h| [(h, Some(Level::Admin)), (h, Some(Level::Owner))];
-    let j = log.judge(&Unknown([before, r, take].into_iter().flat_map(only_member).collect()));
-    assert_eq!(j.verdict(&before), Some(Verdict::Stands(Level::Member)));
-    assert_eq!(j.verdict(&r), Some(Verdict::KeyUnknown));
-    assert_eq!(j.verdict(&take), Some(Verdict::KeyUnknown));
-    assert_eq!(j.state().owners, [id('O')]);
-    assert!(j.state().people.contains_key(&id('N')));
-    assert_eq!(log.judge(&AllKnown).state().owners, [id('O'), id('A')]);
+    assert_eq!(log.judge(&App::default()).verdict(&z), Some(Verdict::Void(Reason::Revoked)));
+    let j = log.judge(&App { no_manifest: vec![r], ..App::default() });
+    assert_eq!(j.verdict(&z), Some(Verdict::Stands(Level::Member)));
+    assert_eq!(j.verdict(&r), Some(Verdict::NoEffect));
+    assert_eq!(j.keys_of(&id('M')).len(), 2);
 }
 
+/// The adder signs for the newcomer. A session with one device ends all of that list, and the
+/// other device is heard once there's a session with it, too.
 #[test]
-fn an_unknown_revocation_revokes_nothing_and_an_unknown_leave_leaves_nothing() {
-    let (mut m, c) = Made::new(Who::All, Who::Admins);
-    let a = m.add('O', 1, &[c], "M");
-    let d = m.op('O', 2, &[c], Body::Devices { revoked: vec![dev('O', 1)] });
-    let l = m.op('M', 1, &[a], leave(&[]));
+fn a_session_ends_a_false_list() {
+    let (mut m, _, d) = newcomer([[1; 32], [2; 32]]);
+    let z = m.add('M', 1, &[d], "Z");
+    m.ops.last_mut().unwrap().key = [1; 32];
+    let y = m.add('M', 1, &[d], "Y");
     let log = m.log();
-    assert_eq!(log.judge(&AllKnown).verdict(&a), Some(Verdict::Void(Reason::Revoked)));
-    let j = log.judge(&Unknown(vec![(d, None), (l, None)]));
-    assert_eq!(j.verdict(&a), Some(Verdict::Stands(Level::Owner)));
-    assert!(j.state().people.contains_key(&id('M')));
+    let stands = |app: &App, h| matches!(log.judge(app).verdict(&h), Some(Verdict::Stands(_)));
+    assert!(stands(&App::default(), z) && !stands(&App::default(), y));
+    let one = |n: u8| App { said: vec![(dev('M', n), trues('M')[n as usize - 1])], ..App::default() };
+    assert!(!stands(&one(1), z) && stands(&one(1), y));
+    assert!(!stands(&one(2), z) && !stands(&one(2), y));
+    assert_eq!(log.judge(&one(2)).keys_of(&id('M')), [(dev('M', 2), trues('M')[1])]);
+}
+
+/// Two lists with one join key: the first that came counts, and another device has to be told.
+#[test]
+fn which_devices_came_first_is_handed_on() {
+    let (mut m, a, d) = newcomer(trues('M'));
+    let e = m.op('M', 1, &[a], Body::Devices { keys: vec![(dev('M', 1), [1; 32])], revoked: vec![], join_key: Some(JOIN) });
+    m.ops.last_mut().unwrap().key = [1; 32];
+    let log = m.log();
+    assert_eq!(log.devices_in_order(), [d, e]);
+    let first = |log: &Log| log.judge(&App::default()).keys_of(&id('M'))[0].1;
+    assert_eq!(first(&log), trues('M')[0]);
+    let mut other = Log::new(m.ops[0].clone()).unwrap();
+    for h in [3, 1, 2] {
+        other.insert(m.ops[h].clone(), 1).unwrap();
+    }
+    assert_eq!(first(&other), [1; 32]);
+    other.take_over(vec![], log.devices_in_order());
+    assert_eq!(first(&other), trues('M')[0]);
+    assert_eq!(other.devices_in_order(), [d, e]);
+}
+
+impl Made {
+    /// With a key that isn't the device's.
+    fn forged(&mut self, by: char, d: u8, k: u8, parents: &[OpHash], body: Body) -> OpHash {
+        let h = self.op(by, d, parents, body);
+        self.ops.last_mut().unwrap().key = [k; 32];
+        h
+    }
+}
+
+fn admin(x: char, keys: [KeyHash; 2]) -> Body {
+    Body::Promote { account: id(x), keys: vec![(dev(x, 1), keys[0]), (dev(x, 2), keys[1])] }
+}
+
+/// Two lists for one admin, beside each other. The owner's counts and an admin's doesn't, and an
+/// admin's makes nothing void that is beside it (5(f)).
+#[test]
+fn the_owners_list_goes_before_an_admins() {
+    let (mut m, _, d) = newcomer(trues('M'));
+    let a = m.add('O', 1, &[d], "AX");
+    let pa = m.op('O', 1, &[a], admin('A', trues('A')));
+    let by_owner = m.op('O', 1, &[pa], admin('M', trues('M')));
+    let by_admin = m.op('A', 1, &[pa], admin('M', [[1; 32], [2; 32]]));
+    let after_both = m.forged('M', 1, 1, &[by_owner, by_admin], mute('X', &[]));
+    let beside = m.op('M', 1, &[by_owner], remove('X', &[]));
+    let log = m.log();
+    let j = log.judge(&App::default());
+    assert_eq!(j.verdict(&after_both), Some(Verdict::NoEffect));
+    assert_eq!(j.verdict(&beside), Some(Verdict::Stands(Level::Admin)));
+    // the other way round the owner's does
+    let (mut m, _, d) = newcomer(trues('M'));
+    let a = m.add('O', 1, &[d], "AX");
+    let pa = m.op('O', 1, &[a], admin('A', trues('A')));
+    let by_admin = m.op('A', 1, &[pa], admin('M', [[1; 32], [2; 32]]));
+    let false_act = m.forged('M', 1, 1, &[by_admin], remove('X', &[]));
+    assert_eq!(m.log().judge(&App::default()).verdict(&false_act), Some(Verdict::Stands(Level::Admin)));
+    m.op('O', 1, &[pa], admin('M', trues('M')));
+    assert_eq!(m.log().judge(&App::default()).verdict(&false_act), Some(Verdict::Void(Reason::KeyReplaced)));
+}
+
+/// "What was before X was last out counts no longer", for an owner of before and for somebody who
+/// was added three times.
+#[test]
+fn after_a_removal_only_the_last_join_key_counts() {
+    let (mut m, _, d) = newcomer(trues('M'));
+    let t = m.op('O', 1, &[d], Body::TransferOwner { to: id('M'), keys: vec![(dev('M', 1), trues('M')[0])] });
+    let mut tip = m.op('M', 1, &[t], Body::Accept { offer: t });
+    for n in [1, 2] {
+        // the owner removes O and adds them again, each time with another key for O's device
+        let r = m.op('M', 1, &[tip], remove('O', &[]));
+        let join_key = [0x40 + n; 32];
+        let a = m.op('M', 1, &[r], Body::Add { people: vec![Added { account: id('O'), join_key }] });
+        tip = m.forged('O', 1, n, &[a], Body::Devices { keys: vec![(dev('O', 1), [n; 32])], revoked: vec![], join_key: Some(join_key) });
+        let old = if n == 1 { m.add('O', 1, &[tip], "Y") } else { m.forged('O', 1, 1, &[tip], add([id('Y')])) };
+        let new = m.forged('O', 1, n, &[tip], add([id('Z')]));
+        let log = m.log();
+        let j = log.judge(&App::default());
+        assert_eq!(j.verdict(&old), Some(Verdict::NoEffect), "{n}");
+        assert_eq!(j.verdict(&new), Some(Verdict::Stands(Level::Member)), "{n}");
+    }
+}
+
+/// O has given the group to M. A second offer to M, dated back and with made-up keys, is taken by
+/// O in M's name: that `Accept` starts nothing.
+#[test]
+fn a_second_offer_with_other_keys_is_no_start() {
+    let (mut m, _, d) = newcomer(trues('M'));
+    let x = m.add('O', 1, &[d], "X");
+    let offer = |k: KeyHash| Body::TransferOwner { to: id('M'), keys: vec![(dev('M', 1), k)] };
+    let t = m.op('O', 1, &[x], offer(trues('M')[0]));
+    m.op('M', 1, &[t], Body::Accept { offer: t });
+    let t2 = m.op('O', 1, &[x], offer([1; 32]));
+    let a2 = m.forged('M', 1, 1, &[t2], Body::Accept { offer: t2 });
+    // M's own app has seen the false one only: M is no owner there
+    let r = m.op('M', 1, &[a2], remove('X', &[]));
+    let log = m.log();
+    let j = log.judge(&App::default());
+    assert_eq!(j.state().owners, [id('O'), id('M')]);
+    assert_eq!(j.reign(&r), Some(0));
+    assert_eq!(j.verdict(&r), Some(Verdict::NoRight));
 }
 
 // ---- transfers ----
@@ -379,7 +549,7 @@ fn a_group_that_goes_to_and_fro_keeps_its_owner_and_its_verdicts() {
     let mut late = None;
     for turn in 0..9 {
         let (from, to) = if turn % 2 == 0 { ('O', 'D') } else { ('D', 'O') };
-        let t = m.op(from, 1, &[tip], Body::TransferOwner { to: id(to) });
+        let t = m.op(from, 1, &[tip], Body::TransferOwner { to: id(to), keys: vec![] });
         let l = *late.get_or_insert_with(|| m.op('O', 2, &[tip], remove('X', &[])));
         tip = m.op(to, 1, &[t], Body::Accept { offer: t });
         tip = m.op(to, 1, &[tip, l], Body::SetTimer { timer_s: 60 + turn });
@@ -462,7 +632,7 @@ fn what_cannot_be_in_a_log() {
     let (mut m, c) = Made::new(Who::All, Who::Admins);
     let a = m.add('O', 1, &[c], "M");
     let mut log = m.log();
-    let op = |parents: &[OpHash], body| Op { hash: [9; 32], account: id('O'), device: dev('O', 1), parents: parents.to_vec(), body };
+    let op = |parents: &[OpHash], body| Op { hash: [9; 32], account: id('O'), device: dev('O', 1), key: [1; 32], parents: parents.to_vec(), body };
     assert_eq!(log.insert(op(&[], leave(&[])), 1), Err(Refused::Parents));
     assert_eq!(log.insert(op(&[a, a], leave(&[])), 1), Err(Refused::Parents));
     let nine: Vec<OpHash> = (0..9).map(|i| [i; 32]).collect();
@@ -482,7 +652,7 @@ fn a_flood_of_operations_that_wait_pushes_out_its_own() {
     let op = |n: u32, by: char| {
         let mut hash = [7; 32];
         hash[..4].copy_from_slice(&n.to_be_bytes());
-        Op { hash, account: id(by), device: dev(by, 1), parents: vec![[n as u8 | 1; 32]], body: leave(&[]) }
+        Op { hash, account: id(by), device: dev(by, 1), key: [1; 32], parents: vec![[n as u8 | 1; 32]], body: leave(&[]) }
     };
     log.insert(op(0, 'H'), 5000).unwrap();
     for n in 1..2000 {
@@ -523,21 +693,21 @@ fn wild(g: &mut Dice, n: usize) -> Made {
         let (by, d) = (g.of(&['O', 'O', 'O', 'A', 'A', 'B', 'D']), 1 + g.below(2) as u8);
         let x = g.of(&['O', 'A', 'B', 'D', 'E']);
         let (body, by) = match g.below(16) {
-            0..3 => (Body::Add { accounts: vec![id(x)] }, by),
+            0..3 => (add([id(x)]), by),
             3 | 4 => (remove(x, &[]), by),
             5 | 6 => (promote(x), by),
             7 => (demote(x, &[]), by),
             8 => (mute(x, &[]), by),
             9 => (unmute(x, &[]), by),
             10 => (leave(&[]), by),
-            11 => (Body::Devices { revoked: vec![dev(by, 3 - d)] }, by),
+            11 => (revoke(dev(by, 3 - d)), by),
             12 => (Body::SetPolicy { write: Some(g.of(&[Who::All, Who::Admins])), add: Some(g.of(&[Who::All, Who::Admins])), cutoffs: cut(&[]) }, by),
             13 | 14 if !offers.is_empty() => {
                 let (t, to) = g.of(&offers);
                 parents.insert(t);
                 (Body::Accept { offer: t }, to)
             }
-            _ => (Body::TransferOwner { to: id(x) }, by),
+            _ => (Body::TransferOwner { to: id(x), keys: vec![] }, by),
         };
         let offer = matches!(body, Body::TransferOwner { .. });
         let h = m.op(by, d, &parents.into_iter().collect::<Vec<_>>(), body);
@@ -585,14 +755,16 @@ fn what_holds_in_any_history() {
         assert_eq!(s.people[s.owners.last().unwrap()].role, Role::Owner);
         assert_eq!(s.owners.len(), j.first_accepts().len() + 1);
 
-        // operations whose keys nobody knows are as if they weren't there, but that they were seen
+        // operations by a key that isn't their device's are as if they weren't there, but that they were seen
         let gone: BTreeSet<OpHash> = m.ops[1..].iter().filter(|_| g.below(5) == 0).map(|o| o.hash).collect();
-        let keys = Unknown(gone.iter().map(|h| (*h, None)).collect());
+        let mut other = Made { ops: m.ops.clone() };
+        other.ops.iter_mut().filter(|o| gone.contains(&o.hash)).for_each(|o| o.key = [0; 32]);
+        let other = other.log();
         let rest = without(&m, &gone);
         if rest.ops.iter().all(|o| o.parents.len() <= 8) {
             let mut small = rest.log();
-            small.take_over(log.judge(&keys).first_accepts());
-            let (a, b) = (log.judge(&keys), small.judge(&AllKnown));
+            small.take_over(other.judge(&AllKnown).first_accepts(), vec![]);
+            let (a, b) = (other.judge(&AllKnown), small.judge(&AllKnown));
             // depths differ, and with them only the ties that go by depth: none here
             assert_eq!(a.state(), b.state());
             for op in &rest.ops {
@@ -616,7 +788,7 @@ fn what_holds_in_any_history() {
                 if j.verdict(&o.hash) == Some(Verdict::Stands(Level::Owner))
                     && j.reign(&o.hash) == Some(k)
                     && !s.people.contains_key(account)
-                    && !m.ops.iter().any(|q| log.has_seen(&q.hash, &o.hash) && (q.account == *account || matches!(&q.body, Body::Add { accounts } if accounts.contains(account)) || matches!(&q.body, Body::Promote { account: a } if a == account))) =>
+                    && !m.ops.iter().any(|q| log.has_seen(&q.hash, &o.hash) && (q.account == *account || matches!(&q.body, Body::Add { people } if people.iter().any(|p| p.account == *account)) || matches!(&q.body, Body::Promote { account: a, .. } if a == account))) =>
             {
                 Some((o.hash, *account))
             }
@@ -627,13 +799,13 @@ fn what_holds_in_any_history() {
             let by = who[0] as char;
             let x = g.of(&['O', 'A', 'B', 'D', 'E', 'Z']);
             let body = match g.below(7) {
-                0 => Body::Add { accounts: vec![id(x)] },
+                0 => add([id(x)]),
                 1 => remove(x, &[]),
                 2 => promote(x),
                 3 => mute(x, &[]),
                 4 => leave(&[]),
-                5 => Body::Devices { revoked: vec![dev(by, 1)] },
-                _ => Body::TransferOwner { to: id(x) },
+                5 => revoke(dev(by, 1)),
+                _ => Body::TransferOwner { to: id(x), keys: vec![] },
             };
             let mut more = Made { ops: m.ops.clone() };
             more.op(by, 2, &[g.of(&before)], body);
@@ -670,10 +842,10 @@ fn how_long_it_takes() {
     let (mut m, c) = Made::new(Who::All, Who::All);
     let mut tip = c;
     for i in 0..16 {
-        tip = m.op('O', 1, &[tip], Body::Add { accounts: (0..16).map(|k| who(i * 16 + k)).take(if i == 15 { 9 } else { 16 }).collect() });
+        tip = m.op('O', 1, &[tip], add((0..16).map(|k| who(i * 16 + k)).take(if i == 15 { 9 } else { 16 })));
     }
     for i in 0..10 {
-        tip = m.op('O', 1, &[tip], Body::Promote { account: who(i) });
+        tip = m.op('O', 1, &[tip], Body::Promote { account: who(i), keys: vec![] });
     }
     let by = |m: &mut Made, a: usize, parents: &[OpHash], body: Body| {
         let h = m.op('O', 1, parents, body);
@@ -689,7 +861,7 @@ fn how_long_it_takes() {
             for _ in 0..1 + g.below(19) {
                 let x = who(10 + g.below(300));
                 let body = match g.below(6) {
-                    0 | 1 => Body::Add { accounts: vec![x] },
+                    0 | 1 => add([x]),
                     2 => Body::Remove { account: x, cutoffs: cut(&[]) },
                     3 => Body::Mute { account: x, cutoffs: cut(&[]) },
                     4 => Body::Unmute { account: x, cutoffs: cut(&[]) },
@@ -731,16 +903,43 @@ fn how_long_it_takes() {
     time("the same in 8 branches that meet and part", &m);
     let (mut m, mut tip) = start();
     for i in 0..n {
-        tip = m.op('M', 1, &[tip], Body::Add { accounts: (0..16).map(|k| who(i * 16 + k)).collect() });
+        tip = m.op('M', 1, &[tip], add((0..16).map(|k| who(i * 16 + k))));
     }
     time("a member adds 16 strangers each time, in a row", &m);
     let (mut m, mut tip) = start();
     for i in 0..n {
-        let a = Body::Add { accounts: vec![who(i + 1)] };
+        let a = add([who(i + 1)]);
         tip = m.op('M', 1, &[tip], a);
         if i > 0 {
             m.ops.last_mut().unwrap().account = who(i);
         }
     }
     time("each newcomer adds the next one", &m);
+
+    // with keys from the log alone
+    let keyed = |name: &str, m: &Made| {
+        let log = m.log();
+        let t = std::time::Instant::now();
+        let j = log.judge(&App::default());
+        println!("{name:62} {:6} operations: judged in {:9.1?}, {} in", log.len(), t.elapsed(), j.state().people.len());
+    };
+    let list = |i: usize| -> Vec<(DeviceId, KeyHash)> { vec![(dev('M', 1), trues('M')[0]), (dev('M', 9), key_no(i))] };
+    let devices = |i: usize| Body::Devices { keys: list(i), revoked: vec![], join_key: None };
+    let admin = |i: usize| Body::Promote { account: id('M'), keys: list(i) };
+    let (mut m, _, mut tip) = newcomer(trues('M'));
+    for i in 0..n {
+        tip = m.op('M', 1, &[tip], devices(i));
+    }
+    keyed("a member lists devices again and again, in a row", &m);
+    for apart in [false, true] {
+        let (mut m, _, d) = newcomer(trues('M'));
+        let (mut lists, mut own) = (d, d);
+        for i in 0..n / 4 {
+            lists = m.op('O', 1, &[lists], admin(i));
+            own = if apart { m.op('M', 1, &[d], devices(i)) } else { m.op('M', 1, &[own], devices(i)) };
+            m.op('M', 1, &[lists, own], mute('X', &[]));
+            m.op('M', 1, &[lists, own], leave(&[]));
+        }
+        keyed(if apart { "a new list each time, and the devices all beside each other" } else { "the owner gives an admin a new list each time" }, &m);
+    }
 }

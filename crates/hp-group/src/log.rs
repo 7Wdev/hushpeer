@@ -4,25 +4,26 @@
 //! - [`Log`] holds the operations, parents first, and those that still wait for a parent.
 //! - [`Log::judge`] applies §6.3 to all of them and gives a [`Judged`]: the reigns, the verdict on
 //!   each operation, and the [`State`]. It is a function of the set of operations, of which
-//!   `Accept` came first in each reign, and of the keys that are known; the order in which
-//!   everything else came makes no difference.
+//!   `Accept` came first in each reign, of the order in which the `Devices` came, and of what
+//!   sessions and manifests say of the keys ([`Keys`]). Where nobody lies about keys, the last two
+//!   change nothing.
 //! - [`Judged::hears`] applies the cut-offs of §6.5 to one message.
 //!
-//! Built from the eighth draft, but for its key rule: what it adds to §6.3 for keys (rule 5(f), and
-//! the keys in rules 1, 5(a), 5(b) and 6(c)) isn't here yet. Until the reference has tried it, the caller
-//! says for each operation whether its key is known, and at which level.
+//! Built from the tenth draft, the fifth of the layouts, §4.3 (whose key an operation needs), and the
+//! four sentences of 8221547670 on issue #1; the third of them (rule 5(b)) in another form.
 //!
-//! **Not here:** signatures (the caller drops an operation whose signature doesn't hold), whose key
-//! signed an operation (the caller's [`Keys`]), the tags of the layouts' §4.4, and `RotateSecret`,
-//! which §6.3 doesn't judge.
+//! **Not here:** hashes and signatures (the caller drops an operation whose hash or signature isn't
+//! right), the tags of the layouts' §4.4, and `RotateSecret`, which §6.3 doesn't judge.
 
 mod cut;
 mod graph;
+mod keys;
 mod mask;
 mod op;
 mod rules;
 
 pub use cut::{Cutoffs, Hearing};
 pub use graph::{Inserted, Log, Refused, WAITING_BYTES_MAX, WAITING_MAX};
-pub use op::{AccountId, Body, DeviceId, Op, OpHash, Role, Who};
-pub use rules::{AllKnown, Judged, Keys, Level, Person, Reason, State, Verdict};
+pub use keys::Keys;
+pub use op::{AccountId, Added, Body, DeviceId, DeviceKeys, KeyHash, Op, OpHash, Role, Who};
+pub use rules::{Judged, Level, Person, Reason, State, Verdict};

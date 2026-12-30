@@ -10,8 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use hp_wire::consts::GROUP_MAX_MEMBERS;
 
 use super::graph::Log;
+use super::keys::{Follows, Keys, List, Whose};
 use super::mask::Mask;
-use super::op::{AccountId, Body, Op, OpHash, Role, Who};
+use super::op::{AccountId, Body, DeviceId, KeyHash, OpHash, Role, Who};
 
 /// With what right an operation was made (rule 3).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -22,26 +23,6 @@ pub enum Level {
     Admin,
     /// 3
     Member,
-}
-
-/// Whose key signed an operation (layouts §4.3).
-pub trait Keys {
-    /// Whether the key that signed `op` is known to be its author's, for an operation of this
-    /// level. A key may be good for what a member does and not for what an admin or an owner does.
-    ///
-    /// Asked with [`Level::Owner`] for `TransferOwner` and `Accept`, with [`Level::Member`] for
-    /// `Devices` and `Leave`, and otherwise with the level that rule 3 gives. Never asked for
-    /// `Create`, whose key is right by definition.
-    fn known(&self, op: &Op, level: Level) -> bool;
-}
-
-/// Every key is known, as if there were a session with every device.
-pub struct AllKnown;
-
-impl Keys for AllKnown {
-    fn known(&self, _: &Op, _: Level) -> bool {
-        true
-    }
 }
 
 /// What became of an operation.
@@ -56,8 +37,10 @@ pub enum Verdict {
     NoRight,
     /// Rule 5.
     Void(Reason),
-    /// Nobody can tell yet whose key signed it. It's in the log, and has no effect.
-    KeyUnknown,
+    /// Its key isn't among those that count for it (layouts §4.3), or it's a `Devices` whose
+    /// manifest isn't here, or a `Devices` or `Leave` by a revoked device. It's in the log, and has
+    /// no effect, unless a session or a manifest changes that later.
+    NoEffect,
     /// `RotateSecret`: §4 says which counts.
     NotJudged,
 }
@@ -75,6 +58,9 @@ pub enum Reason {
     ActedAgainst,
     /// (e) Members may no longer add, decided at the same moment.
     AddingClosed,
+    /// (f) The owner has said, at the same moment, whose keys its author's are, and its key isn't
+    /// one of them.
+    KeyReplaced,
 }
 
 /// Somebody who is in the group.
@@ -110,6 +96,8 @@ struct Reign {
     starts: Vec<usize>,
     /// The one that came first.
     first: usize,
+    /// The keys that count for its owner: those in the offer that `first` took.
+    list: List,
     /// The offers that ended it; empty while it lasts.
     ending: Vec<usize>,
 }
@@ -123,10 +111,14 @@ struct About {
     adds: Mask,
     promotions: Mask,
     demotions: Mask,
+    /// The `SetRole`s that list keys.
+    lists: Mask,
     removes: Mask,
     leaves: Mask,
     mutes: Mask,
     unmutes: Mask,
+    /// For each `Leave` the promotions beside it from whose keys its own doesn't follow.
+    outdone: Vec<(usize, Mask)>,
     // filled as the work goes on
     stand: Mask,
     level1: Mask,
@@ -165,10 +157,16 @@ pub struct Judged<'a> {
     gives: BTreeSet<(Level, u32, OpHash, usize)>,
     cap: usize,
     state: State,
+    /// For each account that is in, the keys that count for what it writes now.
+    keys: BTreeMap<AccountId, Vec<(DeviceId, KeyHash)>>,
+    /// The devices that are revoked by a `Devices` that counts now.
+    pub(super) revoked: BTreeSet<(usize, DeviceId)>,
 }
 
 impl Log {
-    /// Applies the rules to everything in the log.
+    /// Applies the rules to everything in the log. It starts anew each time, and a log made to be
+    /// slow takes seconds on a phone. So call it once for all the operations that came together,
+    /// and not on a thread that something else waits for.
     pub fn judge(&self, keys: &impl Keys) -> Judged<'_> {
         self.judge_with_room(keys, GROUP_MAX_MEMBERS as usize)
     }
@@ -200,14 +198,18 @@ impl Log {
                 description: create,
                 picture: None,
             },
+            keys: BTreeMap::new(),
+            revoked: BTreeSet::new(),
         };
-        j.always(keys);
-        j.find_reigns();
-        j.sort_by_person();
-        j.level_one(keys);
-        j.level_two(keys);
-        j.level_three(keys);
+        let whose = Whose::new(self, keys);
+        j.find_reigns(&whose);
+        j.sort_by_person(&whose);
+        j.level_one(&whose);
+        j.level_two(&whose);
+        j.level_three(&whose);
+        j.always(&whose);
         j.sum_up();
+        j.keys_now(&whose);
         j
     }
 }
@@ -227,6 +229,13 @@ impl<'a> Judged<'a> {
         self.reigns[1..].iter().map(|r| self.log.nodes[r.first].op.hash).collect()
     }
 
+    /// The keys that count for an operation that somebody writes now, ascending by device, without
+    /// revoked devices; `keys` in the layouts' `S`. A device is there twice only if two promotions
+    /// beside each other name two keys for it. Empty for whoever isn't in.
+    pub fn keys_of(&self, account: &AccountId) -> &[(DeviceId, KeyHash)] {
+        self.keys.get(account).map_or(&[], Vec::as_slice)
+    }
+
     /// The number of the reign that an operation belongs to, from 0.
     pub fn reign(&self, op: &OpHash) -> Option<usize> {
         self.log.number(op).map(|o| self.reign_of[o])
@@ -238,67 +247,138 @@ impl<'a> Judged<'a> {
 
     // ---- rule 2 ----
 
-    fn always(&mut self, keys: &impl Keys) {
+    /// The verdict on what always stands, which hangs on its key alone.
+    fn always(&mut self, whose: &Whose<'_, impl Keys>) {
         for (o, node) in self.log.nodes.iter().enumerate() {
-            let level = match node.op.body {
-                Body::Create { .. } => None,
-                Body::TransferOwner { .. } | Body::Accept { .. } => Some(Level::Owner),
-                Body::Devices { .. } | Body::Leave { .. } => Some(Level::Member),
+            let x = node.author;
+            let list = match &node.op.body {
                 Body::RotateSecret => {
                     self.verdicts[o] = Verdict::NotJudged;
                     continue;
                 }
-                _ => continue,
+                body if !body.always() => continue,
+                Body::Accept { offer } => match self.log.number(offer).map(|t| self.body(t)) {
+                    Some(Body::TransferOwner { keys, .. }) => List::of(keys),
+                    _ => List::default(),
+                },
+                _ => self.list_for(x, Some(o), self.reign_of[o], whose),
             };
-            self.stands[o] = level.is_none_or(|l| keys.known(&node.op, l));
-            self.verdicts[o] = if self.stands[o] { Verdict::Always } else { Verdict::KeyUnknown };
+            let follows = whose.follows(x, &list);
+            self.stands[o] = o == 0
+                || match node.op.body {
+                    Body::Devices { .. } => whose.counts(&follows, o),
+                    Body::Leave { .. } => self.counts_as_leave(o, &follows, whose),
+                    _ => whose.signed(&follows, x, o),
+                };
+            self.verdicts[o] = if self.stands[o] { Verdict::Always } else { Verdict::NoEffect };
+        }
+    }
+
+    // ---- whose key counts (layouts §4.3) ----
+
+    /// The list that counts for an operation by `x` that has seen what `by` has (or everything), in
+    /// reign `k`. It takes what stands so far. So while levels 1 and 2 are settled, an `Add` by a
+    /// member gives nobody a key: otherwise a `Leave` whose key hangs on one could decide who is
+    /// an admin, and the admin about that `Add`.
+    fn list_for(&self, x: usize, by: Option<usize>, k: usize, whose: &Whose<'_, impl Keys>) -> List {
+        if self.reigns[k].owner == x {
+            return self.reigns[k].list.clone();
+        }
+        let a = &self.about[x];
+        let end = self.reign_before(x, k);
+        let unseen = |p: usize| by.is_some_and(|o| !self.log.sees(o, a.ops[p]));
+        let mut adds = a.stand.and(&a.adds);
+        adds.drop_if(unseen);
+        // What was before `x` was last out counts no longer, once somebody has added them again.
+        let mut outs = if adds.is_empty() { Mask::default() } else { self.remaining(x, by, k).and(&a.removes.or(&a.leaves)) };
+        outs.drop_if(|p| !a.after[p].meets(&adds));
+        let over = |p: usize| !outs.is_empty() && a.after[p].meets(&outs);
+
+        let mut lists = a.stand.and(&a.lists);
+        lists.drop_if(|p| unseen(p) || end.is_some_and(|j| !self.sees_start(a.ops[p], j + 1)) || over(p));
+        let last: Vec<usize> = lists.iter().filter(|&p| !a.after[p].meets(&lists)).collect();
+        if !last.is_empty() {
+            let by_owner = last.iter().any(|&p| a.level1.has(p));
+            let those = last.iter().filter(|&&p| !by_owner || a.level1.has(p));
+            return List::of(those.flat_map(|&p| self.body(a.ops[p]).role_keys()));
+        }
+        if let (Some(j), true) = (end, outs.is_empty()) {
+            return self.reigns[j].list.clone();
+        }
+        adds.drop_if(|p| over(p) || (!outs.is_empty() && !a.before[p].meets(&outs)));
+        whose.list_of_newcomer(x, adds.iter().map(|p| a.ops[p]))
+    }
+
+    /// The keys that count now, and the devices that are revoked.
+    fn keys_now(&mut self, whose: &Whose<'_, impl Keys>) {
+        let k = self.reigns.len() - 1;
+        for x in 0..self.log.accounts.len() {
+            let id = self.log.accounts[x];
+            let gone: Vec<DeviceId> = self.log.revokes.range((x, [0; 16])..=(x, [255; 16])).map(|((_, d), _)| *d).collect();
+            let is_in = self.state.people.contains_key(&id);
+            if !is_in && gone.is_empty() {
+                continue;
+            }
+            let follows = whose.follows(x, &self.list_for(x, None, k, whose));
+            for d in gone {
+                if whose.revoked(&follows, x, &d, |_| true) {
+                    self.revoked.insert((x, d));
+                }
+            }
+            if is_in {
+                self.keys.insert(id, whose.now(&follows, x));
+            }
         }
     }
 
     // ---- rule 1 ----
 
-    /// Whether an operation has seen a `Devices` that revokes its own device.
-    fn knew_it_was_revoked(&self, o: usize) -> bool {
-        self.revocations(o).iter().any(|&d| self.stands[d] && self.log.sees(o, d))
-    }
-
-    /// The `Devices` of the author's account that revoke the author's device.
-    fn revocations(&self, o: usize) -> &'a [usize] {
+    /// Whether an offer or `Accept` is by a key that follows from this list, and hasn't seen its own
+    /// device revoked.
+    fn good(&self, o: usize, list: &List, whose: &Whose<'_, impl Keys>) -> bool {
         let node = &self.log.nodes[o];
-        self.log.revokes.get(&(node.author, node.op.device)).map_or(&[], Vec::as_slice)
+        let f = whose.follows(node.author, list);
+        whose.signed(&f, node.author, o) && !whose.revoked(&f, node.author, &node.op.device, |d| self.log.sees(o, d))
     }
 
-    fn find_reigns(&mut self) {
+    fn find_reigns(&mut self, whose: &Whose<'_, impl Keys>) {
         // (the `Accept`, its offer), of those that can be good for any reign
         let mut accepts: Vec<(usize, usize)> = Vec::new();
-        for a in self.log.accepts() {
+        for a in self.log.came(|b| matches!(b, Body::Accept { .. })) {
             let Body::Accept { offer } = self.body(a) else { continue };
             let Some(t) = self.log.number(offer) else { continue };
-            let Body::TransferOwner { to } = self.body(t) else { continue };
-            if self.stands[a]
-                && self.stands[t]
-                && *to == self.log.nodes[a].op.account
-                && self.log.sees(a, t)
-                && !self.knew_it_was_revoked(t)
-                && !self.knew_it_was_revoked(a)
-            {
+            let Body::TransferOwner { to, keys } = self.body(t) else { continue };
+            if *to == self.log.nodes[a].op.account && self.log.sees(a, t) && self.good(a, &List::of(keys), whose) {
                 accepts.push((a, t));
             }
         }
-        self.reigns.push(Reign { owner: self.log.nodes[0].author, starts: Vec::new(), first: 0, ending: Vec::new() });
+        let founder = &self.log.nodes[0];
+        self.reigns.push(Reign {
+            owner: founder.author,
+            starts: Vec::new(),
+            first: 0,
+            list: List::of([&(founder.op.device, founder.op.key)]),
+            ending: Vec::new(),
+        });
         // Each turn takes an `Accept` that came later than the one before it: the first good one
         // of a reign has seen a start of that reign, and no reign that follows has an earlier one.
         while self.reigns.len() <= accepts.len() {
             let i = self.reigns.len() - 1;
             let owner = self.reigns[i].owner;
-            let good: Vec<(usize, usize)> =
-                accepts.iter().copied().filter(|&(_, t)| self.log.nodes[t].author == owner && self.sees_start(t, i)).collect();
+            let good = |&&(_, t): &&(usize, usize)| {
+                self.log.nodes[t].author == owner && self.sees_start(t, i) && self.good(t, &self.reigns[i].list, whose)
+            };
+            let good: Vec<(usize, usize)> = accepts.iter().filter(good).copied().collect();
             let Some(&(first, offer)) = good.first() else { break };
             let next = self.log.nodes[first].author;
+            let Body::TransferOwner { keys, .. } = self.body(offer) else { break };
+            let list = List::of(keys);
             // whoever takes an offer to themself starts a reign with that one offer alone
-            let ours = |&(a, t): &(usize, usize)| self.log.nodes[a].author == next && (next != owner || t == offer);
-            let starts = good.iter().filter(|g| ours(g)).map(|&(a, _)| a).collect();
-            self.reigns.push(Reign { owner: next, starts, first, ending: Vec::new() });
+            let ours = |&&(a, t): &&(usize, usize)| {
+                self.log.nodes[a].author == next && if next == owner { t == offer } else { self.good(a, &list, whose) }
+            };
+            let starts = good.iter().filter(ours).map(|&(a, _)| a).collect();
+            self.reigns.push(Reign { owner: next, starts, first, list, ending: Vec::new() });
         }
         // Of a reign that has ended only those starts are left that one of its ending offers has
         // seen, and its ending offers are those of the starts of the next one *that are left*. So
@@ -326,13 +406,13 @@ impl<'a> Judged<'a> {
 
     // ---- rule 6 ----
 
-    fn sort_by_person(&mut self) {
-        for all in &self.log.about {
+    fn sort_by_person(&mut self, whose: &Whose<'_, impl Keys>) {
+        for (x, all) in self.log.about.iter().enumerate() {
             // rule 2: a `Leave` by the owner of its reign has no effect anywhere
             let ops: Vec<usize> = all
                 .iter()
                 .copied()
-                .filter(|&o| !matches!(self.body(o), Body::Leave { .. }) || (self.stands[o] && !self.by_owner(o)))
+                .filter(|&o| !matches!(self.body(o), Body::Leave { .. }) || !self.by_owner(o))
                 .collect();
             let m = ops.len();
             let new = || Mask::new(m);
@@ -342,10 +422,12 @@ impl<'a> Judged<'a> {
                 adds: new(),
                 promotions: new(),
                 demotions: new(),
+                lists: new(),
                 removes: new(),
                 leaves: new(),
                 mutes: new(),
                 unmutes: new(),
+                outdone: Vec::new(),
                 stand: new(),
                 level1: new(),
                 level2: new(),
@@ -365,12 +447,23 @@ impl<'a> Judged<'a> {
                     Body::Remove { .. } => a.removes.set(p),
                     Body::Mute { .. } => a.mutes.set(p),
                     Body::Unmute { .. } => a.unmutes.set(p),
-                    // rule 2: it stands; one whose key isn't known was left out above
-                    Body::Leave { .. } => {
-                        a.leaves.set(p);
-                        a.stand.set(p);
-                    }
+                    Body::Leave { .. } => a.leaves.set(p),
                     _ => {}
+                }
+                if !self.body(a.ops[p]).role_keys().is_empty() {
+                    a.lists.set(p);
+                }
+            }
+            for l in a.leaves.iter() {
+                let mut all = a.promotions.clone();
+                all.drop_if(|q| {
+                    a.after[l].has(q) || a.before[l].has(q) || {
+                        let list = List::of(self.body(a.ops[q]).role_keys());
+                        whose.signed(&whose.follows(x, &list), x, a.ops[l])
+                    }
+                });
+                if !all.is_empty() {
+                    a.outdone.push((l, all));
                 }
             }
             self.about.push(a);
@@ -402,6 +495,11 @@ impl<'a> Judged<'a> {
             set.drop_if(|p| {
                 a.level2.has(p) && (a.removes.has(p) || a.mutes.has(p)) && a.beside_any(p, &promotions)
             });
+            for (l, by) in &a.outdone {
+                if by.meets(&promotions) {
+                    set.drop_if(|p| p == *l);
+                }
+            }
         }
         set
     }
@@ -470,34 +568,41 @@ impl<'a> Judged<'a> {
 
     // ---- rules 3 to 5 ----
 
-    fn level_one(&mut self, keys: &impl Keys) {
+    fn level_one(&mut self, whose: &Whose<'_, impl Keys>) {
         for o in 0..self.log.nodes.len() {
             if !self.asks_for_right(o) || !self.by_owner(o) {
                 continue;
             }
             self.levels[o] = Some(Level::Owner);
-            let verdict = self.decide(o, Level::Owner, keys);
+            let verdict = self.decide(o, Level::Owner, whose);
             self.settle(o, verdict);
         }
     }
 
-    fn level_two(&mut self, keys: &impl Keys) {
+    fn level_two(&mut self, whose: &Whose<'_, impl Keys>) {
         for o in 0..self.log.nodes.len() {
+            if matches!(self.body(o), Body::Leave { .. }) {
+                self.settle_leave(o, whose);
+            }
             if !self.asks_for_right(o) || self.levels[o].is_some() {
                 continue;
             }
             let author = self.log.nodes[o].author;
             if self.person(author, Some(o), self.reign_of[o]).is_some_and(|f| f.role == Role::Admin) {
                 self.levels[o] = Some(Level::Admin);
-                let verdict = self.decide(o, Level::Admin, keys);
+                let verdict = self.decide(o, Level::Admin, whose);
                 self.settle(o, verdict);
             }
         }
     }
 
-    fn level_three(&mut self, keys: &impl Keys) {
+    fn level_three(&mut self, whose: &Whose<'_, impl Keys>) {
         self.settings.sort_unstable(); // level 1's and level 2's; a member's `Add` is none
         for o in 0..self.log.nodes.len() {
+            // once more, since a member's `Add` can say now whose key it is
+            if matches!(self.body(o), Body::Leave { .. }) {
+                self.settle_leave(o, whose);
+            }
             // of what a member does only an `Add` can stand, so nothing else needs an answer
             if self.levels[o].is_some() || !matches!(self.body(o), Body::Add { .. }) {
                 continue;
@@ -508,8 +613,28 @@ impl<'a> Judged<'a> {
                 continue;
             }
             self.levels[o] = Some(Level::Member);
-            let verdict = self.decide(o, Level::Member, keys);
+            let verdict = self.decide(o, Level::Member, whose);
             self.settle(o, verdict);
+        }
+    }
+
+    /// Whether a `Leave` is by a key that follows from this list, and its device wasn't revoked by
+    /// a `Devices` that counts and hasn't seen it.
+    fn counts_as_leave(&self, l: usize, follows: &Follows, whose: &Whose<'_, impl Keys>) -> bool {
+        let node = &self.log.nodes[l];
+        whose.signed(follows, node.author, l) && !whose.revoked(follows, node.author, &node.op.device, |d| !self.log.sees(d, l))
+    }
+
+    /// A `Leave` always stands if it counts by its own list, by what stands so far of what it has
+    /// seen.
+    fn settle_leave(&mut self, o: usize, whose: &Whose<'_, impl Keys>) {
+        let x = self.log.nodes[o].author;
+        let Ok(p) = self.about[x].ops.binary_search(&o) else { return };
+        let list = self.list_for(x, Some(o), self.reign_of[o], whose);
+        if self.counts_as_leave(o, &whose.follows(x, &list), whose) {
+            self.about[x].stand.set(p);
+        } else {
+            self.about[x].stand.drop_if(|q| q == p);
         }
     }
 
@@ -517,28 +642,30 @@ impl<'a> Judged<'a> {
         !self.body(o).always() && !matches!(self.body(o), Body::RotateSecret)
     }
 
-    fn decide(&self, o: usize, level: Level, keys: &impl Keys) -> Verdict {
-        if !keys.known(&self.log.nodes[o].op, level) {
-            Verdict::KeyUnknown
+    fn decide(&self, o: usize, level: Level, whose: &Whose<'_, impl Keys>) -> Verdict {
+        let x = self.log.nodes[o].author;
+        let follows = whose.follows(x, &self.list_for(x, Some(o), self.reign_of[o], whose));
+        if !whose.signed(&follows, x, o) {
+            Verdict::NoEffect
         } else if !self.right(o, level) {
             Verdict::NoRight
         } else {
-            self.void(o, level).map_or(Verdict::Stands(level), Verdict::Void)
+            self.void(o, level, &follows, whose).map_or(Verdict::Stands(level), Verdict::Void)
         }
     }
 
     /// Rule 4.
     fn right(&self, o: usize, level: Level) -> bool {
         let node = &self.log.nodes[o];
-        let targets = node.op.body.targets();
-        if targets.contains(&node.op.account) {
+        let mut targets = node.op.body.targets();
+        if node.op.body.targets().any(|t| *t == node.op.account) {
             return false;
         }
         match level {
             Level::Owner => true,
             Level::Admin => match node.op.body {
                 Body::Add { .. } | Body::SetPolicy { .. } | Body::SetProfile { .. } | Body::SetTimer { .. } => true,
-                Body::Promote { .. } | Body::Remove { .. } | Body::Mute { .. } | Body::Unmute { .. } => targets.iter().all(|t| {
+                Body::Promote { .. } | Body::Remove { .. } | Body::Mute { .. } | Body::Unmute { .. } => targets.all(|t| {
                     let x = self.log.account_numbers.get(t);
                     x.and_then(|&x| self.person(x, Some(o), self.reign_of[o])).is_none_or(|f| f.role < Role::Admin)
                 }),
@@ -548,11 +675,13 @@ impl<'a> Judged<'a> {
         }
     }
 
-    /// Rule 5.
-    fn void(&self, o: usize, level: Level) -> Option<Reason> {
+    /// Rule 5. `follows` is what follows from the list that counts for `o`: in (a) and (b) a `Devices`
+    /// or `Leave` counts by that list too, but by what it has seen itself.
+    fn void(&self, o: usize, level: Level, follows: &Follows, whose: &Whose<'_, impl Keys>) -> Option<Reason> {
         let author = self.log.nodes[o].author;
         let ending = &self.reigns[self.reign_of[o]].ending;
-        if self.revocations(o).iter().any(|&d| self.stands[d] && !self.log.sees(d, o) && !self.settled(o, level, d)) {
+        let mut revocations = whose.revocations(follows, author, &self.log.nodes[o].op.device);
+        if revocations.any(|d| !self.log.sees(d, o) && !self.settled(o, level, d)) {
             return Some(Reason::Revoked);
         }
         if level == Level::Owner {
@@ -561,7 +690,10 @@ impl<'a> Judged<'a> {
         }
         if self.body(o).gives() {
             let a = &self.about[author];
-            if a.leaves.iter().map(|p| a.ops[p]).any(|l| self.log.beside(l, o) && !self.settled(o, level, l)) {
+            // Not by whether the `Leave` has an effect itself: that can hang on a promotion of the
+            // same level, which hangs on another `Leave`, and so on back to `o`.
+            let left = |l: usize| self.log.beside(l, o) && self.counts_as_leave(l, follows, whose) && !self.settled(o, level, l);
+            if a.leaves.iter().any(|p| left(a.ops[p])) {
                 return Some(Reason::Left);
             }
         }
@@ -569,7 +701,22 @@ impl<'a> Judged<'a> {
             return Some(Reason::ActedAgainst);
         }
         let closes = |&&p: &&usize| named_add(self.body(p)) == Some(Who::Admins) && self.log.beside(p, o);
-        (level == Level::Member && self.settings.iter().any(|p| closes(&p))).then_some(Reason::AddingClosed)
+        if level == Level::Member && self.settings.iter().any(|p| closes(&p)) {
+            return Some(Reason::AddingClosed);
+        }
+        self.key_replaced(o, author, whose).then_some(Reason::KeyReplaced)
+    }
+
+    /// 5(f)
+    fn key_replaced(&self, o: usize, x: usize, whose: &Whose<'_, impl Keys>) -> bool {
+        let a = &self.about[x];
+        let other = |list: &List| !whose.signed(&whose.follows(x, list), x, o);
+        let mut said = a.stand.and(&a.lists).and(&a.level1);
+        said.drop_if(|p| !self.log.beside(a.ops[p], o));
+        said.iter().any(|p| other(&List::of(self.body(a.ops[p]).role_keys())))
+            || self.reigns.iter().enumerate().skip(1).any(|(i, r)| {
+                r.owner == x && !self.sees_start(o, i) && !r.starts.iter().any(|&s| self.log.sees(s, o)) && other(&r.list)
+            })
     }
 
     /// Whether somebody higher has drawn a line after `o`: has seen it, and not `v`, a `Devices` or
