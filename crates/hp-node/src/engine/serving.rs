@@ -44,6 +44,10 @@ impl Live {
             return None;
         }
         self.pieces.next_ms = now.saturating_add(AGAIN_MS);
+        // what is refused by now goes for good, so nobody's old backup stays here
+        if let Err(e) = self.store.relay().expire_sets(now) {
+            trace(format_args!("backups whose time is over: {e:?}"));
+        }
         let held = match self.store.relay().recovery_tags(now) {
             Ok(v) => v,
             Err(e) => {
