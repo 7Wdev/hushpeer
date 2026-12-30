@@ -360,13 +360,18 @@ pub(crate) fn numbers_known(conn: &Connection) -> Result<BTreeSet<u32>> {
 // ----------------------------------------------------------------------------- making the ops
 
 /// The length of one way in `contact.came`.
-const CAME_LEN: usize = 8 + WAY_LEN;
+const CAME_LEN: usize = 8 + 8 + WAY_LEN;
 
 /// `contact` came in here at `now_ms` by `way`, in the transaction that makes it a contact and after its
 /// row. The own other devices hear of it once the account is proven ([`say_ways_in`]): before that the
 /// contact is on this device alone, under an id of its own, and anybody can claim to be anybody.
-pub(crate) fn came_in(tx: &Transaction<'_>, contact: &Acc, way: hp_wire::sync::Way, now_ms: u64) -> Result<()> {
-    let entry = [&now_ms.to_be_bytes()[..], &way.encode()?[..]].concat();
+///
+/// **The op's id is taken now, by `device`, which is this one.** Whoever was here before a word came before it,
+/// and rule 3 of the door goes by the counter too: with an id from when it's said, four people who came
+/// together and are blocked one after the other would shut the door for 60 days (orch, 8237528574).
+pub(crate) fn came_in(tx: &Transaction<'_>, device: Dev, contact: &Acc, way: hp_wire::sync::Way, now_ms: u64) -> Result<()> {
+    let id = syncstore::next_id_in(tx, device)?;
+    let entry = [&now_ms.to_be_bytes()[..], &id.counter.to_be_bytes()[..], &way.encode()?[..]].concat();
     let n = tx.execute("UPDATE contact SET came = CAST(coalesce(came, x'') || ?2 AS BLOB) WHERE account_id = ?1", params![&contact[..], entry])?;
     if n == 0 {
         return Err(IdentityError::InvalidInput("came in without a contact"));
@@ -377,7 +382,7 @@ pub(crate) fn came_in(tx: &Transaction<'_>, contact: &Acc, way: hp_wire::sync::W
 /// [`came_in`] and [`say_ways_in`] in a transaction of their own.
 pub fn came(store: &mut Store, account: &Account, contact: &Acc, way: hp_wire::sync::Way, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
     txn(store, |tx, sealer| {
-        came_in(tx, contact, way, now_ms)?;
+        came_in(tx, account.device.device_id, contact, way, now_ms)?;
         say_ways_in(tx, sealer, rng, account, now_ms).map(|_| ())
     })
 }
@@ -410,21 +415,24 @@ fn ways_of(conn: &Connection, which: &str, arg: Option<&Acc>) -> Result<Vec<(Acc
     rows.into_iter().map(|(a, w)| Ok((arr(&a, "account_id")?, w))).collect()
 }
 
-/// A `Came` of `who` for each entry of `ways`.
+/// A `Came` of `who` for each entry of `ways`, under the id that was taken when it was noted. One that doesn't
+/// stand is left out: two who claimed this account in the same millisecond by the same way have one `Came`.
+/// It's no error, since that would undo the block that it comes with. How many stand.
 fn make_ways(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn CryptoRng, own: &OwnDevices, who: &Acc, ways: &[u8], now_ms: u64) -> Result<usize> {
     let (entries, rest) = ways.as_chunks::<CAME_LEN>();
     if !rest.is_empty() {
         return Err(IdentityError::Corrupt("contact.came"));
     }
+    let mut stand = 0;
     for e in entries {
-        let (at, way) = e.split_at(8);
+        let (at, rest) = e.split_at(8);
+        let (counter, way) = rest.split_at(8);
         let way = hp_wire::sync::Way::decode(&arr(way, "contact.came")?).map_err(|_| IdentityError::Corrupt("contact.came"))?;
-        let body = SyncBody::Came { account_id: *who, at_ms: u64::from_be_bytes(arr(at, "contact.came")?), way };
-        if !syncstore::make_op_in(tx, sealer, rng, None, own, body, now_ms)?.1.stored {
-            return Err(IdentityError::InvalidInput("came in without a contact"));
-        }
+        let id = OpId { counter: u64::from_be_bytes(arr(counter, "contact.came")?), device_id: own.device };
+        let op = SyncOp { id, body: SyncBody::Came { account_id: *who, at_ms: u64::from_be_bytes(arr(at, "contact.came")?), way } };
+        stand += usize::from(syncstore::put_op_in(tx, sealer, rng, own, &op, now_ms)?);
     }
-    Ok(entries.len())
+    Ok(stand)
 }
 
 /// The ways that no `Came` tells yet of an account that is being blocked: its own, and those of whoever

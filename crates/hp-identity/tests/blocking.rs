@@ -553,6 +553,104 @@ fn a_block_of_an_unproven_account_kills_the_key_too() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// orch's attack (issue #1, 8237528574): four come at once by the public copy, each in the name of an account that
+/// is never proven, and V blocks them one after the other. They were all there already, so nobody came back:
+/// the door is shut for two hours, and not for 60 days. As with four who had proven it.
+#[test]
+fn whoever_was_there_before_a_block_came_before_it() {
+    for proven in [true, false] {
+        for by in [0, 1] {
+            let mut o = Own::new("bl-four", 3_410, 2, 4);
+            let (_, way) = o.shares(0, InviteKeyKind::Public);
+            o.all_hear();
+            for who in 0..4 {
+                if proven {
+                    o.comes(0, who, Some(way));
+                } else {
+                    let own_id = [0xF1 + who as u8; 32];
+                    unproven(&o.d[0].store, &o.people[who].account, own_id, T0 + 7 * DAY);
+                    let Dev3 { store, account, .. } = &mut o.d[0];
+                    blockstore::came(store, account, &own_id, way, o.now, &mut o.rng).unwrap();
+                }
+            }
+            o.all_hear();
+            for who in 0..4 {
+                o.blocks(by, who, true);
+                let at = o.now;
+                o.all_hear();
+                for d in &o.d {
+                    let door = blockstore::door(&d.store, o.now).unwrap();
+                    assert_eq!(door.opens_at(), Some(at + 2 * HOUR), "proven: {proven}, blocked on {by}, number {who}");
+                }
+            }
+            assert_eq!(keys_of(&o.d[1].store, sync_kind::CAME).len(), 4);
+            assert!(o.same());
+        }
+    }
+}
+
+/// The honest one among them: came before a block of somebody else, proven after it, and then blocked. Once,
+/// and not twelve times as long. Whoever does come after it gets the twelve.
+#[test]
+fn whoever_is_proven_after_a_block_did_not_come_after_it() {
+    for after in [false, true] {
+        let mut o = Own::new("bl-late-proof", 3_420, 2, 2);
+        let (_, way) = o.shares(0, InviteKeyKind::Public);
+        let claims = |o: &mut Own| {
+            unproven(&o.d[0].store, &o.people[0].account, [0xF1; 32], T0 + 7 * DAY);
+            let Dev3 { store, account, .. } = &mut o.d[0];
+            blockstore::came(store, account, &[0xF1; 32], way, o.now, &mut o.rng).unwrap();
+        };
+        if !after {
+            claims(&mut o);
+        }
+        o.comes(0, 1, Some(way));
+        o.blocks(0, 1, true);
+        o.now += HOUR;
+        if after {
+            claims(&mut o);
+        }
+        o.comes(0, 0, None);
+        assert_eq!(account::settle_claims(&mut o.d[0].store, None, o.now).unwrap().proven.len(), 1);
+        let Dev3 { store, account, .. } = &mut o.d[0];
+        assert_eq!(blockstore::say_ways(store, account, o.now, &mut o.rng).unwrap(), 1);
+        o.all_hear();
+        o.blocks(1, 0, true);
+        let at = o.now;
+        o.all_hear();
+        for d in &o.d {
+            let shut = blockstore::door(&d.store, o.now).unwrap().opens_at().unwrap() - at;
+            // the first word has faded a little by then
+            let twelve = 23 * HOUR..=24 * HOUR;
+            assert!(if after { twelve.contains(&shut) } else { shut == 2 * HOUR }, "after: {after}, shut for {shut} ms");
+        }
+        assert!(o.same());
+    }
+}
+
+/// Two claim the same account in the same millisecond and by the same way: that's one `Came`, and the block
+/// goes through, in whichever order they are read.
+#[test]
+fn two_claims_in_one_moment_do_not_undo_the_block() {
+    for ids in [[[0xF1; 32], [0xF2; 32]], [[0xF2; 32], [0xF1; 32]]] {
+        for by in [0, 1] {
+            let mut o = Own::new("bl-twice", 3_430, 2, 1);
+            let (toms, way) = o.shares(0, InviteKeyKind::Public);
+            o.all_hear();
+            for own_id in ids {
+                unproven(&o.d[0].store, &o.people[0].account, own_id, T0 + 7 * DAY);
+                let Dev3 { store, account, .. } = &mut o.d[0];
+                blockstore::came(store, account, &own_id, way, o.now, &mut o.rng).unwrap();
+            }
+            o.blocks(by, 0, true);
+            o.all_hear();
+            assert_eq!(o.dead(&toms), [true; 2], "blocked on {by}");
+            assert_eq!(keys_of(&o.d[1].store, sync_kind::CAME).len(), 1);
+            assert!(o.same());
+        }
+    }
+}
+
 /// orch's hole (issue #1, 8236584877, point 2): he comes in on a device that is a day ahead, and is blocked
 /// on another one before it has heard of that. The word shuts the door all the same, on both; and so it
 /// does when he comes on the one that hasn't heard of the block yet.
