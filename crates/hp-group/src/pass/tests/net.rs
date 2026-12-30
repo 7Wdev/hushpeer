@@ -46,33 +46,51 @@ pub struct Net {
     pub behind_ms: u64,
     /// The first link of the writer goes to somebody who is `bad`.
     pub bad_contact: bool,
-    /// Two seconds later a member sends the message to everybody once more, each time with an arc
+    /// If set, no belief is wrong, but a device knows only of so many in 1 000 of those who are on
+    /// that they are. A group in which nobody has written for an hour has 0: links alone tell.
+    pub knows: Option<u64>,
+    /// So many messages, one after the other so far apart, the first by device 0.
+    pub messages: usize,
+    pub every_ms: u64,
+    /// `GROUP_HELP_COPIES` and `GROUP_HELP_RATE`.
+    pub help: (usize, usize),
+    /// Two seconds after each message a member sends the message to everybody once more, each time with an arc
     /// that is all of the ring but one place.
     pub wide_arcs: bool,
+    /// It does so with every second message alone, and only the others are looked at.
+    pub spares: bool,
 }
 
 impl Net {
     pub fn new(members: usize, stamp_ms: u64, contacts: u64) -> Self {
-        Self { members, stamp_ms, wrong: 100, contacts, linked: 700, bads: 0, bad: Bad::No, miss: 0, lost: 0, writers: None, behind_ms: 0, bad_contact: false, wide_arcs: false }
+        Self { members, stamp_ms, wrong: 100, contacts, linked: 700, bads: 0, bad: Bad::No, miss: 0, lost: 0, writers: None, behind_ms: 0, bad_contact: false, knows: None, messages: 1, every_ms: 0, help: (GROUP_HELP_COPIES, GROUP_HELP_RATE), wide_arcs: false, spares: false }
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Run {
-    /// When 95 % of those who are on had it, in ms. `None`: never.
-    pub most: Option<u64>,
+    /// When 95 % of those who are on had it, in ms, for each message. `None`: never.
+    pub most: Vec<Option<u64>>,
+    /// Those who are on, for each message.
     pub on: usize,
     /// How many of those who are on didn't get it.
     pub missed: usize,
     pub stamps: Vec<u32>,
+    /// The most that a device made for others in one minute.
+    pub in_a_minute: Vec<u32>,
     pub links: usize,
+    /// "Served" frames.
+    pub served: usize,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 enum What {
     In(Input),
-    /// A bundle with this arc from this device.
-    Bundle(usize, Arc),
+    /// A bundle with this message and arc from this device.
+    Bundle(usize, usize, Arc),
+    /// A frame with this message and arc from this device.
+    Frame(usize, usize, Arc),
+    Write(usize),
 }
 
 const START: u64 = 1_000_000_000;
@@ -97,13 +115,19 @@ impl Dice {
     }
 }
 
-/// One message to the whole group.
+/// One message or more to the whole group.
 pub fn run(net: &Net, seed: u64) -> Run {
     let g = &mut Dice::new(seed);
-    let e = EnvelopeId(*hp_crypto::hash(&seed.to_be_bytes()).first_chunk().unwrap());
+    let name = |k: usize| EnvelopeId(*hp_crypto::hash(&[seed.to_be_bytes(), (k as u64).to_be_bytes()].concat()).first_chunk().unwrap());
     let n = 2 * net.members;
     let on: Vec<bool> = (0..n).map(|i| i == 0 || g.of_1000(333)).collect();
     let believed: Vec<bool> = on.iter().map(|o| o ^ g.of_1000(net.wrong)).collect();
+    let mut writer = vec![0; net.messages];
+    let live: Vec<usize> = (0..n).filter(|i| on[*i] && net.writers.is_none_or(|w| *i < w)).collect();
+    for w in writer.iter_mut().skip(1) {
+        *w = live[g.ms(0, live.len() as u64) as usize];
+    }
+    let named: HashMap<EnvelopeId, usize> = (0..net.messages).map(|k| (name(k), k)).collect();
     let mut bad: Vec<bool> = (0..n).map(|i| i > 0 && g.of_1000(net.bads)).collect();
     let mut links: Vec<Vec<usize>> = vec![Vec::new(); n];
     if net.contacts > 0 {
@@ -133,11 +157,17 @@ pub fn run(net: &Net, seed: u64) -> Run {
     let mut dev: Vec<Pass> = (0..n).map(|i| Pass::new(device(i), net.stamp_ms)).collect();
     for i in (0..n).filter(|i| on[*i]) {
         dev[i].step(Input::Members(all.clone()), now, &mut g.0);
+        dev[i].help_copies = net.help.0;
+        dev[i].rates.set_help(net.help.1);
+        dev[i].step(Input::Sessions((0..n).filter(|j| net.writers.is_none_or(|w| i < w || *j < w)).map(device).collect()), now, &mut g.0);
         let now = now - if i == 0 { net.behind_ms } else { 0 };
         for j in &links[i] {
             dev[i].step(Input::LinkUp(device(*j)), now, &mut g.0);
         }
-        for j in (0..n).filter(|j| *j != i && believed[*j]) {
+        for j in (0..n).filter(|j| *j != i) {
+            if !net.knows.map_or(believed[j], |k| on[j] && g.of_1000(k)) {
+                continue;
+            }
             if net.writers.is_none_or(|w| i < w || j < w) {
                 dev[i].step(Input::Acked { device: device(j), e: None }, now, &mut g.0);
             }
@@ -152,12 +182,16 @@ pub fn run(net: &Net, seed: u64) -> Run {
         what.insert(count, (to, w));
     };
     let mut stamps = vec![0u32; n];
-    let mut got: Vec<Option<u64>> = vec![None; n];
-    let sent_ms = START - net.behind_ms;
+    let mut for_others: Vec<Vec<u64>> = vec![Vec::new(); n];
+    let mut got: Vec<Vec<Option<u64>>> = vec![vec![None; n]; net.messages];
+    let mut served = 0;
+    let written = |k: usize| START + k as u64 * net.every_ms;
     let mut tick: Vec<u64> = vec![u64::MAX; n];
-    push(&mut events, &mut what, now, 0, What::In(Input::Write { e, seq: 1, sent_ms }));
-    for i in (2..n).filter(|_| net.wide_arcs) {
-        push(&mut events, &mut what, START + 2_000, i, What::Bundle(1, Arc::all_but(i as u16)));
+    for (k, w) in writer.iter().enumerate() {
+        push(&mut events, &mut what, written(k), *w, What::Write(k));
+        for i in (0..n).filter(|i| net.wide_arcs && *i != 1 && !(net.spares && k % 2 == 1)) {
+            push(&mut events, &mut what, written(k) + 2_000, i, What::Bundle(k, 1, Arc::all_but(i as u16)));
+        }
     }
     while let Some(Reverse((at, id))) = events.pop() {
         now = at;
@@ -173,23 +207,29 @@ pub fn run(net: &Net, seed: u64) -> Run {
         }
         // what the writer's own clock says
         let behind = if i == 0 { net.behind_ms } else { 0 };
-        let opened = Some(Opened { writer: device(0), seq: 1, sent_ms });
+        let sent_ms = |k: usize| written(k) - if writer[k] == 0 { net.behind_ms } else { 0 };
+        let comes = |k: usize, arc, came, got: &mut Vec<Vec<Option<u64>>>| {
+            let new = got[k][i].is_none();
+            got[k][i].get_or_insert(now - written(k));
+            Input::Envelope { e: name(k), arc, came, opened: Some(Opened { writer: device(writer[k]), seq: k as u64 + 1, sent_ms: sent_ms(k) }), old_secret: false, new }
+        };
         let input = match w {
-            What::Bundle(from, arc) => Input::Envelope { e, arc, came: Came::Relay(from as u64), opened, old_secret: false, new: true },
+            What::Bundle(k, from, arc) => comes(k, arc, Came::Relay((k * n + from) as u64), &mut got),
+            What::Frame(k, from, arc) => comes(k, arc, Came::Link(device(from)), &mut got),
+            What::Write(k) => {
+                got[k][i] = Some(0);
+                Input::Write { e: name(k), seq: k as u64 + 1, sent_ms: sent_ms(k) }
+            }
             What::In(x) => x,
         };
-        let input = if let Input::Envelope { e, arc, came, opened, old_secret, .. } = input { Input::Envelope { e, arc, came, opened, old_secret, new: got[i].is_none() } } else { input };
-        if matches!(input, Input::Envelope { .. } | Input::Write { .. }) {
-            got[i].get_or_insert(now - START);
-        }
         if bad[i] {
-            let (arc, came) = if let Input::Envelope { arc, came, .. } = &input { (*arc, *came) } else { (Arc::EMPTY, Came::Relay(0)) };
+            let (e, arc, came) = if let Input::Envelope { e, arc, came, .. } = &input { (*e, *arc, *came) } else { (EnvelopeId([0; 16]), Arc::EMPTY, Came::Relay(0)) };
             if !arc.is_empty() && net.bad != Bad::Silent {
                 let to = |d: usize| now + if d == 0 { 80 } else { 500 };
                 match came {
-                    Came::Relay(from) => push(&mut events, &mut what, to(1), from as usize, What::In(Input::Acked { device: device(i), e: Some(e) })),
+                    Came::Relay(from) => push(&mut events, &mut what, to(1), from as usize % n, What::In(Input::Acked { device: device(i), e: Some(e) })),
                     Came::Link(d) => {
-                        push(&mut events, &mut what, to(0), index[&d], What::In(Input::Took { device: device(i), e, arc, yes: true }));
+                        push(&mut events, &mut what, to(0), index[&d], What::In(Input::Took { device: device(i), e, arc, answer: Answer::Took }));
                         if net.bad == Bad::Liar {
                             push(&mut events, &mut what, to(1), index[&d], What::In(Input::Served { device: device(i), e, arc, acks: 40 }));
                         }
@@ -204,11 +244,14 @@ pub fn run(net: &Net, seed: u64) -> Run {
                 Output::Flow { to, e, arc } => {
                     let t = now + g.ms(50, 200);
                     if !g.of_1000(net.lost) {
-                        push(&mut events, &mut what, t, index[&to], What::In(Input::Envelope { e, arc, came: Came::Link(device(i)), opened, old_secret: false, new: true }));
+                        push(&mut events, &mut what, t, index[&to], What::Frame(named[&e], i, arc));
                     }
                 }
-                Output::Copy { copy, to, arc, .. } => {
+                Output::Copy { copy, to, e, arc, .. } => {
                     stamps[i] += 1;
+                    if writer[named[&e]] != i {
+                        for_others[i].push(now);
+                    }
                     let left = now + net.stamp_ms;
                     push(&mut events, &mut what, left, i, What::In(Input::Left { copy }));
                     // the own anchor holds it, looks for the tag, and gives it to all of its relays
@@ -224,17 +267,21 @@ pub fn run(net: &Net, seed: u64) -> Run {
                     let relays = 2 + g.0.next_u64() % 2;
                     let relay = (0..relays).map(|_| g.ms(100, 500) + g.ms(200, 2_000) + g.ms(50, 150)).min().unwrap();
                     if found {
-                        push(&mut events, &mut what, t + relay, index[&to], What::Bundle(i, arc));
+                        push(&mut events, &mut what, t + relay, index[&to], What::Bundle(named[&e], i, arc));
                     }
                 }
                 Output::Ack { came } => {
                     // without a session there is no ack
-                    if net.writers.is_none_or(|w| i < w || (came as usize) < w) {
-                        push(&mut events, &mut what, now + g.ms(300, 800), came as usize, What::In(Input::Acked { device: device(i), e: Some(e) }));
+                    let (k, from) = (came as usize / n, came as usize % n);
+                    if net.writers.is_none_or(|w| i < w || from < w) {
+                        push(&mut events, &mut what, now + g.ms(300, 800), from, What::In(Input::Acked { device: device(i), e: Some(name(k)) }));
                     }
                 }
-                Output::Took { to, e, arc, yes } => push(&mut events, &mut what, now + g.ms(20, 100), index[&to], What::In(Input::Took { device: device(i), e, arc, yes })),
-                Output::Served { to, e, arc, acks } => push(&mut events, &mut what, now + g.ms(20, 100), index[&to], What::In(Input::Served { device: device(i), e, arc, acks })),
+                Output::Took { to, e, arc, answer } => push(&mut events, &mut what, now + g.ms(20, 100), index[&to], What::In(Input::Took { device: device(i), e, arc, answer })),
+                Output::Served { to, e, arc, acks } => {
+                    served += 1;
+                    push(&mut events, &mut what, now + g.ms(20, 100), index[&to], What::In(Input::Served { device: device(i), e, arc, acks }));
+                }
             }
         }
         if let Some(t) = dev[i].next_at().map(|t| (t + behind).max(now + 1)).filter(|t| *t < tick[i]) {
@@ -243,27 +290,67 @@ pub fn run(net: &Net, seed: u64) -> Run {
         }
     }
     let live = on.iter().filter(|o| **o).count() - 1;
-    let mut t: Vec<u64> = (1..n).filter_map(|i| got[i]).collect();
-    t.sort_unstable();
-    let most = t.get((live * 95).div_ceil(100).max(1) - 1).copied();
-    Run { most, on: live, missed: live - t.len(), stamps, links: links.iter().map(Vec::len).sum::<usize>() / 2 }
+    let mut r = Run { on: live * if net.spares { net.messages / 2 } else { net.messages }, links: links.iter().map(Vec::len).sum::<usize>() / 2, stamps, served, ..Run::default() };
+    for (k, got) in got.iter().enumerate().filter(|(k, _)| !net.spares || k % 2 == 1) {
+        let mut t: Vec<u64> = (0..n).filter(|i| *i != writer[k]).filter_map(|i| got[i]).collect();
+        t.sort_unstable();
+        r.most.push(t.get((live * 95).div_ceil(100).max(1) - 1).copied());
+        r.missed += live - t.len();
+    }
+    let minute = |v: &Vec<u64>| (0..v.len()).map(|a| v[a..].iter().take_while(|t| **t < v[a] + 60_000).count()).max().unwrap_or(0) as u32;
+    r.in_a_minute = for_others.iter().map(minute).collect();
+    r
 }
 
-/// The middle of many runs: 95 % in seconds, how many of those on missed it, stamps for each
-/// device, of the writer, and of the busiest.
-pub fn many(net: &Net, runs: u64) -> (f64, f64, f64, u32, u32) {
+/// Many runs. Times are in seconds, stamps for each message.
+#[derive(Clone, Debug)]
+pub struct Many {
+    /// When 95 % have it, in the middle one of all messages, and in the worst of 20.
+    pub most: f64,
+    pub most_20: f64,
+    /// The share of those who are on that didn't get it.
+    pub missed: f64,
+    /// Stamps of each device, of the first writer (all messages together), and of the busiest.
+    pub each: f64,
+    pub writer: u32,
+    pub busiest: u32,
+    /// Stamps of a device for others in its worst minute: the busiest in the middle run and in all,
+    /// and the share of devices above 60, 120 and 240.
+    pub minute: (u32, u32),
+    pub over: [f64; 3],
+    /// "Served" frames for each message.
+    pub served: f64,
+}
+
+impl std::fmt::Display for Many {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Many { most, most_20, missed, each, writer, busiest, minute, over, served } = self;
+        write!(f, "95 % {most:6.1} s ({most_20:6.1}), left out {:.2} %, stamps {each:5.2}, writer {writer:3}, busiest {busiest:3}, a minute {:3}/{:3} {over:.4?}, served {served:.0}", missed * 100.0, minute.0, minute.1)
+    }
+}
+
+pub fn many(net: &Net, runs: u64) -> Many {
     let r: Vec<Run> = std::thread::scope(|s| {
         let t: Vec<_> = (0..4).map(|k| s.spawn(move || (0..runs).filter(|i| i % 4 == k).map(|i| run(net, i)).collect::<Vec<_>>())).collect();
         t.into_iter().flat_map(|t| t.join().unwrap()).collect()
     });
-    let mid = |mut v: Vec<u64>| {
+    let at = |mut v: Vec<u64>, of_100: usize| {
         v.sort_unstable();
-        v[v.len() / 2]
+        v[(v.len() * of_100 / 100).min(v.len() - 1)]
     };
-    let most = mid(r.iter().map(|x| x.most.unwrap_or(9_999_000)).collect()) as f64 / 1e3;
-    let missed = r.iter().map(|x| x.missed).sum::<usize>() as f64 / r.iter().map(|x| x.on).sum::<usize>() as f64;
-    let each = r.iter().map(|x| x.stamps.iter().sum::<u32>() as f64 / x.stamps.len() as f64).sum::<f64>() / r.len() as f64;
-    let writer = mid(r.iter().map(|x| u64::from(x.stamps[0])).collect()) as u32;
-    let busiest = mid(r.iter().map(|x| u64::from(*x.stamps.iter().max().unwrap())).collect()) as u32;
-    (most, missed, each, writer, busiest)
+    let most: Vec<u64> = r.iter().flat_map(|x| x.most.iter().map(|t| t.unwrap_or(9_999_000))).collect();
+    let share = |a: usize, b: usize| a as f64 / b as f64;
+    let max = |v: &Vec<u32>| u64::from(*v.iter().max().unwrap());
+    let devices: Vec<u32> = r.iter().flat_map(|x| x.in_a_minute.iter().copied().filter(|m| *m > 0)).collect();
+    Many {
+        most: at(most.clone(), 50) as f64 / 1e3,
+        most_20: at(most, 95) as f64 / 1e3,
+        missed: share(r.iter().map(|x| x.missed).sum(), r.iter().map(|x| x.on).sum()),
+        each: r.iter().map(|x| x.stamps.iter().sum::<u32>() as f64 / (x.stamps.len() * net.messages) as f64).sum::<f64>() / r.len() as f64,
+        writer: at(r.iter().map(|x| u64::from(x.stamps[0])).collect(), 50) as u32,
+        busiest: at(r.iter().map(|x| max(&x.stamps)).collect(), 50) as u32,
+        minute: (at(r.iter().map(|x| max(&x.in_a_minute)).collect(), 50) as u32, at(r.iter().map(|x| max(&x.in_a_minute)).collect(), 100) as u32),
+        over: [60, 120, 240].map(|m| share(devices.iter().filter(|d| **d > m).count(), devices.len().max(1))),
+        served: share(r.iter().map(|x| x.served).sum(), r.len() * net.messages),
+    }
 }

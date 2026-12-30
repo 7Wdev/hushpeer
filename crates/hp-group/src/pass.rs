@@ -9,7 +9,10 @@
 //!    stamps would take long; what it keeps goes by way of relays, in arcs to those believed to be
 //!    on, or, when few are left, in a copy for each.
 //! 3. Who seems to be off comes after everybody else.
-//! 4. An arc whose helper doesn't say in time that it took it, or that it served it, is given again.
+//! 4. An arc whose helper doesn't say in time that it took it, or that it served it, is given again,
+//!    but for the parts that it has said "served" for.
+//! 5. For others a device does so much and no more: `GROUP_HELP_COPIES` copies of one message, and
+//!    `GROUP_HELP_RATE` stamps in a minute.
 //!
 //! **Not here:** stamps, tags, mailboxes and anchors (rule 7). An [`Output::Copy`] is stamped and
 //! brought to the device's *own anchor*, and waits as long as there is none; nothing here ever asks
@@ -42,6 +45,18 @@ pub enum Came {
     Relay(u64),
 }
 
+/// What a linked device answers to an arc, or to a message without one (layouts §5.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// 1: it serves the arc.
+    Took,
+    /// 2: it has the message and serves nobody: it's paused, the arc came late, or the writer or
+    /// itself is over a limit. Which of them it doesn't say.
+    ServesNobody,
+    /// 3: it can't open the message, so it still lacks it.
+    CantOpen,
+}
+
 /// What an envelope says once it is open and its message is taken (spec §5.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Opened {
@@ -57,6 +72,9 @@ pub enum Input {
     Members(Vec<MemberDevice>),
     /// A direct link is bound to this device.
     LinkUp(MemberDevice),
+    /// With whom this device has a session: all of them, each time. *Only they can ack* (rule 4), so
+    /// nobody else is ever asked to serve an arc by way of relays.
+    Sessions(Vec<MemberDevice>),
     LinkDown(MemberDevice),
     /// HLD §7.4: battery low, or the system saves it. Such a device passes nothing on for others.
     Paused(bool),
@@ -77,7 +95,7 @@ pub enum Input {
     /// A valid ack from this device: of `e`, or of anything else that this device sent it.
     Acked { device: MemberDevice, e: Option<EnvelopeId> },
     /// Layouts §5.4, over the link bound to `device`.
-    Took { device: MemberDevice, e: EnvelopeId, arc: Arc, yes: bool },
+    Took { device: MemberDevice, e: EnvelopeId, arc: Arc, answer: Answer },
     Served { device: MemberDevice, e: EnvelopeId, arc: Arc, acks: u16 },
     /// The time of [`Pass::next_at`] has come.
     Tick,
@@ -88,11 +106,13 @@ pub enum Output {
     /// Give the envelope with this arc over the link bound to `to`.
     Flow { to: MemberDevice, e: EnvelopeId, arc: Arc },
     /// Stamp a bundle with the envelope and this arc for `to`, and hand it to the own anchor. Say
-    /// [`Input::Left`] then: the next one comes only after it.
+    /// [`Input::Left`] then: the next one comes only after it. Without `seems_on` the bundle has the
+    /// tags of `to`'s mailboxes in its slots.
     Copy { copy: u64, to: MemberDevice, e: EnvelopeId, arc: Arc, seems_on: bool },
     /// The ordinary ack of the copy that came as `Came::Relay(came)` may go.
     Ack { came: u64 },
-    Took { to: MemberDevice, e: EnvelopeId, arc: Arc, yes: bool },
+    Took { to: MemberDevice, e: EnvelopeId, arc: Arc, answer: Answer },
+    /// `arc` is the one that `to` gave, or a part of it that is done before the rest.
     Served { to: MemberDevice, e: EnvelopeId, arc: Arc, acks: u16 },
 }
 
@@ -124,13 +144,27 @@ struct Message {
     ring_no: u64,
     /// What we serve ourselves, with a copy for each.
     alone_in: Vec<Arc>,
+    /// Copies made of it, arcs included.
+    made: usize,
+    /// We have done for it what one does for others: no more copies and no more arcs.
+    stopped: bool,
+}
+
+/// For whom a duty is.
+#[derive(Clone, Copy)]
+enum Over {
+    /// It came by way of relays or is the writer's own: nobody hears "served".
+    Nobody,
+    Link(MemberDevice, Arc),
+    /// It is a part of another duty, this arc of it.
+    Part(u64, Arc),
 }
 
 /// An arc that is ours to serve, until all of it is done.
 struct Duty {
     e: EnvelopeId,
-    /// To whom we owe "served", and for which arc.
-    giver: Option<(MemberDevice, Arc)>,
+    over: Over,
+    /// Pieces and parts that aren't done. Copies of the second round don't count.
     open: usize,
     acks: u16,
 }
@@ -159,7 +193,8 @@ impl Way {
 
 /// One copy or one shared arc.
 struct Piece {
-    duty: u64,
+    /// `None` for a copy of the second round.
+    duty: Option<u64>,
     e: EnvelopeId,
     to: MemberDevice,
     /// Empty for a copy that is `to`'s alone.
@@ -167,6 +202,9 @@ struct Piece {
     seems_on: bool,
     /// Who has had this arc by way of relays and didn't answer, `to` included.
     tried: BTreeSet<MemberDevice>,
+    /// What `to` has said "served" for, and with how many acks.
+    covered: Vec<Arc>,
+    acks: u16,
     way: Way,
 }
 
@@ -190,18 +228,23 @@ pub struct Pass {
     links: BTreeSet<MemberDevice>,
     /// The last ack of each device.
     acked_ms: BTreeMap<MemberDevice, u64>,
+    sessions: BTreeSet<MemberDevice>,
     paused: bool,
     stamp_ms: u64,
     messages: BTreeMap<EnvelopeId, Message>,
     duties: BTreeMap<u64, Duty>,
     pieces: BTreeMap<u64, Piece>,
     held: Vec<Held>,
-    /// Copies to make: for those believed to be on, then for the others (rule 3).
-    first: VecDeque<u64>,
-    second: VecDeque<u64>,
+    /// Copies to make of own messages: for those believed to be on, then for the rest (rule 3).
+    own: VecDeque<u64>,
+    own_then: VecDeque<u64>,
+    /// Copies to make for others, of both rounds.
+    others: Vec<u64>,
     /// The one that is being stamped.
     leaving: Option<u64>,
     rates: Rates,
+    /// `GROUP_HELP_COPIES`, and what is tried in its place.
+    help_copies: usize,
     next_id: u64,
     /// When what is over is looked for next: not at each step.
     tidy_ms: u64,
@@ -213,6 +256,8 @@ struct Lacking {
     device: MemberDevice,
     place: u16,
     on: bool,
+    /// It can ack.
+    asks: bool,
 }
 
 fn below(n: usize, rng: &mut dyn CryptoRng) -> usize {
@@ -239,16 +284,19 @@ impl Pass {
             members_no: 1,
             links: BTreeSet::new(),
             acked_ms: BTreeMap::new(),
+            sessions: BTreeSet::new(),
             paused: false,
             stamp_ms,
             messages: BTreeMap::new(),
             duties: BTreeMap::new(),
             pieces: BTreeMap::new(),
             held: Vec::new(),
-            first: VecDeque::new(),
-            second: VecDeque::new(),
+            own: VecDeque::new(),
+            own_then: VecDeque::new(),
+            others: Vec::new(),
             leaving: None,
             rates: Rates::new(),
+            help_copies: GROUP_HELP_COPIES,
             next_id: 1,
             tidy_ms: 0,
         }
@@ -257,7 +305,10 @@ impl Pass {
     /// When [`Input::Tick`] is due next.
     pub fn next_at(&self) -> Option<u64> {
         let pieces = self.pieces.values().filter_map(|p| p.way.until_ms());
-        pieces.chain(self.held.iter().map(|h| h.until_ms)).min()
+        // what waits for others until there's room for it again
+        let waits = self.leaving.is_none() && !self.others.is_empty();
+        let room = if waits { self.rates.help_again_ms() } else { None };
+        pieces.chain(self.held.iter().map(|h| h.until_ms)).chain(room).min()
     }
 
     /// `now_ms` is **when the input came, not when the engine gets to it,** and inputs come here in
@@ -288,6 +339,7 @@ impl Pass {
                 let gone = self.pieces_where(|p| p.to == d && matches!(p.way, Way::Taking { .. } | Way::Serving { .. }));
                 self.give_again(gone, now_ms, rng, &mut out);
             }
+            Input::Sessions(d) => self.sessions = d.into_iter().collect(),
             Input::Paused(p) => {
                 self.paused = p;
                 if !p {
@@ -308,20 +360,14 @@ impl Pass {
             }
             Input::Left { copy } => self.left(copy, now_ms, &mut out),
             Input::Nobody { copy } => {
-                if let Some(p) = self.pieces.get(&copy).filter(|p| matches!(p.way, Way::Acking { .. } | Way::Leaving)) {
-                    self.acked_ms.remove(&p.to);
+                if self.pieces.get(&copy).is_some_and(|p| matches!(p.way, Way::Acking { .. } | Way::Leaving)) {
                     self.leaving = self.leaving.filter(|l| *l != copy);
                     self.give_again(vec![copy], now_ms, rng, &mut out);
                 }
             }
             Input::Acked { device, e } => self.acked(device, e, now_ms, &mut out),
-            Input::Took { device, e, arc, yes } => self.took(device, e, arc, yes, now_ms, rng, &mut out),
-            Input::Served { device, e, arc, acks } => {
-                let done = self.pieces_where(|p| p.to == device && p.e == e && p.arc == arc && matches!(p.way, Way::Taking { .. } | Way::Serving { .. }));
-                for id in done {
-                    self.done(id, acks, &mut out);
-                }
-            }
+            Input::Took { device, e, arc, answer } => self.took(device, e, arc, answer, now_ms, rng, &mut out),
+            Input::Served { device, e, arc, acks } => self.served(device, e, arc, acks, &mut out),
             Input::Tick => {}
         }
         self.time(now_ms, rng, &mut out);
@@ -340,7 +386,7 @@ impl Pass {
     }
 
     fn believed_on(&self, d: &MemberDevice, now_ms: u64) -> bool {
-        self.acked_ms.get(d).is_some_and(|t| now_ms < t.saturating_add(GROUP_ON_FOR_MS))
+        self.links.contains(d) || self.acked_ms.get(d).is_some_and(|t| now_ms < t.saturating_add(GROUP_ON_FOR_MS))
     }
 
     // --- what comes in --------------------------------------------------------------------------
@@ -358,7 +404,7 @@ impl Pass {
         let plain = self.tell(&e);
         // our own place is the only one that this arc hasn't. Another device there is served first.
         let mine = place(&e, &self.me);
-        let duty = self.duty(e, None);
+        let duty = self.duty(e, Over::Nobody);
         let beside: Vec<Lacking> = self.lacking(&e, None, now_ms).into_iter().filter(|l| l.place == mine).collect();
         self.copies(duty, &e, &beside);
         self.hand(duty, Arc::all_but(mine), now_ms, rng, out);
@@ -374,7 +420,7 @@ impl Pass {
             }
             // over a link only what opens at once (M3 §6.7), and nothing of it is kept
             if opened.is_none() {
-                out.push(Output::Took { to: d, e, arc, yes: false });
+                out.push(Output::Took { to: d, e, arc, answer: Answer::CantOpen });
                 return;
             }
         }
@@ -390,8 +436,9 @@ impl Pass {
         }
         let until_ms = m.until_ms;
         let late = now_ms > until_ms;
+        let stopped = m.stopped;
         let paused = self.paused;
-        let serve = !arc.is_empty() && !late && !paused && self.may_pass_on(&e, opened, old_secret, now_ms);
+        let serve = !arc.is_empty() && !late && !paused && !stopped && self.rates.may_help(now_ms) && self.may_pass_on(&e, opened, old_secret, now_ms);
         // Rule 1. What we can't open goes to our links only together with an arc that we serve.
         let plain = if !paused && (opened.is_some() || serve) { self.tell(&e) } else { Vec::new() };
         match came {
@@ -400,19 +447,20 @@ impl Pass {
             // an ack would tell it that they are served.
             Came::Relay(c) => {
                 let given_up = now_ms.saturating_add(GROUP_HAND_WAIT_MS.saturating_mul(2));
-                self.held.push(Held { e, arc, came: c, paused: paused && !late, until_ms: given_up.max(until_ms.saturating_add(1)) });
+                let waits = paused && !late && !stopped;
+                self.held.push(Held { e, arc, came: c, paused: waits, until_ms: if waits { given_up.max(until_ms.saturating_add(1)) } else { given_up } });
             }
-            Came::Link(d) if !arc.is_empty() => out.push(Output::Took { to: d, e, arc, yes: serve }),
+            Came::Link(d) if !arc.is_empty() => out.push(Output::Took { to: d, e, arc, answer: if serve { Answer::Took } else { Answer::ServesNobody } }),
             Came::Link(_) => {}
         }
         if serve {
-            let giver = if let Came::Link(d) = came { Some((d, arc)) } else { None };
-            self.serve(e, giver, arc, now_ms, rng, out);
+            let over = if let Came::Link(d) = came { Over::Link(d, arc) } else { Over::Nobody };
+            self.serve(e, over, arc, now_ms, rng, out);
         }
         give_plain(e, plain, out);
     }
 
-    /// The two limits on what is passed on for others, counted once for each envelope.
+    /// The two limits on whose messages are passed on, `GROUP_RATE` and `GROUP_BLIND`, counted once for each envelope.
     fn may_pass_on(&mut self, e: &EnvelopeId, opened: Option<Opened>, old_secret: bool, now_ms: u64) -> bool {
         let Some(m) = self.messages.get_mut(e) else { return false };
         let ok = match opened {
@@ -425,8 +473,8 @@ impl Pass {
         ok && (opened.is_some() || !old_secret)
     }
 
-    fn serve(&mut self, e: EnvelopeId, giver: Option<(MemberDevice, Arc)>, arc: Arc, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
-        let duty = self.duty(e, giver);
+    fn serve(&mut self, e: EnvelopeId, over: Over, arc: Arc, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
+        let duty = self.duty(e, over);
         self.hand(duty, arc, now_ms, rng, out);
         self.close(duty, 0, out);
     }
@@ -449,7 +497,7 @@ impl Pass {
                 m.counted = true;
             }
             let plain = self.tell(&h.e);
-            self.serve(h.e, None, h.arc, now_ms, rng, out);
+            self.serve(h.e, Over::Nobody, h.arc, now_ms, rng, out);
             give_plain(h.e, plain, out);
             out.push(Output::Ack { came: h.came });
         }
@@ -472,9 +520,9 @@ impl Pass {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn took(&mut self, device: MemberDevice, e: EnvelopeId, arc: Arc, yes: bool, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
+    fn took(&mut self, device: MemberDevice, e: EnvelopeId, arc: Arc, answer: Answer, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
         let ids = self.pieces_where(|p| p.to == device && p.e == e && p.arc == arc && matches!(p.way, Way::Taking { .. }));
-        if yes {
+        if answer == Answer::Took {
             for id in ids {
                 let Some(p) = self.pieces.get_mut(&id) else { continue };
                 if let Way::Taking { given_ms } = p.way {
@@ -483,21 +531,44 @@ impl Pass {
             }
             return;
         }
-        // It may be paused, or it can't open the message. The answer is the same for both, so it
-        // counts as somebody who lacks it.
         let Some(m) = self.messages.get_mut(&e) else { return };
-        if !m.given.contains(&device) || m.have.contains(&device) || !m.lacks.insert(device) {
-            self.give_again(ids, now_ms, rng, out);
+        let lacks = answer == Answer::CantOpen && m.given.contains(&device) && !m.have.contains(&device) && m.lacks.insert(device);
+        self.give_again(ids, now_ms, rng, out);
+        if !lacks {
             return;
         }
-        self.give_again(ids, now_ms, rng, out);
         let at = place(&e, &device);
-        let ours = self.messages.get(&e).is_some_and(|m| !m.sent.contains(&device) && m.alone_in.iter().any(|a| a.contains(at)));
+        let ours = self.messages.get(&e).is_some_and(|m| !m.stopped && !m.sent.contains(&device) && m.alone_in.iter().any(|a| a.contains(at)));
         if ours && self.members.contains(&device) {
             let on = self.believed_on(&device, now_ms);
-            let duty = self.duty(e, None);
-            self.copies(duty, &e, &[Lacking { device, place: at, on }]);
+            let duty = self.duty(e, Over::Nobody);
+            self.copies(duty, &e, &[Lacking { device, place: at, on, asks: true }]);
             self.close(duty, 0, out);
+        }
+    }
+
+    /// "Served", for all that `device` has of us or for a part of it. The part is told on at once:
+    /// if something further on takes long, only what is really open is given again.
+    fn served(&mut self, device: MemberDevice, e: EnvelopeId, arc: Arc, acks: u16, out: &mut Vec<Output>) {
+        let of = |p: &Piece| p.to == device && p.e == e && matches!(p.way, Way::Taking { .. } | Way::Serving { .. });
+        let all = self.pieces_where(|p| of(p) && p.arc == arc);
+        if !all.is_empty() {
+            for id in all {
+                self.done(id, acks, out);
+            }
+            return;
+        }
+        let Some(m) = self.messages.get(&e) else { return };
+        for id in self.pieces_where(|p| of(p) && p.arc.holds(&arc)) {
+            let Some(p) = self.pieces.get_mut(&id) else { continue };
+            // one that says nothing new isn't kept or told on, however many come
+            if !m.ring.iter().any(|(at, _)| arc.contains(*at) && !p.covered.iter().any(|c| c.contains(*at))) {
+                continue;
+            }
+            p.covered.push(arc);
+            p.acks = p.acks.saturating_add(acks);
+            let duty = p.duty;
+            self.tell_up(duty, arc, acks, out);
         }
     }
 
@@ -511,7 +582,7 @@ impl Pass {
         let acked = self.messages.get(&p.e).is_some_and(|m| m.have.contains(&p.to));
         if acked {
             self.done(copy, 1, out);
-        } else if p.seems_on {
+        } else if p.seems_on || !p.arc.is_empty() {
             p.way = Way::Acking { until_ms: now_ms.saturating_add(GROUP_HAND_WAIT_MS) };
         } else {
             self.done(copy, 0, out);
@@ -533,9 +604,9 @@ impl Pass {
     }
 
     /// A new duty, open until [`Self::close`].
-    fn duty(&mut self, e: EnvelopeId, giver: Option<(MemberDevice, Arc)>) -> u64 {
+    fn duty(&mut self, e: EnvelopeId, over: Over) -> u64 {
         let id = self.id();
-        self.duties.insert(id, Duty { e, giver, open: 1, acks: 0 });
+        self.duties.insert(id, Duty { e, over, open: 1, acks: 0 });
         id
     }
 
@@ -554,14 +625,15 @@ impl Pass {
         m.ring
             .iter()
             .filter(|(place, d)| arc.is_none_or(|a| a.contains(*place)) && !has(d))
-            .map(|(place, d)| Lacking { device: *d, place: *place, on: self.believed_on(d, now_ms) })
+            .map(|(place, d)| Lacking { device: *d, place: *place, on: self.believed_on(d, now_ms), asks: self.sessions.contains(d) || self.acked_ms.contains_key(d) })
             .collect()
     }
 
     /// Rule 2, for an arc that is this duty's: over the links, and what is left by way of relays.
     fn hand(&mut self, duty: u64, mut arc: Arc, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
         let Some(d) = self.duties.get(&duty) else { return };
-        let (e, giver) = (d.e, d.giver.map(|(g, _)| g));
+        let e = d.e;
+        let giver = if let Over::Link(g, _) = d.over { Some(g) } else { None };
         let mut lacking = self.lacking(&e, Some(arc), now_ms);
         let Some(m) = self.messages.get(&e) else { return };
         let (alone, until_ms) = (m.alone, m.until_ms);
@@ -576,64 +648,104 @@ impl Pass {
                 let mut parts = arc.cut(&places, helpers.len().saturating_add(1));
                 arc = parts.swap_remove(below(parts.len(), rng));
                 for (to, part) in helpers.into_iter().zip(parts) {
-                    self.piece(duty, e, to, part, true, BTreeSet::new(), Way::Taking { given_ms: now_ms });
+                    self.piece(Some(duty), e, to, part, true, BTreeSet::new(), Way::Taking { given_ms: now_ms });
                     out.push(Output::Flow { to, e, arc: part });
                 }
                 lacking.retain(|l| arc.contains(l.place));
             }
         }
-        let parts = parts(self.stamp_ms);
-        let on: Vec<u16> = lacking.iter().filter(|l| l.on).map(|l| l.place).collect();
-        if lacking.len() <= parts || on.is_empty() || alone || !in_time(now_ms, until_ms) {
-            self.copies_in(duty, &e, arc, &lacking);
+        // with a bigger arc a helper who knows nobody to ask could hit its limit before its end
+        let parts = parts(self.stamp_ms).max(lacking.len().div_ceil(GROUP_ARC_DEVICES));
+        let mut ask: Vec<u16> = lacking.iter().filter(|l| l.on && l.asks).map(|l| l.place).collect();
+        // Too few that are on, as far as we know: the arcs go by all who can answer (rule 2).
+        if ask.len() < parts {
+            ask = lacking.iter().filter(|l| l.asks).map(|l| l.place).collect();
+        }
+        if lacking.len() <= parts || ask.is_empty() || alone || !in_time(now_ms, until_ms) {
+            self.copies_in(duty, &e, arc, &lacking, out);
             return;
         }
-        for part in arc.cut(&on, parts) {
-            self.give(duty, &e, part, BTreeSet::new(), now_ms, rng);
+        for part in arc.cut(&ask, parts) {
+            self.give(duty, &e, part, BTreeSet::new(), now_ms, rng, out);
         }
     }
 
-    /// An arc for one of the devices in it, by way of relays; if there is none to ask, we serve it.
-    fn give(&mut self, duty: u64, e: &EnvelopeId, arc: Arc, mut tried: BTreeSet<MemberDevice>, now_ms: u64, rng: &mut dyn CryptoRng) {
-        let lacking: Vec<Lacking> = self.lacking(e, Some(arc), now_ms).into_iter().filter(|l| !tried.contains(&l.device)).collect();
-        let on: Vec<MemberDevice> = lacking.iter().filter(|l| l.on).map(|l| l.device).collect();
+    /// An arc for one of the devices in it, by way of relays: for one that is believed to be on, or
+    /// else for any that can ack. If there is none to ask, we serve it.
+    #[allow(clippy::too_many_arguments)]
+    fn give(&mut self, duty: u64, e: &EnvelopeId, arc: Arc, mut tried: BTreeSet<MemberDevice>, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
+        let lacking = self.lacking(e, Some(arc), now_ms);
+        let ask: Vec<Lacking> = lacking.iter().filter(|l| l.asks && !tried.contains(&l.device)).copied().collect();
+        let on: Vec<Lacking> = ask.iter().filter(|l| l.on).copied().collect();
+        let of = if on.is_empty() { &ask } else { &on };
         let until_ms = self.messages.get(e).map_or(0, |m| m.until_ms);
-        match on.get(below(on.len(), rng)) {
-            Some(to) if lacking.len() > 1 && in_time(now_ms, until_ms) => {
-                tried.insert(*to);
+        match of.get(below(of.len(), rng)) {
+            Some(l) if lacking.len() > 1 && in_time(now_ms, until_ms) => {
+                tried.insert(l.device);
                 if let Some(m) = self.messages.get_mut(e) {
-                    m.sent.insert(*to);
+                    m.sent.insert(l.device);
                 }
-                let id = self.piece(duty, *e, *to, arc, true, tried, Way::Queued);
-                self.first.push_back(id);
+                let id = self.piece(Some(duty), *e, l.device, arc, l.on, tried, Way::Queued);
+                self.queue(id, true);
             }
-            _ => self.copies_in(duty, e, arc, &lacking),
+            _ => self.copies_in(duty, e, arc, &lacking, out),
         }
     }
 
-    fn copies_in(&mut self, duty: u64, e: &EnvelopeId, arc: Arc, to: &[Lacking]) {
+    /// We serve this arc of the duty's ourselves, in small parts: "served" goes for each, so what
+    /// is done stays done if we come to a limit.
+    fn copies_in(&mut self, duty: u64, e: &EnvelopeId, arc: Arc, to: &[Lacking], out: &mut Vec<Output>) {
         if let Some(m) = self.messages.get_mut(e) {
             m.alone_in.push(arc);
         }
-        self.copies(duty, e, to);
+        let places: Vec<u16> = to.iter().map(|l| l.place).collect();
+        for a in arc.cut(&places, to.len().div_ceil(GROUP_PARTS_SLOW)) {
+            let part = self.duty(*e, Over::Part(duty, a));
+            if let Some(d) = self.duties.get_mut(&duty) {
+                d.open = d.open.saturating_add(1);
+            }
+            let to: Vec<Lacking> = to.iter().filter(|l| a.contains(l.place)).copied().collect();
+            self.copies(part, e, &to);
+            self.close(part, 0, out);
+        }
     }
 
-    /// A copy for each.
+    /// A copy for each. "Served" waits for the acks of those who seem to be on. It doesn't wait for
+    /// those who seem to be off, who come last. *Of somebody without a session with us we can't
+    /// tell,* so there it waits until the copy has left.
     fn copies(&mut self, duty: u64, e: &EnvelopeId, to: &[Lacking]) {
         for l in to {
-            if let Some(m) = self.messages.get_mut(e) {
-                m.sent.insert(l.device);
-            }
-            let id = self.piece(duty, *e, l.device, Arc::EMPTY, l.on, BTreeSet::new(), Way::Queued);
-            if l.on { self.first.push_back(id) } else { self.second.push_back(id) }
+            self.copy((l.on || !l.asks).then_some(duty), e, l.device, l.on);
+        }
+    }
+
+    /// One in the first round, or, if the device doesn't seem to be on, in the second.
+    fn copy(&mut self, duty: Option<u64>, e: &EnvelopeId, to: MemberDevice, on: bool) {
+        if let Some(m) = self.messages.get_mut(e) {
+            m.sent.insert(to);
+        }
+        let id = self.piece(duty, *e, to, Arc::EMPTY, on, BTreeSet::new(), Way::Queued);
+        self.queue(id, on);
+    }
+
+    fn mine(&self, e: &EnvelopeId) -> bool {
+        self.messages.get(e).is_some_and(|m| m.writer == Some(self.me))
+    }
+
+    fn queue(&mut self, id: u64, first: bool) {
+        let mine = self.pieces.get(&id).is_some_and(|p| self.mine(&p.e));
+        match (mine, first) {
+            (true, true) => self.own.push_back(id),
+            (true, false) => self.own_then.push_back(id),
+            (false, _) => self.others.push(id),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn piece(&mut self, duty: u64, e: EnvelopeId, to: MemberDevice, arc: Arc, seems_on: bool, tried: BTreeSet<MemberDevice>, way: Way) -> u64 {
+    fn piece(&mut self, duty: Option<u64>, e: EnvelopeId, to: MemberDevice, arc: Arc, seems_on: bool, tried: BTreeSet<MemberDevice>, way: Way) -> u64 {
         let id = self.id();
-        self.pieces.insert(id, Piece { duty, e, to, arc, seems_on, tried, way });
-        if let Some(d) = self.duties.get_mut(&duty) {
+        self.pieces.insert(id, Piece { duty, e, to, arc, seems_on, tried, covered: Vec::new(), acks: 0, way });
+        if let Some(d) = duty.and_then(|d| self.duties.get_mut(&d)) {
             d.open = d.open.saturating_add(1);
         }
         id
@@ -641,8 +753,22 @@ impl Pass {
 
     /// One piece less to wait for.
     fn done(&mut self, id: u64, acks: u16, out: &mut Vec<Output>) {
-        if let Some(p) = self.pieces.remove(&id) {
-            self.close(p.duty, acks, out);
+        let Some(p) = self.pieces.remove(&id) else { return };
+        let Some(duty) = p.duty else { return };
+        if !p.arc.is_empty() {
+            self.tell_up(p.duty, p.arc, acks, out);
+        }
+        self.close(duty, acks, out);
+    }
+
+    /// This part of a duty's arc is done: whoever gave us the arc hears it now. The whole arc it
+    /// hears of when the duty closes.
+    fn tell_up(&self, duty: Option<u64>, arc: Arc, acks: u16, out: &mut Vec<Output>) {
+        let Some(d) = duty.and_then(|d| self.duties.get(&d)) else { return };
+        if let Over::Link(to, whole) = d.over
+            && whole != arc
+        {
+            out.push(Output::Served { to, e: d.e, arc, acks });
         }
     }
 
@@ -653,14 +779,20 @@ impl Pass {
         if d.open > 0 {
             return;
         }
-        if let Some((to, arc)) = d.giver {
-            out.push(Output::Served { to, e: d.e, arc, acks: d.acks });
-        }
+        let (e, over, acks) = (d.e, d.over, d.acks);
         self.duties.remove(&duty);
+        match over {
+            Over::Nobody => {}
+            Over::Link(to, arc) => out.push(Output::Served { to, e, arc, acks }),
+            Over::Part(of, arc) => {
+                self.tell_up(Some(of), arc, acks, out);
+                self.close(of, acks, out);
+            }
+        }
     }
 
-    /// These pieces came to nothing. Their arcs go to others; a copy for one device is over, and
-    /// what it lacks shows by §5.5.
+    /// These pieces came to nothing. Their arcs go to others, but for what is served already.
+    /// Whoever was asked by way of relays and didn't ack counts as off (rule 3).
     fn give_again(&mut self, ids: Vec<u64>, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
         for id in ids {
             // The one that is being stamped is on its way whatever happens.
@@ -668,18 +800,38 @@ impl Pass {
                 continue;
             }
             let Some(p) = self.pieces.get_mut(&id) else { continue };
-            let (duty, e, to, arc, tried) = (p.duty, p.e, p.to, p.arc, std::mem::take(&mut p.tried));
-            if !arc.is_empty() {
-                if matches!(p.way, Way::Taking { .. } | Way::Serving { .. }) {
+            let (duty, e, to, arc, acks, way) = (p.duty, p.e, p.to, p.arc, p.acks, p.way);
+            let (tried, covered) = (std::mem::take(&mut p.tried), std::mem::take(&mut p.covered));
+            if matches!(way, Way::Acking { .. } | Way::Leaving) {
+                self.acked_ms.remove(&to);
+                if p.seems_on
+                    && let Some(m) = self.messages.get_mut(&e)
+                {
+                    // Its copy had no mailbox tags. Another one goes with the arc, by whoever serves
+                    // that, or by us in the second round.
+                    m.sent.remove(&to);
+                    if arc.is_empty() && self.members.contains(&to) {
+                        self.copy(None, &e, to, false);
+                    }
+                }
+            }
+            if let (Some(duty), false) = (duty, arc.is_empty()) {
+                if matches!(way, Way::Taking { .. } | Way::Serving { .. }) {
                     if let Some(m) = self.messages.get_mut(&e) {
                         m.idle.insert(to);
                     }
-                    self.hand(duty, arc, now_ms, rng, out);
+                    for rest in arc.without(&covered) {
+                        self.hand(duty, rest, now_ms, rng, out);
+                    }
                 } else {
-                    self.give(duty, &e, arc, tried, now_ms, rng);
+                    self.give(duty, &e, arc, tried, now_ms, rng, out);
                 }
             }
-            self.done(id, 0, out);
+            // not `done`: nothing of it is served by this
+            self.pieces.remove(&id);
+            if let Some(duty) = duty {
+                self.close(duty, acks, out);
+            }
         }
     }
 
@@ -698,32 +850,85 @@ impl Pass {
         if now_ms < self.tidy_ms {
             return;
         }
-        self.tidy_ms = now_ms.saturating_add(GROUP_ARC_LIFE_MS);
-        let busy: BTreeSet<EnvelopeId> = self.duties.values().map(|d| d.e).collect();
-        self.messages.retain(|e, m| busy.contains(e) || now_ms <= m.kept_ms);
+        self.tidy_ms = now_ms.saturating_add(TIDY_MS);
+        let busy: BTreeSet<EnvelopeId> = self.duties.values().map(|d| d.e).chain(self.pieces.values().map(|p| p.e)).collect();
+        self.messages.retain(|e, m| {
+            let at_work = busy.contains(e);
+            if !at_work {
+                // 25 KB for 499 devices, and quickly made again
+                (m.ring, m.ring_no) = (Vec::new(), 0);
+            }
+            at_work || now_ms <= m.kept_ms
+        });
         self.rates.tidy(now_ms);
+    }
+
+    /// The first round of what is ours, what is for others, the second round of what is ours.
+    ///
+    /// For others, the message that we have made the fewest copies of comes first. So one that a
+    /// cheat sends to all with big arcs waits for the rest, and not the other way round.
+    fn next_piece(&mut self, now_ms: u64) -> Option<u64> {
+        if let Some(id) = self.own.pop_front() {
+            return Some(id);
+        }
+        let mut best: Option<((usize, bool), usize)> = None;
+        if self.rates.may_help(now_ms) {
+            self.others.retain(|id| self.pieces.contains_key(id));
+            for (i, p) in self.others.iter().enumerate().filter_map(|(i, id)| Some((i, self.pieces.get(id)?))) {
+                let made = self.messages.get(&p.e).map_or(0, |m| m.made);
+                // an arc counts to the first round also if it goes to somebody by guess
+                let key = (made, p.arc.is_empty() && !p.seems_on);
+                if best.is_none_or(|(k, _)| key < k) {
+                    best = Some((key, i));
+                }
+            }
+        }
+        match best {
+            Some(((_, second), i)) if !second || self.own_then.is_empty() => Some(self.others.remove(i)),
+            _ => self.own_then.pop_front(),
+        }
     }
 
     /// One copy at a time: what comes to be known meanwhile can still save a stamp.
     fn next_copy(&mut self, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
         while self.leaving.is_none() {
-            let Some(id) = self.first.pop_front().or_else(|| self.second.pop_front()) else { return };
+            let Some(id) = self.next_piece(now_ms) else { return };
             let Some(p) = self.pieces.get_mut(&id) else { continue };
-            let m = self.messages.get(&p.e);
-            if p.arc.is_empty() && m.is_some_and(|m| m.have.contains(&p.to)) {
+            let (e, to, arc, seems_on) = (p.e, p.to, p.arc, p.seems_on);
+            let Some(m) = self.messages.get_mut(&e) else { continue };
+            let mine = m.writer == Some(self.me);
+            if arc.is_empty() && m.have.contains(&to) {
                 self.done(id, 0, out);
                 continue;
             }
-            if !p.arc.is_empty() && !m.is_some_and(|m| in_time(now_ms, m.until_ms)) {
+            if !mine && (m.made >= self.help_copies || now_ms > m.until_ms) {
+                self.stop(&e);
+                continue;
+            }
+            if !arc.is_empty() && !in_time(now_ms, m.until_ms) {
                 // it would come too late to be served
                 self.unsent(id);
                 self.give_again(vec![id], now_ms, rng, out);
                 continue;
             }
+            m.made = m.made.saturating_add(1);
+            if !mine {
+                self.rates.helped(now_ms);
+            }
             p.way = Way::Leaving;
             self.leaving = Some(id);
-            out.push(Output::Copy { copy: id, to: p.to, e: p.e, arc: p.arc, seems_on: p.seems_on });
+            out.push(Output::Copy { copy: id, to, e, arc, seems_on });
         }
+    }
+
+    /// Nothing more for this message of somebody else, and no word of it to anybody: whoever gave us
+    /// an arc over a link hears no "served", and what nobody serves shows by §5.5.
+    fn stop(&mut self, e: &EnvelopeId) {
+        if let Some(m) = self.messages.get_mut(e) {
+            m.stopped = true;
+        }
+        self.pieces.retain(|_, p| p.e != *e);
+        self.duties.retain(|_, d| d.e != *e);
     }
 
     /// The device of a piece that never left still needs a copy.
@@ -755,6 +960,8 @@ impl Message {
             ring: Vec::new(),
             ring_no: 0,
             alone_in: Vec::new(),
+            made: 0,
+            stopped: false,
         }
     }
 }

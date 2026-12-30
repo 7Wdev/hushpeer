@@ -39,11 +39,12 @@ struct Writer {
 pub(super) struct Rates {
     writers: BTreeMap<MemberDevice, Writer>,
     blind: Window,
+    help: Window,
 }
 
 impl Rates {
     pub(super) fn new() -> Self {
-        Self { writers: BTreeMap::new(), blind: Window::new(GROUP_BLIND, GROUP_BLIND_MS) }
+        Self { writers: BTreeMap::new(), blind: Window::new(GROUP_BLIND, GROUP_BLIND_MS), help: Window::new(GROUP_HELP_RATE, GROUP_HELP_RATE_MS) }
     }
 
     /// Whether this envelope of `writer` is still one that others pass on; counted if it is.
@@ -76,6 +77,25 @@ impl Rates {
             self.blind.at.push_back(now_ms);
         }
         ok
+    }
+
+    /// Whether one more stamp for others fits in this minute.
+    pub(super) fn may_help(&mut self, now_ms: u64) -> bool {
+        self.help.has_room(now_ms)
+    }
+
+    pub(super) fn helped(&mut self, now_ms: u64) {
+        self.help.at.push_back(now_ms);
+    }
+
+    /// When the next one fits, as far as is known: the last ones counted.
+    pub(super) fn help_again_ms(&self) -> Option<u64> {
+        self.help.at.front().map(|t| t.saturating_add(self.help.window_ms))
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_help(&mut self, max: usize) {
+        self.help.max = max;
     }
 
     /// Forgets the writers of whom nothing counts any more.

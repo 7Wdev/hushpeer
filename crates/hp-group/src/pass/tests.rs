@@ -26,6 +26,7 @@ impl One {
     fn new(n: usize, links: &[usize], off: &[usize]) -> Self {
         let mut o = One { p: Pass::new(device(0), STAMP), now: T, rng: TestRng::seeded(1), n };
         o.step(Input::Members((0..n).map(device).collect()));
+        o.step(Input::Sessions((1..n).map(device).collect()));
         for i in (1..n).filter(|i| !off.contains(i)) {
             o.step(Input::Acked { device: device(i), e: None });
         }
@@ -92,8 +93,8 @@ fn acks(out: &[Output]) -> Vec<u64> {
     out.iter().filter_map(|o| if let Output::Ack { came } = o { Some(*came) } else { None }).collect()
 }
 
-fn took(out: &[Output]) -> Vec<bool> {
-    out.iter().filter_map(|o| if let Output::Took { yes, .. } = o { Some(*yes) } else { None }).collect()
+fn took(out: &[Output]) -> Vec<Answer> {
+    out.iter().filter_map(|o| if let Output::Took { answer, .. } = o { Some(*answer) } else { None }).collect()
 }
 
 fn served(out: &[Output]) -> Vec<(usize, Arc, u16)> {
@@ -170,6 +171,8 @@ fn with_one_device_on_its_arc_is_all_the_rest() {
     for only in [1, 7, 199] {
         let off: Vec<usize> = (1..200).filter(|i| *i != only).collect();
         let mut o = One::new(200, &[], &off);
+        o.step(Input::StampTime(385));
+        o.step(Input::Sessions(Vec::new()));
         let out = o.write();
         let (copies, _) = o.copies(out);
         let places = o.places();
@@ -178,6 +181,7 @@ fn with_one_device_on_its_arc_is_all_the_rest() {
     }
     // and with none at all everybody gets a copy
     let mut o = One::new(200, &[], &(1..200).collect::<Vec<_>>());
+    o.step(Input::Sessions(Vec::new()));
     let out = o.write();
     assert_eq!(o.copies(out).0.len(), 199);
 }
@@ -187,7 +191,47 @@ fn a_slow_device_cuts_it_in_eight() {
     let mut o = One::new(500, &[], &[]);
     o.step(Input::StampTime(385));
     let out = o.write();
+    assert_eq!(o.copies(out).0.iter().filter(|c| !c.1.is_empty()).count(), 21, "24 devices in an arc at most");
+    let mut o = One::new(150, &[], &[]);
+    o.step(Input::StampTime(385));
+    let out = o.write();
     assert_eq!(o.copies(out).0.iter().filter(|c| !c.1.is_empty()).count(), 8);
+}
+
+/// Piece S's change 3: a group in which nobody has written for an hour.
+#[test]
+fn if_few_seem_on_the_arcs_go_by_all_who_can_ack() {
+    let on = [3, 40, 77];
+    let off: Vec<usize> = (1..240).filter(|i| !on.contains(i)).collect();
+    let mut o = One::new(240, &[], &off);
+    let out = o.write();
+    let (copies, _) = o.copies(out);
+    let places = o.places();
+    let arcs: Vec<_> = copies.iter().filter(|c| !c.1.is_empty()).collect();
+    assert_eq!(arcs.len(), 24);
+    for (to, a, seems_on) in &arcs {
+        assert!(a.contains(places[*to]));
+        // whoever seems to be on is asked before others; a guess gets mailbox tags at once
+        assert_eq!(*seems_on, on.iter().any(|i| a.contains(places[*i])));
+        assert_eq!(*seems_on, on.contains(to));
+    }
+    // a guess that doesn't ack gets nothing more from us, and the arc goes on
+    let (first, arc, _) = **arcs.iter().find(|c| !c.2).unwrap();
+    let out = o.wait(GROUP_HAND_WAIT_MS);
+    let (again, _) = o.copies(out);
+    assert!(again.iter().any(|c| c.1 == arc && c.0 != first));
+    assert!(again.iter().all(|c| c.0 != first));
+}
+
+/// Rule 4: without a session there is no ack, so an arc for them would be given again and again.
+#[test]
+fn nobody_without_a_session_is_asked() {
+    let mut o = One::new(240, &[], &(1..240).collect::<Vec<_>>());
+    o.step(Input::Sessions((1..=6).map(device).collect()));
+    let out = o.write();
+    let (copies, _) = o.copies(out);
+    assert!(copies.iter().filter(|c| !c.1.is_empty()).all(|c| c.0 <= 6));
+    assert!(copies.iter().any(|c| !c.1.is_empty()));
 }
 
 #[test]
@@ -280,17 +324,20 @@ fn without_an_ack_in_time_the_arc_goes_to_another_one_in_it() {
 fn when_nobody_takes_it_the_giver_serves_the_arc() {
     let mut o = One::new(200, &[], &[]);
     let out = o.write();
-    let mut to: Vec<usize> = o.copies(out).0.iter().map(|c| c.0).collect();
+    let mut all = o.copies(out).0;
     loop {
         let out = o.wait(1_000);
-        let (more, _) = o.copies(out);
-        to.extend(more.iter().map(|c| c.0));
+        all.extend(o.copies(out).0);
         if o.p.next_at().is_none() {
             break;
         }
     }
-    to.sort_unstable();
-    assert_eq!(to, (1..200).collect::<Vec<_>>(), "everybody has had one stamp, and nobody two");
+    // all seemed to be on, and none acked: so each gets a second one, for its mailboxes
+    for tags in [false, true] {
+        let mut to: Vec<usize> = all.iter().filter(|c| c.2 != tags).map(|c| c.0).collect();
+        to.sort_unstable();
+        assert_eq!(to, (1..200).collect::<Vec<_>>(), "one stamp each");
+    }
     assert!(o.now < T + 90_000);
 }
 
@@ -336,7 +383,7 @@ fn a_shared_ring_is_cut_among_the_links_and_oneself() {
         assert!((47..=51).contains(&k), "196 among four: {k}");
     }
     for (d, a) in &f {
-        o.step(Input::Took { device: device(*d), e: E, arc: *a, yes: true });
+        o.step(Input::Took { device: device(*d), e: E, arc: *a, answer: Answer::Took });
     }
     // the rest goes by way of relays, and nobody who is linked gets a bundle
     let (copies, _) = o.copies(out);
@@ -365,7 +412,7 @@ fn whoever_doesnt_take_it_within_a_second_loses_it() {
     let (mut o, f, _) = shared();
     let (silent, arc) = f[0];
     for (d, a) in &f[1..] {
-        o.step(Input::Took { device: device(*d), e: E, arc: *a, yes: true });
+        o.step(Input::Took { device: device(*d), e: E, arc: *a, answer: Answer::Took });
     }
     // (`copies` has let some time pass)
     let at = o.p.next_at().unwrap();
@@ -384,7 +431,7 @@ fn a_no_gives_it_to_others_at_once_and_the_one_who_said_it_gets_a_bundle() {
     let (mut o, f, copies) = shared();
     let (d, arc) = f[0];
     let now = o.now;
-    let out = o.step(Input::Took { device: device(d), e: E, arc, yes: false });
+    let out = o.step(Input::Took { device: device(d), e: E, arc, answer: Answer::CantOpen });
     assert!(!flows(&out).is_empty());
     assert_eq!(o.now, now);
     // it may not have been able to open the message (layouts §2.2), so it's served like others
@@ -399,7 +446,7 @@ fn a_no_gives_it_to_others_at_once_and_the_one_who_said_it_gets_a_bundle() {
 fn without_served_after_fifteen_seconds_it_goes_to_the_others() {
     let (mut o, f, _) = shared();
     for (d, a) in &f {
-        o.step(Input::Took { device: device(*d), e: E, arc: *a, yes: true });
+        o.step(Input::Took { device: device(*d), e: E, arc: *a, answer: Answer::Took });
     }
     let (idle, arc) = f[0];
     for (d, a) in &f[1..] {
@@ -419,7 +466,7 @@ fn took_and_served_count_only_from_the_one_who_has_the_arc() {
     let other = f[1].0;
     let wrong = Arc { from: arc.from, to: arc.to.wrapping_add(1) };
     for (x, a) in [(other, arc), (d, wrong), (50, arc)] {
-        for i in [Input::Took { device: device(x), e: E, arc: a, yes: true }, Input::Served { device: device(x), e: E, arc: a, acks: 9 }] {
+        for i in [Input::Took { device: device(x), e: E, arc: a, answer: Answer::Took }, Input::Served { device: device(x), e: E, arc: a, acks: 9 }] {
             assert!(o.step(i).is_empty());
         }
     }
@@ -430,33 +477,133 @@ fn took_and_served_count_only_from_the_one_who_has_the_arc() {
 fn a_link_that_goes_gives_its_arc_back_at_once() {
     let (mut o, f, _) = shared();
     let (d, arc) = f[0];
-    o.step(Input::Took { device: device(d), e: E, arc, yes: true });
+    o.step(Input::Took { device: device(d), e: E, arc, answer: Answer::Took });
     let out = o.step(Input::LinkDown(device(d)));
     let again = flows(&out);
     assert!(!again.is_empty() && again.iter().all(|x| x.0 != d));
 }
 
 #[test]
-fn a_helper_says_took_at_once_and_served_when_all_is_done() {
+fn a_helper_says_took_at_once_and_served_for_each_part_and_for_all() {
     let mut o = One::new(60, &[1, 2], &[]);
     let out = o.comes(5, HALF, Came::Link(device(1)));
-    assert_eq!(took(&out), [true]);
+    assert_eq!(took(&out), [Answer::Took]);
     let f = flows(&out);
     assert_eq!(f.len(), 1, "it shares with 2, and not with the giver");
     assert_eq!(f[0].0, 2);
     let (copies, other) = o.copies(out);
     assert!(served(&other).is_empty());
     // its own copies are acked, but for one that never is
-    let mut late = Vec::new();
+    let mut said = Vec::new();
     for (d, _, _) in &copies[1..] {
-        late.extend(o.step(Input::Acked { device: device(*d), e: Some(E) }));
+        said.extend(served(&o.step(Input::Acked { device: device(*d), e: Some(E) })));
     }
-    assert!(served(&late).is_empty());
-    o.step(Input::Took { device: device(2), e: E, arc: f[0].1, yes: true });
-    let out = o.wait(GROUP_HAND_WAIT_MS);
-    assert!(served(&out).is_empty(), "2 hasn't said it yet");
+    let places = o.places();
+    assert!(!said.is_empty() && said.iter().all(|(to, a, _)| *to == 1 && HALF.holds(a) && *a != HALF));
+    assert!(said.iter().all(|(_, a, _)| !a.contains(places[copies[0].0])), "not the part that is open");
+    // 2 says the same for its own parts, and that is told on
+    o.step(Input::Took { device: device(2), e: E, arc: f[0].1, answer: Answer::Took });
+    let some = Arc { from: f[0].1.from, to: f[0].1.from.wrapping_add(f[0].1.to.wrapping_sub(f[0].1.from) / 2) };
+    let out = o.step(Input::Served { device: device(2), e: E, arc: some, acks: 3 });
+    assert_eq!(served(&out), [(1, some, 3)]);
+    assert!(o.step(Input::Served { device: device(2), e: E, arc: some, acks: 3 }).is_empty(), "nothing new");
     let out = o.step(Input::Served { device: device(2), e: E, arc: f[0].1, acks: 7 });
-    assert_eq!(served(&out), [(1, HALF, copies.len() as u16 - 1 + 7)]);
+    assert_eq!(served(&out), [(1, f[0].1, 7)]);
+    let out = o.wait(GROUP_HAND_WAIT_MS);
+    assert_eq!(served(&out).last(), Some(&(1, HALF, copies.len() as u16 - 1 + 7)), "all of it, when the last one's time is up");
+}
+
+/// One link with a changed app could else fill the memory, and every device's line above it.
+#[test]
+fn a_flood_of_small_parts_is_told_on_once_for_each_device_at_most() {
+    let mut o = One::new(60, &[1, 2], &[]);
+    let f = flows(&o.comes(5, HALF, Came::Link(device(1))));
+    let arc = f[0].1;
+    let mut told = 0;
+    for i in 0..arc.to.wrapping_sub(arc.from) - 1 {
+        let part = Arc { from: arc.from.wrapping_add(i), to: arc.from.wrapping_add(i + 1) };
+        told += o.step(Input::Served { device: device(2), e: E, arc: part, acks: 1 }).len();
+    }
+    let places = o.places();
+    assert!(told > 0 && told <= places.iter().filter(|p| arc.contains(**p)).count());
+}
+
+/// Orch's answer to piece 3's point 4: A gave an arc to B, B a part to C, and C does nothing. A must
+/// not give away what B has done.
+#[test]
+fn after_fifteen_seconds_only_what_isnt_served_goes_to_others() {
+    let (mut o, f, _) = shared();
+    let places = o.places();
+    for (d, a) in &f {
+        o.step(Input::Took { device: device(*d), e: E, arc: *a, answer: Answer::Took });
+    }
+    let (b, arc) = f[0];
+    for (d, a) in &f[1..] {
+        o.step(Input::Served { device: device(*d), e: E, arc: *a, acks: 12 });
+    }
+    let at: Vec<u16> = (4..60).map(|i| places[i]).filter(|p| arc.contains(*p)).collect();
+    let parts = arc.cut(&at, 4);
+    for a in [parts[0], parts[2]] {
+        o.step(Input::Served { device: device(b), e: E, arc: a, acks: 3 });
+    }
+    let out = o.wait(T + GROUP_SERVED_WAIT_MS - o.now);
+    let again: Vec<Arc> = flows(&out).iter().map(|x| x.1).collect();
+    let (copies, _) = o.copies(out);
+    for i in (4..60).filter(|i| arc.contains(places[*i])) {
+        let open = [parts[1], parts[3]].iter().any(|a| a.contains(places[i]));
+        assert_eq!(again.iter().any(|a| a.contains(places[i])) || copies.iter().any(|c| c.0 == i), open, "{i}");
+    }
+}
+
+/// Piece S's change 2. The second round of a slow device takes longer than the giver waits.
+#[test]
+fn served_doesnt_wait_for_those_who_seem_off() {
+    let off: Vec<usize> = (1..60).filter(|i| i % 3 != 0).collect();
+    let mut o = One::new(60, &[1], &off);
+    let out = o.comes(5, HALF, Came::Link(device(1)));
+    let mut said = served(&out);
+    let (mut out, mut on_left) = (out, None);
+    // all who seem to be on ack at once
+    while let Some(Output::Copy { copy, to, seems_on, .. }) = out.iter().find(|x| matches!(x, Output::Copy { .. })).cloned() {
+        out = o.step(Input::Left { copy });
+        said.extend(served(&out));
+        if seems_on {
+            let more = o.step(Input::Acked { device: to, e: Some(E) });
+            said.extend(served(&more));
+        } else if on_left.is_none() {
+            on_left = Some(said.iter().any(|x| x.1 == HALF));
+        }
+    }
+    assert_eq!(on_left, Some(true), "before the first of the second round has left");
+
+    // whether somebody without a session is on can't be told, so that copy counts
+    let mut o = One::new(60, &[1], &(2..60).collect::<Vec<_>>());
+    o.step(Input::Sessions(Vec::new()));
+    let out = o.comes(5, HALF, Came::Link(device(1)));
+    assert!(served(&out).is_empty());
+    assert_eq!(served(&o.copies(out).1).last().map(|x| x.1), Some(HALF));
+}
+
+/// Rule 3: the copy of whoever seems to be on has no mailbox tags, so it's lost if they aren't.
+#[test]
+fn whoever_doesnt_ack_in_time_gets_a_copy_for_its_mailboxes() {
+    for nobody in [false, true] {
+        let mut o = One::new(20, &[], &[]);
+        let out = o.write();
+        let Some(Output::Copy { copy, to, .. }) = out.first().cloned() else { panic!() };
+        let (copies, _) = o.copies(out);
+        for (d, _, _) in copies.iter().filter(|c| c.0 != which(&to)) {
+            o.step(Input::Acked { device: device(*d), e: Some(E) });
+        }
+        let out = if nobody { o.step(Input::Nobody { copy }) } else { o.wait(GROUP_HAND_WAIT_MS) };
+        assert_eq!(o.copies(out).0, [(which(&to), Arc::EMPTY, false)]);
+        assert!(o.wait(60_000).is_empty(), "and no third one");
+        // it counts as off until it acks something
+        let e = nth(1);
+        let sent_ms = o.now;
+        let out = o.step(Input::Write { e, seq: 2, sent_ms });
+        assert_eq!(o.copies(out).0.last(), Some(&(which(&to), Arc::EMPTY, false)));
+    }
 }
 
 /// A gives an arc to B, B a part of it to C, C a part of that to A. The first draft of this code
@@ -468,7 +615,7 @@ fn a_part_that_comes_back_is_served() {
     let from = f[1].0;
     let places = o.places();
     let out = o.comes(0, arc, Came::Link(device(from)));
-    assert_eq!(took(&out), [true]);
+    assert_eq!(took(&out), [Answer::Took]);
     let again = flows(&out);
     assert!(again.iter().all(|x| x.0 != from));
     let (more, _) = o.copies(out);
@@ -481,8 +628,8 @@ fn a_part_that_comes_back_is_served() {
 // --- rule 4 and 5, the limits, a pause ----------------------------------------------------------
 
 #[test]
-fn an_arc_is_good_for_a_minute() {
-    for (age, serves) in [(60_000, true), (60_001, false)] {
+fn an_arc_is_good_for_five_minutes() {
+    for (age, serves) in [(300_000 - GROUP_HAND_WAIT_MS, true), (300_000, true), (300_001, false)] {
         let mut o = One::new(40, &[], &[]);
         o.now += age;
         let opened = Some(Opened { writer: device(1), seq: 1, sent_ms: T });
@@ -498,7 +645,7 @@ fn a_clock_that_is_ahead_makes_no_arc_good_for_longer() {
     let mut o = One::new(40, &[], &[]);
     let opened = Some(Opened { writer: device(1), seq: 1, sent_ms: T + 3_600_000 });
     o.step(Input::Envelope { e: E, arc: Arc::EMPTY, came: Came::Relay(1), opened, old_secret: false, new: true });
-    o.now += 60_001;
+    o.now += 300_001;
     let out = o.step(Input::Envelope { e: E, arc: HALF, came: Came::Relay(2), opened, old_secret: false, new: true });
     assert!(out.is_empty(), "{out:?}");
 }
@@ -519,7 +666,7 @@ fn others_pass_on_sixty_messages_of_one_device_in_ten_minutes() {
     assert!(acks(&out).is_empty(), "the giver goes elsewhere");
     assert_eq!(flows(&out), [(2, Arc::EMPTY)], "the message itself is as good as any");
     let out = o.step(Input::Envelope { e: nth(61), arc: HALF, came: Came::Link(device(2)), opened: opened(1, 62), old_secret: false, new: true });
-    assert_eq!(took(&out), [false]);
+    assert_eq!(took(&out), [Answer::ServesNobody]);
     let out = o.step(Input::Envelope { e: nth(62), arc: HALF, came: Came::Relay(62), opened: opened(3, 1), old_secret: false, new: true });
     assert_eq!(acks(&out), [62], "somebody else's");
 }
@@ -531,11 +678,11 @@ fn a_writer_over_the_rate_serves_all_by_itself() {
         let sent_ms = o.now;
         o.step(Input::Write { e: nth(i), seq: i + 1, sent_ms });
     }
-    let before = o.p.first.len();
+    let before = o.p.own.len();
     let sent_ms = o.now;
     let out = o.step(Input::Write { e: nth(60), seq: 61, sent_ms });
     assert_eq!(flows(&out), [(1, Arc::EMPTY)]);
-    assert_eq!(o.p.first.len() - before, 98);
+    assert_eq!(o.p.own.len() - before, 98);
     let e = nth(60);
     assert!(o.p.pieces.values().filter(|p| p.e == e).all(|p| p.arc.is_empty()));
 }
@@ -565,7 +712,7 @@ fn what_doesnt_open_is_passed_on_ten_times_in_ten_minutes() {
 fn over_a_link_only_what_opens_is_taken() {
     let mut o = One::new(40, &[2, 3], &[]);
     let out = o.step(Input::Envelope { e: E, arc: HALF, came: Came::Link(device(2)), opened: None, old_secret: false, new: true });
-    assert_eq!(out, [Output::Took { to: device(2), e: E, arc: HALF, yes: false }]);
+    assert_eq!(out, [Output::Took { to: device(2), e: E, arc: HALF, answer: Answer::CantOpen }]);
     assert!(o.p.messages.is_empty());
     let out = o.step(Input::Envelope { e: E, arc: HALF, came: Came::Link(device(77)), opened: None, old_secret: false, new: true });
     assert!(out.is_empty(), "nothing for somebody who is no member");
@@ -577,7 +724,7 @@ fn a_link_that_couldnt_open_it_is_served_like_others() {
     let mut o = One::new(6, &[1], &[]);
     let out = o.write();
     assert!(o.copies(out).0.iter().all(|c| c.0 != 1));
-    let no = Input::Took { device: device(1), e: E, arc: Arc::EMPTY, yes: false };
+    let no = Input::Took { device: device(1), e: E, arc: Arc::EMPTY, answer: Answer::CantOpen };
     let out = o.step(no.clone());
     assert_eq!(o.copies(out).0, [(1, Arc::EMPTY, true)]);
     assert!(o.step(no).is_empty(), "once");
@@ -588,7 +735,7 @@ fn a_paused_device_passes_nothing_on_until_the_pause_ends() {
     let mut o = One::new(40, &[2], &[]);
     o.step(Input::Paused(true));
     assert!(o.comes(1, HALF, Came::Relay(5)).is_empty(), "no copy, no frame, no ack");
-    assert_eq!(took(&o.comes(1, HALF, Came::Link(device(2)))), [false]);
+    assert_eq!(took(&o.comes(1, HALF, Came::Link(device(2)))), [Answer::ServesNobody]);
     o.now += 10_000;
     let out = o.step(Input::Paused(false));
     assert_eq!(acks(&out), [5]);
@@ -597,7 +744,7 @@ fn a_paused_device_passes_nothing_on_until_the_pause_ends() {
     let mut o = One::new(40, &[2], &[]);
     o.step(Input::Paused(true));
     o.comes(1, HALF, Came::Relay(5));
-    assert!(acks(&o.wait(60_000)).is_empty());
+    assert!(acks(&o.wait(300_000)).is_empty());
     assert_eq!(acks(&o.wait(10)), [5], "too late to serve anybody");
     assert!(o.step(Input::Paused(false)).is_empty());
 }
@@ -647,9 +794,9 @@ fn a_device_with_somebody_elses_id_takes_nothing_from_them() {
     assert!(to.contains(&device(3)) && to.contains(&copy_of_3) && to.len() == 10);
 }
 
-/// However often the same message comes with an arc, a device makes at most one copy for each other.
+/// Nobody signs an arc, so somebody can send any message to all, each time with a big arc.
 #[test]
-fn one_message_costs_a_device_one_stamp_for_each_other_at_most() {
+fn a_device_makes_forty_eight_copies_for_somebody_elses_message_and_says_nothing() {
     let mut o = One::new(120, &[], &[]);
     let mut n = 0;
     for i in 0..50u16 {
@@ -658,7 +805,106 @@ fn one_message_costs_a_device_one_stamp_for_each_other_at_most() {
         let out = o.wait(500);
         n += o.copies(out).0.len();
     }
-    assert!(n <= 118, "{n}");
+    assert_eq!(n, GROUP_HELP_COPIES);
+    let out = o.comes(1, HALF, Came::Relay(99));
+    assert!(out.is_empty(), "no ack, so an honest giver finds another one: {out:?}");
+    assert!(o.p.duties.is_empty() && o.p.pieces.is_empty());
+
+    // over a link: the last parts are never "served"
+    let mut o = One::new(120, &[1], &[]);
+    o.step(Input::Sessions(Vec::new()));
+    for i in 2..120 {
+        o.p.acked_ms.remove(&device(i));
+    }
+    let out = o.comes(3, HALF, Came::Link(device(1)));
+    let (copies, other) = o.copies(out);
+    let said = served(&other);
+    let places = o.places();
+    assert_eq!(copies.len(), GROUP_HELP_COPIES.min((2..120).filter(|i| *i != 3 && HALF.contains(places[*i])).count()));
+    assert!(copies.len() < GROUP_HELP_COPIES || said.iter().all(|x| x.1 != HALF));
+    for i in (2..120).filter(|i| said.iter().any(|x| x.1.contains(places[*i]))) {
+        assert!(i == 3 || copies.iter().any(|c| c.0 == i), "said to be served and isn't: {i}");
+    }
+}
+
+/// An own message is no help for others, whatever its number of copies.
+#[test]
+fn neither_limit_counts_for_an_own_message() {
+    let mut o = One::new(400, &[], &(1..400).collect::<Vec<_>>());
+    o.step(Input::Sessions(Vec::new()));
+    let out = o.write();
+    let (copies, _) = o.copies(out);
+    assert_eq!(copies.len(), 399);
+    assert!(o.now < T + GROUP_HELP_RATE_MS, "all in one minute");
+}
+
+#[test]
+fn a_device_makes_so_many_stamps_a_minute_for_others() {
+    let mut o = One::new(60, &[2], &[]);
+    let opened = |i| Some(Opened { writer: device(1 + i as usize % 5 * 3), seq: i + 1, sent_ms: T });
+    let mut made = 0;
+    let mut i = 0;
+    let mut pending = Vec::new();
+    while o.p.rates.may_help(o.now) {
+        let out = o.step(Input::Envelope { e: nth(i), arc: HALF, came: Came::Relay(i), opened: opened(i), old_secret: false, new: true });
+        assert_eq!(acks(&out), [i]);
+        for x in out {
+            // stamps that cost no time
+            let mut next = Some(x);
+            while let Some(Output::Copy { copy, .. }) = next {
+                made += 1;
+                pending = o.step(Input::Left { copy });
+                next = pending.pop();
+            }
+        }
+        i += 1;
+    }
+    assert_eq!(made, GROUP_HELP_RATE);
+    assert!(pending.is_empty() && !o.p.others.is_empty(), "what is taken already waits");
+    // no more arcs: a link hears so, by way of relays there is no ack. The message itself goes on
+    let out = o.step(Input::Envelope { e: nth(i), arc: HALF, came: Came::Relay(i), opened: opened(i), old_secret: false, new: true });
+    assert_eq!((acks(&out).len(), flows(&out)), (0, vec![(2, Arc::EMPTY)]));
+    let out = o.step(Input::Envelope { e: nth(i + 1), arc: HALF, came: Came::Link(device(2)), opened: opened(i + 1), old_secret: false, new: true });
+    assert_eq!(took(&out), [Answer::ServesNobody]);
+    // an own one goes out at once
+    let sent_ms = o.now;
+    let out = o.step(Input::Write { e: nth(200), seq: 1, sent_ms });
+    assert!(out.iter().any(|x| matches!(x, Output::Copy { .. })));
+    o.copies(out);
+    // and the rest a minute after the first, by itself
+    let for_others = |o: &One| o.p.messages.values().filter(|m| m.writer != Some(device(0))).map(|m| m.made).sum::<usize>();
+    while o.now < T + GROUP_HELP_RATE_MS {
+        assert_eq!(for_others(&o), GROUP_HELP_RATE);
+        assert!(o.p.next_at().is_some_and(|t| t <= T + GROUP_HELP_RATE_MS));
+        let out = o.wait((T + GROUP_HELP_RATE_MS - o.now).min(1_000));
+        o.copies(out);
+    }
+    assert_eq!(for_others(&o), 2 * GROUP_HELP_RATE);
+}
+
+/// Else an attack on some messages holds up all: 120 s in place of 20 at the slow end of 2018.
+#[test]
+fn the_message_with_the_fewest_copies_comes_first() {
+    let mut o = One::new(120, &[], &[]);
+    let first = o.comes(1, Arc::all_but(9), Came::Relay(1));
+    let Some(Output::Copy { mut copy, .. }) = first.iter().find(|x| matches!(x, Output::Copy { .. })).cloned() else { panic!() };
+    for _ in 0..10 {
+        let out = o.step(Input::Left { copy });
+        let Some(Output::Copy { copy: next, .. }) = out.first().cloned() else { panic!() };
+        copy = next;
+    }
+    let opened = Some(Opened { writer: device(5), seq: 1, sent_ms: T });
+    let small = Arc { from: 0, to: 0x1000 };
+    o.step(Input::Envelope { e: nth(1), arc: small, came: Came::Relay(2), opened, old_secret: false, new: true });
+    let places: Vec<u16> = (0..120).map(|i| place(&nth(1), &device(i))).collect();
+    let n = (1..120).filter(|i| *i != 5 && small.contains(places[*i])).count();
+    assert!(n > 2);
+    for _ in 0..n {
+        let out = o.step(Input::Left { copy });
+        let Some(Output::Copy { copy: next, e, .. }) = out.first().cloned() else { panic!() };
+        assert_eq!(e, nth(1));
+        copy = next;
+    }
 }
 
 /// orch, issue #1, 8205998903: a wait must not count the engine's own delay. The engine hands in
@@ -668,7 +914,7 @@ fn an_answer_that_came_in_time_counts_however_late_it_is_read() {
     let (mut o, f, _) = shared();
     o.now = T + 900;
     for (d, a) in &f {
-        o.step(Input::Took { device: device(*d), e: E, arc: *a, yes: true });
+        o.step(Input::Took { device: device(*d), e: E, arc: *a, answer: Answer::Took });
     }
     assert!(o.p.next_at().is_some_and(|t| t > T + GROUP_SHARE_WAIT_MS));
     // no arc on its way: nothing to wake up for
@@ -677,9 +923,9 @@ fn an_answer_that_came_in_time_counts_however_late_it_is_read() {
 }
 
 #[test]
-fn nothing_is_kept_of_a_message_two_minutes_later() {
+fn nothing_is_kept_of_a_message_some_minutes_later() {
     let (mut o, _, _) = shared();
-    for _ in 0..200 {
+    for _ in 0..(2 * GROUP_ARC_LIFE_MS / 1_000) {
         let out = o.wait(1_000);
         o.copies(out);
     }
@@ -718,7 +964,7 @@ fn a_contact_who_takes_everything_and_serves_nobody_costs_seconds() {
         let mut n = Net::new(250, 70, 4);
         (n.bad_contact, n.bad) = (true, Bad::Idle);
         let r = run(&n, seed);
-        assert!(r.links > 0 && r.most.is_some_and(|t| t < 30_000), "seed {seed}: {:?}", r.most);
+        assert!(r.links > 0 && r.most[0].is_some_and(|t| t < 30_000), "seed {seed}: {:?}", r.most);
     }
 }
 
@@ -732,6 +978,28 @@ fn a_writer_whose_clock_is_behind_reaches_everybody() {
     }
 }
 
+/// Piece S: after an hour without messages a writer knows of its links alone that they are on.
+#[test]
+fn a_quiet_group_gets_it_as_well() {
+    for seed in 0..6 {
+        let mut n = Net::new(100, 70, 2 * (seed % 3));
+        n.knows = Some(0);
+        let r = run(&n, seed);
+        assert_eq!(r.missed, 0, "seed {seed}");
+        assert!(r.most[0].is_some_and(|t| t < 60_000), "{:?}", r.most);
+    }
+}
+
+/// Piece 3's first point: it was 19 to 109 stamps for each device.
+#[test]
+fn arcs_are_a_blunt_weapon() {
+    let mut n = Net::new(100, 70, 2);
+    n.wide_arcs = true;
+    let r = run(&n, 1);
+    let most = r.in_a_minute.iter().max().unwrap();
+    assert_eq!(*most as usize, GROUP_HELP_COPIES);
+}
+
 #[test]
 #[ignore = "the report's table: cargo test --release -p hp-group -- --ignored --nocapture"]
 fn table() {
@@ -741,8 +1009,7 @@ fn table() {
                 for members in [30, 250] {
                     let mut n = Net::new(members, stamp, contacts);
                     f(&mut n);
-                    let (s, missed, each, writer, busiest) = many(&n, 200);
-                    println!("{name:16} {members:4} members, {contacts} contacts, stamp {stamp:3} ms: 95 % {s:5.1} s, missed {:.2} %, stamps each {each:.2} writer {writer} busiest {busiest}", missed * 100.0);
+                    println!("{name:16} {members:4} members, {contacts} contacts, stamp {stamp:3} ms: {}", many(&n, 200));
                 }
             }
         }
@@ -767,14 +1034,52 @@ fn table_of_faults() {
         ("clock 70 s behind", |n| n.behind_ms = 70_000),
         ("wide arcs by a cheat", |n| n.wide_arcs = true),
     ];
-    for (name, f) in faults {
+    // all of them take two minutes; ONLY=clock does the rows with that in their name
+    let only = std::env::var("ONLY").unwrap_or_default();
+    for (name, f) in faults.into_iter().filter(|x| x.0.contains(&only)) {
         for contacts in [0, 4] {
             for stamp in [70, 385] {
                 let mut n = Net::new(250, stamp, contacts);
                 f(&mut n);
-                let (s, missed, each, writer, busiest) = many(&n, if n.wide_arcs { 20 } else { 200 });
-                println!("{name:22} {contacts} contacts, stamp {stamp:3} ms: 95 % {s:6.1} s, missed {:.2} %, stamps each {each:.2} writer {writer} busiest {busiest}", missed * 100.0);
+                println!("{name:22} {contacts} contacts, stamp {stamp:3} ms: {}", many(&n, if n.wide_arcs { 6 } else { 200 }));
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "the report's table: cargo test --release -p hp-group -- --ignored --nocapture"]
+fn table_of_quiet_and_busy() {
+    type Case = (&'static str, u64, fn(&mut Net));
+    let cases: [Case; 6] = [
+        ("no message for an hour", 200, |n| n.knows = Some(0)),
+        ("8 in the hour before", 200, |n| n.knows = Some(130)),
+        ("10 a minute", 4, |n| (n.messages, n.every_ms) = (30, 6_000)),
+        ("20 a minute", 4, |n| (n.messages, n.every_ms) = (60, 3_000)),
+        ("20 a minute, no limits", 4, |n| (n.messages, n.every_ms, n.help) = (60, 3_000, (9_999, 99_999))),
+        ("10 a minute, 10 write", 4, |n| (n.messages, n.every_ms, n.writers) = (30, 6_000, Some(10))),
+    ];
+    for (name, runs, f) in cases {
+        for contacts in [0, 2, 4] {
+            for stamp in [70, 385] {
+                let mut n = Net::new(250, stamp, contacts);
+                f(&mut n);
+                println!("{name:22} {contacts} contacts, stamp {stamp:3} ms: {}", many(&n, runs));
+            }
+        }
+    }
+}
+
+/// Every second message goes to all with big arcs. The times are those of the others.
+#[test]
+#[ignore = "the report's table: cargo test --release -p hp-group -- --ignored --nocapture"]
+fn table_of_an_attack() {
+    let limits = [("both limits", (GROUP_HELP_COPIES, GROUP_HELP_RATE)), ("120 a minute", (GROUP_HELP_COPIES, 120)), ("48 copies alone", (GROUP_HELP_COPIES, 99_999))];
+    for (name, help) in limits {
+        for (members, contacts, stamp) in [(250, 0, 70), (250, 0, 385), (100, 4, 70), (100, 4, 385)] {
+            let mut n = Net::new(members, stamp, contacts);
+            (n.messages, n.every_ms, n.wide_arcs, n.spares, n.help) = (16, 4_000, true, true, help);
+            println!("{name:16} {members:3} members, {contacts} contacts, stamp {stamp:3} ms: {}", many(&n, 4));
         }
     }
 }

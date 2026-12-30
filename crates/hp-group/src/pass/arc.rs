@@ -47,12 +47,37 @@ impl Arc {
     }
 
     pub fn contains(&self, place: u16) -> bool {
-        self.offset(place) < self.to.wrapping_sub(self.from)
+        self.offset(place) < self.len()
     }
 
     /// How far `place` lies behind the arc's beginning, going up.
     fn offset(&self, place: u16) -> u16 {
         place.wrapping_sub(self.from)
+    }
+
+    /// How many places it has.
+    fn len(&self) -> u16 {
+        self.to.wrapping_sub(self.from)
+    }
+
+    /// `part` isn't empty and lies in this arc.
+    pub fn holds(&self, part: &Arc) -> bool {
+        !part.is_empty() && self.contains(part.from) && part.len() <= self.len() - self.offset(part.from)
+    }
+
+    /// What is left of the arc without these arcs, which lie in it. They may overlap.
+    pub fn without(&self, parts: &[Arc]) -> Vec<Arc> {
+        let mut gone: Vec<(u16, u16)> = parts.iter().filter(|p| self.holds(p)).map(|p| (self.offset(p.from), p.len())).collect();
+        gone.sort_unstable();
+        let mut out = Vec::new();
+        let mut at = 0u16;
+        for (from, len) in gone.into_iter().chain([(self.len(), 0)]) {
+            if from > at {
+                out.push(Arc { from: self.from.wrapping_add(at), to: self.from.wrapping_add(from) });
+            }
+            at = at.max(from.saturating_add(len));
+        }
+        out
     }
 
     /// Cuts the arc into at most `parts` arcs that lie end to end and together are the arc, places
@@ -142,6 +167,29 @@ mod tests {
                 let all: usize = n.iter().sum();
                 assert!(cut.len() < parts || n.iter().all(|k| k.abs_diff(all / parts) <= 1 + 2 * extra), "{n:?}");
             }
+        }
+    }
+
+    #[test]
+    fn what_is_left_of_an_arc() {
+        let a = Arc { from: 65_000, to: 1_000 };
+        let arc = |from, to| Arc { from, to };
+        for (part, inside) in [(a, true), (arc(65_000, 65_001), true), (arc(999, 1_000), true), (arc(65_500, 3), true), (arc(999, 1_001), false), (arc(64_999, 65_002), false), (arc(5, 5), false), (arc(500, 65_400), false)] {
+            assert_eq!(a.holds(&part), inside, "{part:?}");
+        }
+        assert_eq!(a.without(&[]), [a]);
+        assert!(a.without(&[a]).is_empty());
+        assert_eq!(a.without(&[arc(65_500, 3)]), [arc(65_000, 65_500), arc(3, 1_000)]);
+        assert_eq!(a.without(&[arc(900, 1_000), arc(65_000, 65_100), arc(65_050, 65_200), arc(5, 5)]), [arc(65_200, 900)]);
+        assert_eq!(Arc::all_but(7).without(&[Arc { from: 8, to: 7 }]), []);
+        // place by place, with parts drawn at random
+        let e = EnvelopeId([3; 16]);
+        let at = |i: u8| place(&e, &MemberDevice { account: [i; 32], device: [0; 16] });
+        let parts: Vec<Arc> = (0..60).map(|i| arc(at(i), at(i + 1))).collect();
+        let rest = a.without(&parts);
+        for x in 0..=65_535u16 {
+            let open = a.contains(x) && !parts.iter().any(|p| a.holds(p) && p.contains(x));
+            assert_eq!(rest.iter().filter(|r| r.contains(x)).count(), usize::from(open));
         }
     }
 
