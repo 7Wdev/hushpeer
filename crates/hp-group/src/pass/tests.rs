@@ -80,8 +80,8 @@ impl One {
     }
 }
 
-fn which(d: &DeviceId) -> usize {
-    u64::from_be_bytes(*d.first_chunk().unwrap()) as usize - 1
+fn which(d: &MemberDevice) -> usize {
+    u64::from_be_bytes(*d.device.first_chunk().unwrap()) as usize - 1
 }
 
 fn flows(out: &[Output]) -> Vec<(usize, Arc)> {
@@ -629,6 +629,22 @@ fn whoever_is_no_member_any_more_gets_nothing() {
     let sent_ms = o.now;
     let out = o.step(Input::Write { e, seq: 2, sent_ms });
     assert_eq!(flows(&out).iter().map(|f| f.0).collect::<Vec<_>>(), [1]);
+}
+
+/// A device chooses its own id, so a cheat can link one that has another member's.
+#[test]
+fn a_device_with_somebody_elses_id_takes_nothing_from_them() {
+    let mut o = One::new(10, &[], &[]);
+    let copy_of_3 = MemberDevice { account: [0xee; 32], ..device(3) };
+    o.step(Input::Members((0..10).map(device).chain([copy_of_3]).collect()));
+    let out = o.write();
+    let mut to = Vec::new();
+    let mut left = out;
+    while let Some(Output::Copy { copy, to: t, .. }) = left.iter().find(|x| matches!(x, Output::Copy { .. })).cloned() {
+        to.push(t);
+        left = o.step(Input::Left { copy });
+    }
+    assert!(to.contains(&device(3)) && to.contains(&copy_of_3) && to.len() == 10);
 }
 
 /// However often the same message comes with an arc, a device makes at most one copy for each other.

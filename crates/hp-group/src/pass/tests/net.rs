@@ -77,10 +77,10 @@ enum What {
 
 const START: u64 = 1_000_000_000;
 
-pub fn device(i: usize) -> DeviceId {
+pub fn device(i: usize) -> MemberDevice {
     let mut d = [0u8; 16];
     d[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
-    d
+    MemberDevice { account: *hp_crypto::hash(&(i as u64 / 2).to_be_bytes()).first_chunk().unwrap(), device: d }
 }
 
 pub struct Dice(TestRng);
@@ -127,8 +127,8 @@ pub fn run(net: &Net, seed: u64) -> Run {
     if let Some(b) = links[0].first().filter(|_| net.bad_contact) {
         bad[*b] = true;
     }
-    let all: Vec<DeviceId> = (0..n).map(device).collect();
-    let index: HashMap<DeviceId, usize> = all.iter().enumerate().map(|(i, d)| (*d, i)).collect();
+    let all: Vec<MemberDevice> = (0..n).map(device).collect();
+    let index: HashMap<MemberDevice, usize> = all.iter().enumerate().map(|(i, d)| (*d, i)).collect();
     let mut now = START;
     let mut dev: Vec<Pass> = (0..n).map(|i| Pass::new(device(i), net.stamp_ms)).collect();
     for i in (0..n).filter(|i| on[*i]) {

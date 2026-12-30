@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use super::arc::DeviceId;
+use super::arc::MemberDevice;
 use super::params::*;
 
 /// At most `max` in any `window_ms`.
@@ -37,7 +37,7 @@ struct Writer {
 }
 
 pub(super) struct Rates {
-    writers: BTreeMap<DeviceId, Writer>,
+    writers: BTreeMap<MemberDevice, Writer>,
     blind: Window,
 }
 
@@ -48,7 +48,7 @@ impl Rates {
 
     /// Whether this envelope of `writer` is still one that others pass on; counted if it is.
     /// `seq` 0 is a control object, and each of those counts (all of them have it).
-    pub(super) fn writer(&mut self, writer: DeviceId, seq: u64, now_ms: u64) -> bool {
+    pub(super) fn writer(&mut self, writer: MemberDevice, seq: u64, now_ms: u64) -> bool {
         let w = self.writers.entry(writer).or_insert_with(|| Writer {
             short: Window::new(GROUP_RATE, GROUP_RATE_MS),
             day: Window::new(GROUP_RATE_DAY, GROUP_RATE_DAY_MS),
@@ -91,7 +91,7 @@ impl Rates {
 mod tests {
     use super::*;
 
-    const W: DeviceId = [1; 16];
+    const W: MemberDevice = MemberDevice { account: [1; 32], device: [1; 16] };
 
     #[test]
     fn sixty_messages_in_ten_minutes_and_each_window_moves() {
@@ -103,7 +103,7 @@ mod tests {
         assert!(!r.writer(W, 61, 599_999));
         assert!(r.writer(W, 61, 600_000), "the first is 10 min old");
         assert!(!r.writer(W, 62, 600_001), "the second isn't");
-        assert!(r.writer([2; 16], 1, 60_000), "each device has its own");
+        assert!(r.writer(MemberDevice { account: [2; 32], ..W }, 1, 60_000), "each device has its own");
     }
 
     #[test]

@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rand_core::CryptoRng;
 
-pub use arc::{place, Arc, DeviceId, EnvelopeId};
+pub use arc::{place, Arc, MemberDevice, EnvelopeId};
 use params::*;
 use rate::Rates;
 
@@ -36,7 +36,7 @@ use rate::Rates;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Came {
     /// As a `Flow` frame over a link that is bound to this member device.
-    Link(DeviceId),
+    Link(MemberDevice),
     /// In a bundle, from an anchor or a mailbox. The number is the engine's own name for this copy:
     /// [`Output::Ack`] says it again.
     Relay(u64),
@@ -45,7 +45,7 @@ pub enum Came {
 /// What an envelope says once it is open and its message is taken (spec §5.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Opened {
-    pub writer: DeviceId,
+    pub writer: MemberDevice,
     /// The counter of `GroupPart`; 0 for a control object.
     pub seq: u64,
     pub sent_ms: u64,
@@ -54,10 +54,10 @@ pub struct Opened {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Input {
     /// All devices of all members, by this device's log. Its own id may be among them.
-    Members(Vec<DeviceId>),
+    Members(Vec<MemberDevice>),
     /// A direct link is bound to this device.
-    LinkUp(DeviceId),
-    LinkDown(DeviceId),
+    LinkUp(MemberDevice),
+    LinkDown(MemberDevice),
     /// HLD §7.4: battery low, or the system saves it. Such a device passes nothing on for others.
     Paused(bool),
     /// How long a stamp takes this device.
@@ -75,10 +75,10 @@ pub enum Input {
     /// The own anchor has looked for the last time and found nobody who announces the tag.
     Nobody { copy: u64 },
     /// A valid ack from this device: of `e`, or of anything else that this device sent it.
-    Acked { device: DeviceId, e: Option<EnvelopeId> },
+    Acked { device: MemberDevice, e: Option<EnvelopeId> },
     /// Layouts §5.4, over the link bound to `device`.
-    Took { device: DeviceId, e: EnvelopeId, arc: Arc, yes: bool },
-    Served { device: DeviceId, e: EnvelopeId, arc: Arc, acks: u16 },
+    Took { device: MemberDevice, e: EnvelopeId, arc: Arc, yes: bool },
+    Served { device: MemberDevice, e: EnvelopeId, arc: Arc, acks: u16 },
     /// The time of [`Pass::next_at`] has come.
     Tick,
 }
@@ -86,18 +86,18 @@ pub enum Input {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Output {
     /// Give the envelope with this arc over the link bound to `to`.
-    Flow { to: DeviceId, e: EnvelopeId, arc: Arc },
+    Flow { to: MemberDevice, e: EnvelopeId, arc: Arc },
     /// Stamp a bundle with the envelope and this arc for `to`, and hand it to the own anchor. Say
     /// [`Input::Left`] then: the next one comes only after it.
-    Copy { copy: u64, to: DeviceId, e: EnvelopeId, arc: Arc, seems_on: bool },
+    Copy { copy: u64, to: MemberDevice, e: EnvelopeId, arc: Arc, seems_on: bool },
     /// The ordinary ack of the copy that came as `Came::Relay(came)` may go.
     Ack { came: u64 },
-    Took { to: DeviceId, e: EnvelopeId, arc: Arc, yes: bool },
-    Served { to: DeviceId, e: EnvelopeId, arc: Arc, acks: u16 },
+    Took { to: MemberDevice, e: EnvelopeId, arc: Arc, yes: bool },
+    Served { to: MemberDevice, e: EnvelopeId, arc: Arc, acks: u16 },
 }
 
 struct Message {
-    writer: Option<DeviceId>,
+    writer: Option<MemberDevice>,
     seq: u64,
     /// Until when an arc of it is good (rule 5).
     until_ms: u64,
@@ -110,17 +110,17 @@ struct Message {
     /// Rule 1 is done.
     told: bool,
     /// Who has it for certain: the writer, who gave it to us, who acked it.
-    have: BTreeSet<DeviceId>,
+    have: BTreeSet<MemberDevice>,
     /// Who got it from us over a link.
-    given: BTreeSet<DeviceId>,
+    given: BTreeSet<MemberDevice>,
     /// Whoever of these answered that it didn't take it.
-    lacks: BTreeSet<DeviceId>,
+    lacks: BTreeSet<MemberDevice>,
     /// Who has a bundle from us, made or in the queue.
-    sent: BTreeSet<DeviceId>,
+    sent: BTreeSet<MemberDevice>,
     /// Linked devices that didn't take or serve an arc of it: they get no other one.
-    idle: BTreeSet<DeviceId>,
+    idle: BTreeSet<MemberDevice>,
     /// All members by their places for this message, as of `members_no`. Empty until an arc comes.
-    ring: Vec<(u16, DeviceId)>,
+    ring: Vec<(u16, MemberDevice)>,
     ring_no: u64,
     /// What we serve ourselves, with a copy for each.
     alone_in: Vec<Arc>,
@@ -130,7 +130,7 @@ struct Message {
 struct Duty {
     e: EnvelopeId,
     /// To whom we owe "served", and for which arc.
-    giver: Option<(DeviceId, Arc)>,
+    giver: Option<(MemberDevice, Arc)>,
     open: usize,
     acks: u16,
 }
@@ -161,12 +161,12 @@ impl Way {
 struct Piece {
     duty: u64,
     e: EnvelopeId,
-    to: DeviceId,
+    to: MemberDevice,
     /// Empty for a copy that is `to`'s alone.
     arc: Arc,
     seems_on: bool,
     /// Who has had this arc by way of relays and didn't answer, `to` included.
-    tried: BTreeSet<DeviceId>,
+    tried: BTreeSet<MemberDevice>,
     way: Way,
 }
 
@@ -183,13 +183,13 @@ struct Held {
 
 /// One device's part in passing on one group's messages.
 pub struct Pass {
-    me: DeviceId,
-    members: BTreeSet<DeviceId>,
+    me: MemberDevice,
+    members: BTreeSet<MemberDevice>,
     /// Goes up with each change of `members`.
     members_no: u64,
-    links: BTreeSet<DeviceId>,
+    links: BTreeSet<MemberDevice>,
     /// The last ack of each device.
-    acked_ms: BTreeMap<DeviceId, u64>,
+    acked_ms: BTreeMap<MemberDevice, u64>,
     paused: bool,
     stamp_ms: u64,
     messages: BTreeMap<EnvelopeId, Message>,
@@ -210,7 +210,7 @@ pub struct Pass {
 /// A device that an arc's holder has to serve.
 #[derive(Clone, Copy)]
 struct Lacking {
-    device: DeviceId,
+    device: MemberDevice,
     place: u16,
     on: bool,
 }
@@ -232,7 +232,7 @@ fn draw<T>(v: &mut Vec<T>, n: usize, rng: &mut dyn CryptoRng) {
 }
 
 impl Pass {
-    pub fn new(me: DeviceId, stamp_ms: u64) -> Self {
+    pub fn new(me: MemberDevice, stamp_ms: u64) -> Self {
         Self {
             me,
             members: BTreeSet::new(),
@@ -339,7 +339,7 @@ impl Pass {
         self.pieces.iter().filter(|(_, p)| f(p)).map(|(id, _)| *id).collect()
     }
 
-    fn believed_on(&self, d: &DeviceId, now_ms: u64) -> bool {
+    fn believed_on(&self, d: &MemberDevice, now_ms: u64) -> bool {
         self.acked_ms.get(d).is_some_and(|t| now_ms < t.saturating_add(GROUP_ON_FOR_MS))
     }
 
@@ -425,7 +425,7 @@ impl Pass {
         ok && (opened.is_some() || !old_secret)
     }
 
-    fn serve(&mut self, e: EnvelopeId, giver: Option<(DeviceId, Arc)>, arc: Arc, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
+    fn serve(&mut self, e: EnvelopeId, giver: Option<(MemberDevice, Arc)>, arc: Arc, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
         let duty = self.duty(e, giver);
         self.hand(duty, arc, now_ms, rng, out);
         self.close(duty, 0, out);
@@ -455,7 +455,7 @@ impl Pass {
         }
     }
 
-    fn acked(&mut self, device: DeviceId, e: Option<EnvelopeId>, now_ms: u64, out: &mut Vec<Output>) {
+    fn acked(&mut self, device: MemberDevice, e: Option<EnvelopeId>, now_ms: u64, out: &mut Vec<Output>) {
         if !self.members.contains(&device) {
             return;
         }
@@ -472,7 +472,7 @@ impl Pass {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn took(&mut self, device: DeviceId, e: EnvelopeId, arc: Arc, yes: bool, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
+    fn took(&mut self, device: MemberDevice, e: EnvelopeId, arc: Arc, yes: bool, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
         let ids = self.pieces_where(|p| p.to == device && p.e == e && p.arc == arc && matches!(p.way, Way::Taking { .. }));
         if yes {
             for id in ids {
@@ -521,19 +521,19 @@ impl Pass {
     // --- serving an arc -------------------------------------------------------------------------
 
     /// Rule 1: marks the links that get the message now, and says which.
-    fn tell(&mut self, e: &EnvelopeId) -> Vec<DeviceId> {
+    fn tell(&mut self, e: &EnvelopeId) -> Vec<MemberDevice> {
         let Some(m) = self.messages.get_mut(e) else { return Vec::new() };
         if m.told {
             return Vec::new();
         }
         m.told = true;
-        let to: Vec<DeviceId> = self.links.iter().filter(|d| !m.have.contains(*d)).copied().collect();
+        let to: Vec<MemberDevice> = self.links.iter().filter(|d| !m.have.contains(*d)).copied().collect();
         m.given.extend(to.iter().copied());
         to
     }
 
     /// A new duty, open until [`Self::close`].
-    fn duty(&mut self, e: EnvelopeId, giver: Option<(DeviceId, Arc)>) -> u64 {
+    fn duty(&mut self, e: EnvelopeId, giver: Option<(MemberDevice, Arc)>) -> u64 {
         let id = self.id();
         self.duties.insert(id, Duty { e, giver, open: 1, acks: 0 });
         id
@@ -550,7 +550,7 @@ impl Pass {
             m.ring.sort_unstable();
         }
         let Some(m) = self.messages.get(e) else { return Vec::new() };
-        let has = |d: &DeviceId| m.have.contains(d) || m.sent.contains(d) || (m.given.contains(d) && !m.lacks.contains(d));
+        let has = |d: &MemberDevice| m.have.contains(d) || m.sent.contains(d) || (m.given.contains(d) && !m.lacks.contains(d));
         m.ring
             .iter()
             .filter(|(place, d)| arc.is_none_or(|a| a.contains(*place)) && !has(d))
@@ -567,7 +567,7 @@ impl Pass {
         let (alone, until_ms) = (m.alone, m.until_ms);
         let cost_ms = u64::try_from(lacking.len()).unwrap_or(u64::MAX).saturating_mul(self.stamp_ms);
         if !alone && cost_ms > GROUP_SHARE_OVER_MS && now_ms.saturating_add(GROUP_SHARE_WAIT_MS) <= until_ms {
-            let mut helpers: Vec<DeviceId> =
+            let mut helpers: Vec<MemberDevice> =
                 self.links.iter().filter(|h| Some(**h) != giver && !m.idle.contains(*h) && !m.lacks.contains(*h)).copied().collect();
             let most = cost_ms.saturating_add(GROUP_SHARE_OVER_MS / 2) / GROUP_SHARE_OVER_MS;
             draw(&mut helpers, usize::try_from(most).unwrap_or(usize::MAX).max(1), rng);
@@ -594,9 +594,9 @@ impl Pass {
     }
 
     /// An arc for one of the devices in it, by way of relays; if there is none to ask, we serve it.
-    fn give(&mut self, duty: u64, e: &EnvelopeId, arc: Arc, mut tried: BTreeSet<DeviceId>, now_ms: u64, rng: &mut dyn CryptoRng) {
+    fn give(&mut self, duty: u64, e: &EnvelopeId, arc: Arc, mut tried: BTreeSet<MemberDevice>, now_ms: u64, rng: &mut dyn CryptoRng) {
         let lacking: Vec<Lacking> = self.lacking(e, Some(arc), now_ms).into_iter().filter(|l| !tried.contains(&l.device)).collect();
-        let on: Vec<DeviceId> = lacking.iter().filter(|l| l.on).map(|l| l.device).collect();
+        let on: Vec<MemberDevice> = lacking.iter().filter(|l| l.on).map(|l| l.device).collect();
         let until_ms = self.messages.get(e).map_or(0, |m| m.until_ms);
         match on.get(below(on.len(), rng)) {
             Some(to) if lacking.len() > 1 && in_time(now_ms, until_ms) => {
@@ -630,7 +630,7 @@ impl Pass {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn piece(&mut self, duty: u64, e: EnvelopeId, to: DeviceId, arc: Arc, seems_on: bool, tried: BTreeSet<DeviceId>, way: Way) -> u64 {
+    fn piece(&mut self, duty: u64, e: EnvelopeId, to: MemberDevice, arc: Arc, seems_on: bool, tried: BTreeSet<MemberDevice>, way: Way) -> u64 {
         let id = self.id();
         self.pieces.insert(id, Piece { duty, e, to, arc, seems_on, tried, way });
         if let Some(d) = self.duties.get_mut(&duty) {
@@ -738,7 +738,7 @@ impl Pass {
 }
 
 impl Message {
-    fn new(writer: Option<DeviceId>, from_ms: u64, now_ms: u64, told: bool) -> Self {
+    fn new(writer: Option<MemberDevice>, from_ms: u64, now_ms: u64, told: bool) -> Self {
         Self {
             writer,
             seq: 0,
@@ -765,7 +765,7 @@ fn in_time(now_ms: u64, until_ms: u64) -> bool {
 }
 
 /// The message alone, for those of `plain` that got no arc with it.
-fn give_plain(e: EnvelopeId, plain: Vec<DeviceId>, out: &mut Vec<Output>) {
-    let with_arc: BTreeSet<DeviceId> = out.iter().filter_map(|o| if let Output::Flow { to, e: x, .. } = o { (*x == e).then_some(*to) } else { None }).collect();
+fn give_plain(e: EnvelopeId, plain: Vec<MemberDevice>, out: &mut Vec<Output>) {
+    let with_arc: BTreeSet<MemberDevice> = out.iter().filter_map(|o| if let Output::Flow { to, e: x, .. } = o { (*x == e).then_some(*to) } else { None }).collect();
     out.extend(plain.into_iter().filter(|d| !with_arc.contains(d)).map(|to| Output::Flow { to, e, arc: Arc::EMPTY }));
 }

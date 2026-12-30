@@ -2,7 +2,13 @@
 
 use hp_crypto::hash;
 
-pub type DeviceId = [u8; 16];
+/// A device of a member. **Its own id alone doesn't name it:** a device chooses that, so somebody
+/// could link one that has another member's, and that one would go without messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MemberDevice {
+    pub account: [u8; 32],
+    pub device: [u8; 16],
+}
 
 /// `E` of layouts §2.2: names an envelope without its arc, so it is the same at everybody.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -16,12 +22,14 @@ pub struct Arc {
     pub to: u16,
 }
 
-/// A device's place for one message: `u16(BLAKE3(E ‖ device_id)[0..2])`.
-pub fn place(e: &EnvelopeId, device: &DeviceId) -> u16 {
-    let mut m = [0u8; 32];
-    let (a, b) = m.split_at_mut(16);
+/// A device's place for one message: `u16(BLAKE3(E ‖ account_id ‖ device_id)[0..2])`.
+pub fn place(e: &EnvelopeId, d: &MemberDevice) -> u16 {
+    let mut m = [0u8; 64];
+    let (a, rest) = m.split_at_mut(16);
+    let (b, c) = rest.split_at_mut(32);
     a.copy_from_slice(&e.0);
-    b.copy_from_slice(device);
+    b.copy_from_slice(&d.account);
+    c.copy_from_slice(&d.device);
     let [x, y, ..] = hash(&m);
     u16::from_be_bytes([x, y])
 }
@@ -99,16 +107,14 @@ mod tests {
     }
 
     #[test]
-    fn a_place_hangs_on_the_message_and_on_the_device() {
+    fn a_place_hangs_on_the_message_the_account_and_the_device() {
         let (e, f) = (EnvelopeId([1; 16]), EnvelopeId([2; 16]));
-        let (d, g) = ([3u8; 16], [4u8; 16]);
-        let mut whole = [0u8; 32];
-        whole[..16].copy_from_slice(&e.0);
-        whole[16..].copy_from_slice(&d);
-        let h = hash(&whole);
+        let d = MemberDevice { account: [5; 32], device: [3; 16] };
+        let h = hash(&[vec![1; 16], vec![5; 32], vec![3; 16]].concat());
         assert_eq!(place(&e, &d), u16::from_be_bytes([h[0], h[1]]));
-        assert_ne!(place(&e, &d), place(&f, &d));
-        assert_ne!(place(&e, &d), place(&e, &g));
+        for (e, d) in [(f, d), (e, MemberDevice { device: [4; 16], ..d }), (e, MemberDevice { account: [6; 32], ..d })] {
+            assert_ne!(place(&e, &d), u16::from_be_bytes([h[0], h[1]]));
+        }
     }
 
     /// However it is cut: end to end, nothing left out, nothing twice, no part empty.
@@ -117,7 +123,7 @@ mod tests {
         let dev = |i: u32| {
             let mut d = [0u8; 16];
             d[..4].copy_from_slice(&i.to_be_bytes());
-            d
+            MemberDevice { account: [0; 32], device: d }
         };
         for seed in 0u8..40 {
             let e = EnvelopeId([seed; 16]);
