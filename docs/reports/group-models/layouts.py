@@ -15,19 +15,19 @@ is_("  in an answer to a gap request", small - 16, 217)
 is_("the longest content in parts, 0x17 (8)", 8 * big, 2264); is_("the longest content in parts, 0x06 (8)", 8 * small, 1864)
 # --- control objects: each in one part, also in a small group
 ctl = {"OpNotice": 32 + REF + anchors(2), "SenderKey": 4 + 4 + 32 * 3 + 8, "Hello": 32 + 32 + 8 + 4 + 1, "Ask, 24 ids of 8 B": 2 + 24 * 8,
-       "Ask, 6 ids of 32 B": 2 + 6 * 32, "Heads, 4 and 8": 8 + 8 + 1 + 4 * 32 + 1 + 8 * 8, "Secret": 32 + 32 + 32, "Welcome": 32 + REF + anchors(2), "MailboxGroupKey": 1 + 1 + 1 + 32 + 32}
-for n, want in zip(ctl, (198, 112, 77, 194, 194, 210, 96, 198, 67)):
+       "Ask, 6 ids of 32 B": 2 + 6 * 32, "Heads, 4 and 8": 8 + 8 + 1 + 1 + 4 * 32 + 1 + 8 * 8, "Secret": 32 + 32 + 32, "Welcome": 32 + REF + anchors(2), "MailboxGroupKey": 1 + 1 + 1 + 32 + 32}
+for n, want in zip(ctl, (198, 112, 77, 194, 194, 211, 96, 198, 67)):
     is_(n, ctl[n], want); checks.append(co(0, ctl[n]) <= small)
-is_("the largest of them fits a 0x06 (left over)", small - co(0, max(ctl.values())), 10)
+is_("the largest of them fits a 0x06 (left over)", small - co(0, max(ctl.values())), 9)
 # --- an operation
 head = lambda p: 1 + 1 + 32 + 32 + 16 + 8 + 8 + 1 + 32 * p + 1 + 2
 is_("an operation without parents and body", head(0) + KEY + SIG, 5459)
-body = {"Create, name of 20 B": 16 + 1 + 1 + 4 + 21 + 2 + 1, "Add, one by hand": 1 + 104 + 1, "Add, 16": 1 + 16 * 104 + 1, "Add, one by a link": 1 + 104 + 1 + 12, "Remove, 2 devices": 32 + 1 + 1 + 2 * 16,
-        "Leave": 0, "SetRole": 33, "Mute, 2 devices": 32 + 8 + 1 + 2 * 16, "SetPolicy, 498 devices": 3 + 2 + 498 * 16, "TransferOwner": 40, "Accept": 32,
+body = {"Create, name of 20 B": 16 + 1 + 1 + 4 + 21 + 2 + 1, "Add, one by hand": 1 + 104 + 1, "Add, 16": 1 + 16 * 104 + 1, "Add, one by a link": 1 + 104 + 1 + 12, "Remove, 2 devices": 32 + 1 + 8 + 1 + 2 * 16,
+        "Leave": 0, "SetRole": 33, "Mute, 2 devices": 32 + 8 + 8 + 1 + 2 * 16, "SetPolicy, 498 devices": 3 + 8 + 2 + 498 * 16, "TransferOwner": 40, "Accept": 32,
         "Devices, 2": 1 + 32 + REF + anchors(2) + 1 + 2 * 48 + 1, "RotateSecret": 64}
-for n, want in zip(body, (46, 106, 1666, 118, 66, 0, 33, 73, 7973, 40, 32, 297, 64)): is_("  body of " + n, body[n], want)
+for n, want in zip(body, (46, 106, 1666, 118, 74, 0, 33, 81, 7981, 40, 32, 297, 64)): is_("  body of " + n, body[n], want)
 is_("a first Devices, with the join key's pair", head(1) + body["Devices, 2"] + 2 * (KEY + SIG), 11145)
-is_("the largest: SetPolicy, 2 000 devices, 8 parents", head(8) + 3 + 2 + 2000 * 16 + KEY + SIG, 37720)
+is_("the largest: SetPolicy, 2 000 devices, 8 parents", head(8) + 3 + 8 + 2 + 2000 * 16 + KEY + SIG, 37728)
 # --- the welcome
 person = 32 + 1 + 1 + 8 + 32 + REF + anchors(2) + 1 + 2 * 48
 is_("one member of 2 devices in the state object", person, 337); is_("250 of them", 250 * person, 84250)
