@@ -281,6 +281,8 @@ pub fn scan_html(input: &[u8]) -> (String, String) {
     let mut og_title = None;
     let mut og_desc = None;
     let mut desc = None;
+    // whether a `</title` may still come: a page of nothing but open titles is looked through once
+    let mut closes = true;
     let mut pos = 0;
     while let Some(i) = lower[pos..].find('<') {
         let start = pos + i;
@@ -288,9 +290,10 @@ pub fn scan_html(input: &[u8]) -> (String, String) {
         let tag_end = start + j;
         let tag = &lower[start + 1..tag_end];
         let tag_orig = &text[start + 1..tag_end];
-        if tag.starts_with("title") && title.is_none() {
-            if let Some(k) = lower[tag_end + 1..].find("</title") {
-                title = Some(text[tag_end + 1..tag_end + 1 + k].to_string());
+        if tag.starts_with("title") && title.is_none() && closes {
+            match lower[tag_end + 1..].find("</title") {
+                Some(k) => title = Some(text[tag_end + 1..tag_end + 1 + k].to_string()),
+                None => closes = false,
             }
         } else if tag.starts_with("meta") {
             let prop = attr(tag, tag_orig, "property").or_else(|| attr(tag, tag_orig, "name")).map(|p| p.to_ascii_lowercase());
@@ -432,6 +435,16 @@ mod tests {
         let long = format!("<title>{}</title>", "x".repeat(1000));
         assert_eq!(scan_html(long.as_bytes()).0.len(), 200);
         assert_eq!(scan_html(b"<<<<>>>>&&&;"), (String::new(), String::new()));
+    }
+
+    /// A page of nothing but open titles is read once, not once for each of them, which took
+    /// 6 s for 1 MB (150,000 searches; release build, a busy PC).
+    #[test]
+    fn a_page_of_open_titles_is_read_once() {
+        let page = "<title>".repeat(PREVIEW_MAX_BYTES / 7);
+        let t = std::time::Instant::now();
+        assert_eq!(scan_html(page.as_bytes()), (String::new(), String::new()));
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
     }
 
     /// The fuzz finding: a title cut at 200 bytes right after a separator ended with a space.
