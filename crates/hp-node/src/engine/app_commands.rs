@@ -1,5 +1,6 @@
-//! The app's commands on own devices and mailboxes (M5a §8): `ListOwnDevices`, `ListMailboxes`,
-//! `ExcludeMailbox`. The first two only read. None of them, nor any other command, changes what this
+//! The app's commands on own devices and mailboxes (M5a §8), `ListOwnDevices`, `ListMailboxes`,
+//! `ExcludeMailbox`, and on a contact (M1a §9, §10), `ShowSafetyCode`, `SetVerified`,
+//! `SetNickname`. Those that list or show only read. None of them, nor any other command, changes what this
 //! device does for others (D17): an exclusion is about who holds this account's own bundles.
 
 use super::*;
@@ -13,6 +14,9 @@ mod tests;
 /// How far the stored sighting of an own device may lag behind: at most one write an hour for each.
 const SEEN_WRITE_EVERY_MS: u64 = 3_600_000;
 
+/// A contact, the user's own name for it, and whether its safety code was compared.
+type ContactRow = ([u8; 32], Option<String>, bool);
+
 impl Live {
     /// Answers one of the commands above, with an event or an error; any other is refused.
     pub(super) fn app_command(&mut self, id: CommandId, c: &Command, ev: &mpsc::UnboundedSender<Event>, now: u64, rng: &mut dyn CryptoRng) {
@@ -20,7 +24,10 @@ impl Live {
             Command::ListOwnDevices => self.own_devices(now).map(|items| Some(Event::OwnDevices { items })),
             Command::ListMailboxes => self.mailboxes().map(Some),
             Command::ExcludeMailbox { conv, excluded } => self.exclude_mailbox(conv, *excluded, now, rng).map(|()| None),
-            _ => Err((ErrorKind::Invalid, "not a command on devices or mailboxes".into())),
+            Command::ShowSafetyCode { conv } => self.safety_code(conv).map(Some),
+            Command::SetVerified { conv, verified } => self.change_contact(conv, None, Some(*verified), now, rng),
+            Command::SetNickname { conv, nickname } => self.change_contact(conv, Some(nickname), None, now, rng),
+            _ => Err((ErrorKind::Invalid, "not a command on devices, mailboxes or a contact".into())),
         };
         match answer {
             Ok(Some(e)) => {
@@ -76,6 +83,52 @@ impl Live {
         mailbox_store::set_excluded(&mut self.store, hk, &own, &peer, excluded, now, rng).map_err(storage)
     }
 
+    /// The contact of `conv`, with the user's name for it and whether its safety code was compared.
+    fn contact_row(&self, conv: &ConvId) -> Result<ContactRow, (ErrorKind, String)> {
+        let row = match self.peer_of(&conv.0) {
+            Some(p) if p == self.account.account_id => return Err((ErrorKind::Invalid, "own account".into())),
+            Some(p) => contact_marks(&self.store, &p).map_err(storage)?.map(|(nick, verified)| (p, nick, verified)),
+            None => None,
+        };
+        row.ok_or((ErrorKind::NotFound, "conversation".into()))
+    }
+
+    /// Nothing has proven yet that `peer`'s device is of the account it claims (M1a §6.9).
+    fn unproven(&self, peer: &[u8; 32]) -> Result<bool, (ErrorKind, String)> {
+        Ok(account::contact_state(&self.store, peer).map_err(storage)? != Some(false))
+    }
+
+    fn safety_code(&self, conv: &ConvId) -> Result<Event, (ErrorKind, String)> {
+        let (peer, _, verified) = self.contact_row(conv)?;
+        if self.unproven(&peer)? {
+            return Err((ErrorKind::NotYet, "the contact's list of devices is not here yet".into()));
+        }
+        let own = self.account.account_id;
+        let words = hp_identity::safety::safety_words(&own, &peer).iter().map(|w| (*w).to_string()).collect();
+        Ok(Event::SafetyCode { conv: *conv, words, digits: hp_identity::safety::safety_digits(&own, &peer), verified })
+    }
+
+    /// The contact's row, with its op for the own other devices (M5a §4.1, kind 3).
+    fn change_contact(&mut self, conv: &ConvId, nickname: Option<&String>, verified: Option<bool>, now: u64, rng: &mut dyn CryptoRng) -> Result<Option<Event>, (ErrorKind, String)> {
+        let (peer, nick, was) = self.contact_row(conv)?;
+        if verified == Some(true) && self.unproven(&peer)? {
+            return Err((ErrorKind::NotYet, "the contact's list of devices is not here yet".into()));
+        }
+        let new_nick = match nickname {
+            Some(n) if n.len() > hp_wire::consts::DISPLAY_NAME_MAX => return Err((ErrorKind::Invalid, "nickname longer than 64 bytes".into())),
+            Some(n) => Some(hp_identity::names::normalize_name(n.as_bytes())).filter(|n| !n.is_empty()),
+            None => nick.clone(),
+        };
+        let new_verified = verified.unwrap_or(was);
+        if (&new_nick, new_verified) == (&nick, was) {
+            return Ok(None);
+        }
+        hp_identity::syncstore::update_contact_with_op(&mut self.store, &self.account, &peer, new_nick.as_deref(), new_verified, now, rng).map_err(storage)?;
+        // both are in the backup (M5a §6.2)
+        self.backup_changed();
+        Ok(Some(Event::ContactChanged { conv: *conv, nickname: new_nick, verified: new_verified }))
+    }
+
     /// Own other device `d` was heard from: kept for the choice's chooser (§5.2), and stored for
     /// `ListOwnDevices` if what is stored is an hour old or more, or ahead of the clock.
     pub(super) fn own_device_heard(&mut self, d: [u8; 16], now: u64) {
@@ -110,6 +163,11 @@ impl Live {
 
 fn storage(e: impl std::fmt::Debug) -> (ErrorKind, String) {
     (ErrorKind::Storage, format!("{e:?}"))
+}
+
+/// The user's own name for contact `acc` and its verified mark; `None`: no contact.
+pub(super) fn contact_marks(store: &Store, acc: &[u8; 32]) -> Result<Option<(Option<String>, bool)>, hp_store::StoreError> {
+    Ok(store.conn().query_row("SELECT nickname, verified FROM contact WHERE account_id = ?1", [&acc[..]], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0))).optional()?)
 }
 
 /// The label of own other device `d` and when it was last heard, as stored.

@@ -306,6 +306,7 @@ impl Engine {
                         | Command::ListConversations
                         | Command::ListOwnDevices
                         | Command::ListMailboxes
+                        | Command::ShowSafetyCode { .. }
                         | Command::LoadMessages { .. }
                         | Command::Stats
                         | Command::FetchPreview { .. }

@@ -58,7 +58,7 @@ impl E {
         self.next += 1;
         self.eng.input(EngineInput::Command(self.next, c));
         self.eng.commit_and_release();
-        std::iter::from_fn(|| self.evr.try_recv().ok()).filter(|e| matches!(e, Event::OwnDevices { .. } | Event::Mailboxes { .. } | Event::Error { .. })).collect()
+        std::iter::from_fn(|| self.evr.try_recv().ok()).filter(|e| matches!(e, Event::OwnDevices { .. } | Event::Mailboxes { .. } | Event::SafetyCode { .. } | Event::ContactChanged { .. } | Event::Conversations(_) | Event::Error { .. })).collect()
     }
 
     fn devices(&mut self) -> Vec<OwnDeviceItem> {
@@ -273,4 +273,80 @@ fn a_device_that_another_own_device_adds_or_removes_is_named_to_the_app() {
     assert_eq!(e.devices().len(), 3);
     assert_eq!(takes(&mut e, false, T0 + 2_000), vec![Event::DeviceRevoked { device: DeviceId(r), root_exposed_if_unlocked: true }]);
     assert_eq!(e.devices().len(), 2);
+}
+
+fn refused(v: &[Event]) -> ErrorKind {
+    match v {
+        [Event::Error { command: Some(_), kind, .. }] => *kind,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// HLD §5.3, M1a §10: the code the app shows is the pair's, and the same whichever side asks. The
+/// mark that it was compared and the user's own name last over a restart, and the own other device
+/// hears of them, for its app too.
+#[test]
+fn a_contact_is_compared_marked_and_named() {
+    let mut e = E::new("app-safety", 332, T0);
+    let (conv, own) = (ConvId(conv_of(&B)), e.live().account.account_id);
+    let code = |v: Vec<Event>| match &v[..] {
+        [Event::SafetyCode { conv: c, words, digits, verified }] => {
+            assert_eq!(*c, conv);
+            (words.join(" "), digits.clone(), *verified)
+        }
+        other => panic!("{other:?}"),
+    };
+    // as B's side makes it
+    let (words, digits) = (hp_identity::safety::safety_words(&B, &own).join(" "), hp_identity::safety::safety_digits(&B, &own));
+    assert_eq!(code(e.ask(Command::ShowSafetyCode { conv })), (words.clone(), digits.clone(), false));
+
+    // the own devices know the contact by its `ContactAdded`, without which no op about it is made
+    e.live().store.conn().execute("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (1, ?1, 1, ?2)", params![&B[..], &[1u8; 16][..]]).unwrap();
+    let changed = |nickname: Option<&str>, verified| vec![Event::ContactChanged { conv, nickname: nickname.map(Into::into), verified }];
+    assert_eq!(e.ask(Command::SetVerified { conv, verified: true }), changed(None, true));
+    assert_eq!(e.ask(Command::SetVerified { conv, verified: true }), [], "it is so already");
+    assert_eq!(e.ask(Command::SetNickname { conv, nickname: "  Aunt\u{202e}  Bee ".into() }), changed(Some("Aunt Bee"), true), "normalised, and the mark stays");
+    assert_eq!(e.ask(Command::SetNickname { conv, nickname: "Aunt Bee".into() }), []);
+    assert_eq!(refused(&e.ask(Command::SetNickname { conv, nickname: "x".repeat(65) })), ErrorKind::Invalid);
+    let op: i64 = {
+        let n = e.n;
+        e.live().store.conn().query_row("SELECT count(*) FROM sync_pending WHERE to_device = ?1 AND kind = 3 AND key = ?2", params![&n[..], &B[..]], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(op, 1, "the own other device gets it");
+
+    let mut e = e.restarted(T0 + 1_000);
+    assert_eq!(code(e.ask(Command::ShowSafetyCode { conv })), (words, digits, true));
+    e.live().contacts.get_mut(&B).unwrap().announced = true;
+    match &e.ask(Command::ListConversations)[..] {
+        [Event::Conversations(v)] => assert_eq!((v.len(), v[0].nickname.as_deref(), v[0].verified), (1, Some("Aunt Bee"), true)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.ask(Command::SetNickname { conv, nickname: " ".into() }), changed(None, true), "taken away");
+    assert_eq!(e.ask(Command::SetVerified { conv, verified: false }), changed(None, false));
+
+    // the own other device's op: this app hears of it too
+    let (ev, mut rng) = (e.eng.ev.clone(), TestRng::seeded(6));
+    e.live().store.conn().execute("UPDATE contact SET nickname = 'Bea', verified = 1 WHERE account_id = ?1", params![&B[..]]).unwrap();
+    while e.evr.try_recv().is_ok() {}
+    assert!(e.live().sync_effect(hp_identity::syncstore::Effect::ContactChanged(B), &ev, &mut rng));
+    assert_eq!(std::iter::from_fn(|| e.evr.try_recv().ok()).collect::<Vec<_>>(), changed(Some("Bea"), true));
+}
+
+/// M1a §6.9: a contact whose account nothing has proven yet can't be marked: the code is made of
+/// the account it claims, so it would fit whoever writes in its name. Nor can the own account, or
+/// what is no contact.
+#[test]
+fn an_unproven_contact_is_not_marked() {
+    let mut e = E::new("app-safety-prov", 333, T0);
+    let (conv, own) = (ConvId(conv_of(&B)), e.live().account.account_id);
+    e.live().store.conn().execute("UPDATE contact SET provisional = 1, provisional_until_ms = ?1", params![(T0 + HOUR) as i64]).unwrap();
+    assert_eq!(refused(&e.ask(Command::ShowSafetyCode { conv })), ErrorKind::NotYet);
+    assert_eq!(refused(&e.ask(Command::SetVerified { conv, verified: true })), ErrorKind::NotYet);
+    assert!(matches!(&e.ask(Command::SetNickname { conv, nickname: "Bee".into() })[..], [Event::ContactChanged { verified: false, .. }]), "a name of one's own is no claim");
+    for c in [ConvId([7; 16]), ConvId(conv_of(&own))] {
+        let k = refused(&e.ask(Command::ShowSafetyCode { conv: c }));
+        assert!(matches!(k, ErrorKind::NotFound | ErrorKind::Invalid), "{k:?}");
+        let k = refused(&e.ask(Command::SetVerified { conv: c, verified: true }));
+        assert!(matches!(k, ErrorKind::NotFound | ErrorKind::Invalid), "{k:?}");
+    }
 }
