@@ -34,8 +34,9 @@ check("InvitePrekey key is invite_tag || prekey_id (4, BE)", W.key_bytes(10, byt
 # --- digest ----------------------------------------------------------------------------------------
 ds = {k: bytes([k]) * 16 for k in W.DIGEST_KINDS}
 body = W.encode_digest_body(ds)
-check("SyncDigest body is 290 B", len(body) == 290)
-check("SyncDigest as a SyncOp is 320 B", len(W.encode_op(21, 1, dev, body)) == 320)
+NK = len(W.DIGEST_KINDS)                     # 24, or 25 with HeardAhead (M5c-layouts §4)
+check(f"SyncDigest body is {1 + 17 * NK} B", len(body) == 1 + 17 * NK)
+check(f"SyncDigest as a SyncOp is {31 + 17 * NK} B", len(W.encode_op(21, 1, dev, body)) == 31 + 17 * NK)
 check("digest round trip", W.parse_digest_body(body) == ds)
 check("count 16: OutOfRange(SyncLen)", err(W.parse_digest_body, b"\x10" + body[1:]) == "OutOfRange(SyncLen)")
 swapped = body[:1] + body[18:35] + body[1:18] + body[35:]
@@ -44,7 +45,7 @@ rep12 = body[:1 + 17 * 11] + b"\x0c" + body[1 + 17 * 11 + 1:]
 check("kind 12 in a digest: OutOfRange(SyncKind)", err(W.parse_digest_body, rep12) == "OutOfRange(SyncKind)")
 check("short digest: Truncated", err(W.parse_digest_body, body[:-1]) == "Truncated")
 check("extra byte: TrailingBytes", err(W.parse_digest_body, body + b"\0") == "TrailingBytes")
-check("empty digests differ per kind", len({W.digest(k, []) for k in W.DIGEST_KINDS}) == 17)
+check("empty digests differ per kind", len({W.digest(k, []) for k in W.DIGEST_KINDS}) == NK)
 
 # --- list ------------------------------------------------------------------------------------------
 ents = [E(i) for i in range(1, 4)]
@@ -113,6 +114,12 @@ check("own exact repeats are kept once", W.sort_entries(3, [E(1), E(1)]) == [E(1
 # --- SyncOp header ---------------------------------------------------------------------------------
 op = W.encode_op(21, 5, dev, body)
 check("SyncOp ver 0x01 is refused: UnknownVersion", err(W.parse_op_header, b"\x01" + op[1:]) == "UnknownVersion")
+check("SyncOp ver 0x02 is refused: UnknownVersion", err(W.parse_op_header, b"\x02" + op[1:]) == "UnknownVersion")
+check("SyncOp kind 30 (kept for piece 4): OutOfRange(SyncKind)",
+      err(W.parse_op_header, op[:1] + b"\x1e" + op[2:]) == "OutOfRange(SyncKind)")
+check("SyncOp kind 28 only with HeardAhead", (err(W.parse_op_header, op[:1] + b"\x1c" + op[2:]) is None) == W.HEARD_AHEAD)
+check("SyncOp kinds 23 to 27, 29 and 31 are taken", all(err(W.parse_op_header, op[:1] + bytes([k]) + op[2:]) is None
+                                                         for k in (23, 24, 25, 26, 27, 29, 31)))
 check("SyncOp len not the rest: OutOfRange(SyncLen)", err(W.parse_op_header, op + b"\0") == "OutOfRange(SyncLen)")
 
 # --- device rules ----------------------------------------------------------------------------------

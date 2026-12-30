@@ -50,13 +50,21 @@ def parse_aks(x):
 
 
 def parse_blob(plain):
-    """M5a §7.4 AccountBackupV2, strictly: the header, sections 1 to 9 each once and in order, the pad."""
-    assert plain[0] == 0x02 and len(plain) % V.BACKUP_V2_STEP == 0
+    """M5a §7.4 AccountBackupV2, strictly: the header, sections 1 to 9 and 11 each once and in order,
+    the pad. BACKUP_V2_VERSION 3 (M5c-layouts §6): blocks of 98 B, contact flag 4, invites of 201 B
+    with key_secret, and section 11's ops."""
+    import os as _os
+    sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "blocking"))
+    import devlink as DL
+    import layout_vectors as LV
+    import sync_wire as W
+    assert plain[0] == V.BACKUP_V2_VERSION and len(plain) % V.BACKUP_V2_STEP == 0
     body_len = int.from_bytes(plain[29:33], "big")
     body, pad = plain[33:33 + body_len], plain[33 + body_len:]
     assert not any(pad) and len(plain) == -(-(33 + body_len) // V.BACKUP_V2_STEP) * V.BACKUP_V2_STEP
     off, counts = 0, []
-    for want in range(1, 10):
+    prev3, prev11 = None, None
+    for want in list(range(1, 10)) + [11]:
         sec, count = body[off], int.from_bytes(body[off + 1:off + 3], "big")
         assert sec == want
         off += 3
@@ -71,7 +79,7 @@ def parse_blob(plain):
                 off += 1 + body[off]
                 off += 1 + body[off]
                 flags = body[off]
-                assert flags & ~3 == 0
+                assert flags & ~7 == 0
                 off += 1
                 parse_aks(body[off:off + 318])
                 off += 318
@@ -83,12 +91,28 @@ def parse_blob(plain):
                 if flags & 2:
                     assert any(body[off:off + 32])
                     off += 32
+            elif sec == 3:
+                e = body[off:off + 98]
+                k3 = e[24:56] + e[0:24]                 # account ‖ counter ‖ device_id
+                assert prev3 is None or k3 > prev3
+                prev3 = k3
+                assert any(e[8:24]) and any(e[66:98]) and 1 <= e[64] <= 3 and e[65] in (0, 1)
+                off += 98
+            elif sec == 11:
+                ln = int.from_bytes(body[off:off + 2], "big")
+                op = body[off + 2:off + 2 + ln]
+                kind, _, _, ob = W.parse_op_header(op)
+                assert kind in (23, 24, 27, 28, 29, 31) and LV.check(kind, ob) is None
+                k11 = (kind, DL.op_key(kind, op))
+                assert prev11 is None or k11 > prev11
+                prev11 = k11
+                off += 2 + ln
             else:
-                size = {3: 41, 4: 82, 5: 169, 6: 68, 8: 8, 9: 4}.get(sec)
+                size = {4: 82, 5: 201, 6: 68, 8: 8, 9: 4}.get(sec)
                 if sec == 7:
                     size = 1 + {1: 1, 2: 1, 3: 4, 4: 65}[body[off]]
                 if sec == 5:
-                    assert body[off + 8] == 2
+                    assert body[off + 8] == 2 and any(body[off + 74:off + 106])   # key_secret, not zero
                 off += size
         counts.append(count)
     assert off == body_len
@@ -139,7 +163,7 @@ def main():
             data = b"".join(b(R[f"piece_{i}"])[3:] for i in range(n))
             assert data.hex() == R["sealed"]
             key = prims.derive(V.ACCOUNT_BACKUP, b(I["root_seed"]), 32)
-            pl = prims.aead_open(key, data[:12], V.NET_RECOVERY_BACKUP + b"\x02" + b(I["account_id"]), data[12:])
+            pl = prims.aead_open(key, data[:12], V.NET_RECOVERY_BACKUP + bytes([V.BACKUP_V2_VERSION]) + b(I["account_id"]), data[12:])
             assert pl.hex() == R["plain"]
             counts = parse_blob(pl)
             print(f"  {c}: sections {counts}")

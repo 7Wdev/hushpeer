@@ -1,6 +1,11 @@
 """Runs the M5a §4.4 lost-op repair vectors and writes ../vectors/m5a-sync.kat.
 
-Usage: python sync_vectors.py          (deterministic; nothing here is random, §4.4)
+Usage: python sync_vectors.py [--heard-ahead]    (deterministic; nothing here is random, §4.4)
+
+Version 3 (M5c-layouts a65adaa8 §4 and §7, orch 2026-12-30): SYNC_VERSION 3 in every header, and
+the digest has M5c's kinds 23 to 27, 29 and 31 as well: 24 kinds. With --heard-ahead, kind 28 too
+(25 kinds), should HeardAhead stay. The scenarios of parts 5 and 6 use kinds 1 to 20 only: the
+store rules of M5c's kinds are not in sync_sm.
 
 Parts:
   1. key_hash for every hashed kind, under a fixed root_seed;
@@ -16,6 +21,10 @@ kinds 1-20 are given by kind, key and id (Q-S6).
 """
 
 import os
+import sys
+
+if "--heard-ahead" in sys.argv:
+    os.environ["HP_HEARD_AHEAD"] = "1"
 
 import prims
 import sync_wire as W
@@ -66,7 +75,10 @@ class Kat:
 def sample_keys():
     return {1: (X,), 2: (X, DEV["C"]), 3: (X,), 4: (X,), 5: (X, 5, DEV["A"]), 6: (X, 5, DEV["A"]), 7: (ACCT,), 8: (pat(5, 8),),
             9: (pat(5, 8),), 10: (pat(5, 8), 7), 11: (pat(5, 8),), 13: (2,), 14: (pat(6, 16),), 15: (3,),
-            16: (Y,), 17: (Y,), 18: (DEV["B"],)}
+            16: (Y,), 17: (Y,), 18: (DEV["B"],),
+            # M5c's kinds (M5c-layouts §4)
+            23: (X, T0, 1, pat(8, 4) + bytes(28)), 24: (X, DEV["C"]), 25: (X,), 26: (0x40000123,),
+            27: (bytes(32), T0), 28: (5, 9, DEV["B"], DEV["A"]), 29: (), 31: (Y, pat(9, 8), 1)}
 
 
 def part_bytes(kat):
@@ -75,6 +87,8 @@ def part_bytes(kat):
     kat.add("root_seed and sync_hash_key = derive_key(hushpeer/v1/sync/key-hash, root_seed)",
             root_seed=ROOT_SEED, sync_hash_key=shk)
     for kind, fields in sample_keys().items():
+        if kind not in W.KEY_LEN:
+            continue
         k = W.key_bytes(kind, *fields)
         kat.add(None, kind=kind, key=k, key_hash=W.key_hash(shk, kind, k))
     kat.add("one key, two kinds: unrelated hashes", kind_a=1, kind_b=3,
@@ -89,7 +103,7 @@ def part_bytes(kat):
             digest=W.digest(3, ents))
     ds = {k: W.digest(k, ents if k == 3 else []) for k in W.DIGEST_KINDS}
     body = W.encode_digest_body(ds)
-    kat.add("SyncDigest body (290 B) and SyncOp (kind 21, counter 41, device A)", body=body,
+    kat.add(f"SyncDigest body ({len(body)} B, {len(W.DIGEST_KINDS)} kinds) and SyncOp (kind 21, counter 41, device A)", body=body,
             op=W.encode_op(W.K_DIGEST, 41, DEV["A"], body))
 
     kat.add("===== part 3: SyncList encodings", part="list")

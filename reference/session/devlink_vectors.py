@@ -9,9 +9,14 @@ records (`name = hex`, `text:` for text, `int:` for numbers).
 """
 
 import os
+import sys
+
+if "--heard-ahead" in sys.argv:             # kind 28 as an Op record kind too
+    os.environ["HP_HEARD_AHEAD"] = "1"
 
 import devlink as D
 import prims
+import sync_wire as W
 from devlink_sm import E, N, pattern, E_DEVICE, N_DEVICE
 
 C_DEVICE = pattern(0x0C, 16)                  # a third own device
@@ -49,26 +54,47 @@ SYNC_BLOCK_KEY = SYNC_X + D.u64(5) + SYNC_DEV  # Q-S17: account_id ‖ counter �
 DV_UNBLOCK_KEY = SYNC_BLOCK_KEY                # the transferred kind 6 row's key (its Block's key)
 
 
+SYNC_S = pattern(0x53, 32)                    # the Block's S (never zero)
+
+
+def block_op(account, blocked_ms, source, S, counter, device):
+    """M5c-layouts §4 kind 5 with its header: account ‖ blocked_ms ‖ source ‖ again (0) ‖ S ‖
+    told_count (0) ‖ 8 free places."""
+    body = account + D.u64(blocked_ms) + D.u8(source) + D.u8(0) + S + D.u8(0) + bytes(128)
+    return W.encode_op(5, counter, device, body)
+
+
+def came_op(account, at_ms, number, counter, device):
+    """Kind 23: a given key (way 1): by = the number ‖ 28 zero bytes; day, n and named zero."""
+    body = account + D.u64(at_ms) + D.u8(1) + D.u32(number) + bytes(28) + bytes(6)
+    return W.encode_op(23, counter, device, body)
+
+
 def sync_bodies():
-    """The four synthetic sync bodies, by vector name: a ContactPrekey row (48 B key), a Block row
-    with its own blocked_ms and source, the Unblock that names it (both 56 B keys), and one SyncGone."""
+    """The synthetic sync bodies, by vector name: a ContactPrekey row (48 B key), the Unblock that
+    names Block (5, SYNC_DEV) (56 B key), one SyncGone, and (DEVLINK_VERSION 3, M5c-layouts §6) the
+    Block itself and a Came as Op records."""
     return {
         "devrec_sync_lww_prekey": (18, D.encode_sync_lww(2, SYNC_X + pattern(0xD1, 16), 3, SYNC_DEV, 0)),
-        "devrec_sync_lww_block": (18, D.encode_sync_lww(5, SYNC_BLOCK_KEY, 5, SYNC_DEV, 0, None, (T0, 1))),
         "devrec_sync_lww_unblock": (18, D.encode_sync_lww(6, SYNC_BLOCK_KEY, 6, SYNC_DEV, 0, (5, SYNC_DEV))),
         "devrec_sync_gone": (22, D.encode_sync_gone(4, pattern(0x4B, 8), 2, SYNC_DEV)),
+        "devrec_op_block": (24, block_op(SYNC_X, T0, 1, SYNC_S, 5, SYNC_DEV)),
+        "devrec_op_came": (24, came_op(SYNC_X, T0 - 1000, 0x123, 4, SYNC_DEV)),
     }
 
 
 def sync_records():
+    """SyncLww, then SyncGone (sorted), then the Op records (by kind and key: 5 before 23)."""
     b = sync_bodies()
-    return [D.record(*b[n]) for n in ("devrec_sync_lww_prekey", "devrec_sync_lww_block", "devrec_sync_lww_unblock",
-                                      "devrec_sync_gone")] + [D.record(22, D.encode_sync_gone(6, pattern(0x6B, 8), 4, SYNC_DEV))]
+    return ([D.record(*b[n]) for n in ("devrec_sync_lww_prekey", "devrec_sync_lww_unblock", "devrec_sync_gone")]
+            + [D.record(22, D.encode_sync_gone(6, pattern(0x6B, 8), 4, SYNC_DEV))]
+            + [D.record(*b[n]) for n in ("devrec_op_block", "devrec_op_came")])
 
 
 def part_records(kat):
     """The §7.3 record vectors by name: record = kind (1) ‖ ver (1) ‖ len (4) ‖ body."""
-    kat.add("===== record vectors (§7.3 rows 18, 22 and 23; Q-S17, orch 2026-12-18 and 2026-12-21)", part="records")
+    kat.add("===== record vectors (§7.3 rows 18, 22, 23 and 24; Q-S17, orch 2026-12-18 and 2026-12-21; "
+            "DEVLINK_VERSION 3, M5c-layouts §6)", part="records")
     for name, (kind, body) in sync_bodies().items():
         D.check_record_body(D.record(kind, body))
         kat.add(None, name=name, record_kind=kind, body_len=len(body), record=D.record(kind, body))
@@ -87,10 +113,11 @@ def pat_x(seed, n):
 
 
 def cross_bodies():
-    """The four record vectors built from the Rust side's inputs (orch, 2026-12-18)."""
+    """The four record vectors built from the Rust side's inputs (orch, 2026-12-18). Version 3: the
+    Block is an Op record (24), with one new input, its S = pat(0x53, 32)."""
     key = pat_x(0x41, 32) + D.u64(98) + pat_x(0x4D, 16)
     return {
-        "devrec_sync_lww_block": (18, D.encode_sync_lww(5, key, 98, pat_x(0x4D, 16), 0, None, (1770000000013, 2))),
+        "devrec_op_block": (24, block_op(pat_x(0x41, 32), 1770000000013, 2, pat_x(0x53, 32), 98, pat_x(0x4D, 16))),
         "devrec_sync_lww_unblock": (18, D.encode_sync_lww(6, key, 100, pat_x(0x4C, 16), 1770000000012,
                                                           (98, pat_x(0x4D, 16)))),
         "devrec_sync_gone": (22, D.encode_sync_gone(6, pat_x(0x4F, 8), 102, pat_x(0x50, 16))),
@@ -100,7 +127,7 @@ def cross_bodies():
 
 def part_cross(kat):
     kat.add("===== cross record vectors from the Rust side's inputs (pat: rotl8(((i*31)+seed) mod 256, 3) "
-            "xor (i >> 8)); bodies compared, framing ver 0x02", part="cross_records")
+            "xor (i >> 8)); bodies compared, framing ver 0x03", part="cross_records")
     for name, (kind, body) in cross_bodies().items():
         D.check_record_body(D.record(kind, body))
         kat.add(None, name=name, record_kind=kind, body_len=len(body), body=body, record=D.record(kind, body))

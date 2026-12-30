@@ -77,11 +77,12 @@ try:
     check("an inner message of the wrong size aborts", False)
 except D.Abort:
     check("an inner message of the wrong size aborts", True)
-for mt, body, name in ((D.HELLO, b"\x02" + bytes(100), "a Hello of the wrong size"),
-                       (D.CONFIRM, b"\x01" + bytes(32), "ver 0x01 (retired; DEVLINK_VERSION is 0x02)"),
-                       (D.CONFIRM, b"\x03" + bytes(32), "an unknown ver"),
-                       (0x09, b"\x02", "an unknown msg_type"),
-                       (D.ABORT, b"\x02\x0d", "an Abort reason 13")):
+for mt, body, name in ((D.HELLO, b"\x03" + bytes(100), "a Hello of the wrong size"),
+                       (D.CONFIRM, b"\x01" + bytes(32), "ver 0x01 (retired; DEVLINK_VERSION is 0x03)"),
+                       (D.CONFIRM, b"\x02" + bytes(32), "ver 0x02 (retired with M5c)"),
+                       (D.CONFIRM, b"\x04" + bytes(32), "an unknown ver"),
+                       (0x09, b"\x03", "an unknown msg_type"),
+                       (D.ABORT, b"\x03\x0d", "an Abort reason 13")):
     try:
         D.check_body(mt, body)
         check(f"{name} is rejected", False)
@@ -106,26 +107,23 @@ try:
 except D.Abort as a:
     check("a wrongly sized inner message aborts with BadRecord", a.reason == D.BAD_RECORD)
 check("HistoryEnd is inner type 0x0B with 9 B of plaintext", D.I_HISTORY_END == 0x0B and D.INNER_LEN[0x0B] == 9)
-check("records carry ver 0x02", D.record(1, b"x")[1] == 0x02)
-check("the sealed AD starts with 0x02", D.ad(D.DIR_EN, 0, bytes(32))[0] == 0x02)
+check("records carry ver 0x03", D.record(1, b"x")[1] == 0x03)
+check("the sealed AD starts with 0x03", D.ad(D.DIR_EN, 0, bytes(32))[0] == 0x03)
 check("LinkCode stays ver 0x01", good[0] == 0x01)
 
-# SyncLww (§7.3 row 18, 68-123 B): ... ‖ tombstone_until_ms ‖ undoes (24) ‖ blocked_ms (8) ‖ source (1)
+# SyncLww (§7.3 row 18, DEVLINK_VERSION 3, 59-114 B): ... ‖ tombstone_until_ms ‖ undoes (24); no
+# blocked_ms and source (M5c-layouts §6). Kinds 1-20 without 5, and 25 (orch, 2026-12-30)
 X, DEV = bytes([0x58]) * 32, bytes([0xE0]) * 16
 BK = X + D.u64(5) + DEV                               # Q-S17: a Block's key, 56 B
-blk = D.encode_sync_lww(5, BK, 5, DEV, 0, None, (1_766_000_000_000, 1))
 unb = D.encode_sync_lww(6, BK, 6, DEV, 0, (5, DEV))
 pre = D.encode_sync_lww(2, X + DEV, 3, DEV, 0)
-check("a SyncLww body with a 56 B key is 123 B", len(blk) == 123 and len(unb) == 123)
-check("a SyncLww body with a 1 B key is 68 B", len(D.encode_sync_lww(13, b"\x01", 1, DEV, 0)) == 68)
-check("a ContactPrekey row (48 B key) is 115 B and parses", len(pre) == 115 and D.parse_sync_lww(pre)[1] == X + DEV)
-check("a Block row parses with its own blocked_ms and source",
-      D.parse_sync_lww(blk) == (5, BK, 5, DEV, 0, None, (1_766_000_000_000, 1)))
-check("an Unblock row parses and names its Block", D.parse_sync_lww(unb) == (6, BK, 6, DEV, 0, (5, DEV), None))
-check("undoes then blocked_ms then source end the body",
-      unb[-33:] == D.u64(5) + DEV + bytes(9) and blk[-9:] == D.u64(1_766_000_000_000) + b"\x01")
-check("source 3 is accepted on kind 5", D.parse_sync_lww(blk[:-1] + b"\x03")[6][1] == 3)
-check("blocked_ms 0 with a source is accepted on kind 5", D.parse_sync_lww(blk[:-9] + bytes(8) + b"\x02")[6] == (0, 2))
+ans = D.encode_sync_lww(25, X, 7, DEV, 0)
+check("a SyncLww body with a 56 B key is 114 B", len(unb) == 114)
+check("a SyncLww body with a 1 B key is 59 B", len(D.encode_sync_lww(13, b"\x01", 1, DEV, 0)) == 59)
+check("a ContactPrekey row (48 B key) is 106 B and parses", len(pre) == 106 and D.parse_sync_lww(pre)[1] == X + DEV)
+check("an Unblock row parses and names its Block", D.parse_sync_lww(unb) == (6, BK, 6, DEV, 0, (5, DEV)))
+check("undoes ends the body", unb[-24:] == D.u64(5) + DEV)
+check("an Answered row (kind 25, the account) parses", D.parse_sync_lww(ans) == (25, X, 7, DEV, 0, None))
 
 
 def lww_rejects(body, why):
@@ -136,32 +134,54 @@ def lww_rejects(body, why):
         check(f"SyncLww {why} is refused with BadRecord", a.reason == D.BAD_RECORD)
 
 
-tail9 = bytes(9)
-lww_rejects(unb[:-33] + bytes(24) + tail9, "zero undoes on kind 6")
-lww_rejects(blk[:-33] + D.u64(5) + DEV + blk[-9:], "non-zero undoes on kind 5")
-lww_rejects(D.encode_sync_lww(1, X, 5, DEV, 0)[:-10] + b"\x01" + tail9, "one non-zero undoes byte on kind 1")
-lww_rejects(unb[:-33] + D.u64(0) + DEV + tail9, "kind 6 undoes counter 0")
-lww_rejects(unb[:-33] + D.u64(D.SYNC_COUNTER_MAX) + DEV + tail9, "kind 6 undoes counter SYNC_COUNTER_MAX")
-lww_rejects(unb[:-33] + D.u64(2 ** 64 - 1) + DEV + tail9, "kind 6 undoes counter u64 max")
-lww_rejects(unb[:-33] + D.u64(5) + bytes(16) + tail9, "kind 6 undoes zero device")
+lww_rejects(D.encode_sync_lww(5, BK, 5, DEV, 0), "of kind 5 (a Block goes as an Op record)")
+for k in (23, 24, 26, 27, 28, 29, 31):
+    lww_rejects(D.encode_sync_lww(k, X, 5, DEV, 0), f"of kind {k} (M5c's, as Op records)")
+lww_rejects(unb[:-24] + bytes(24), "zero undoes on kind 6")
+lww_rejects(D.encode_sync_lww(1, X, 5, DEV, 0)[:-1] + b"\x01", "one non-zero undoes byte on kind 1")
+lww_rejects(unb[:-24] + D.u64(0) + DEV, "kind 6 undoes counter 0")
+lww_rejects(unb[:-24] + D.u64(D.SYNC_COUNTER_MAX) + DEV, "kind 6 undoes counter SYNC_COUNTER_MAX")
+lww_rejects(unb[:-24] + D.u64(2 ** 64 - 1) + DEV, "kind 6 undoes counter u64 max")
+lww_rejects(unb[:-24] + D.u64(5) + bytes(16), "kind 6 undoes zero device")
 check("kind 6 undoes counter SYNC_COUNTER_MAX - 1 is accepted",
-      D.parse_sync_lww(unb[:-33] + D.u64(D.SYNC_COUNTER_MAX - 1) + DEV + tail9)[5] == (D.SYNC_COUNTER_MAX - 1, DEV))
-lww_rejects(blk[:-1] + b"\x00", "source 0 on kind 5")
-lww_rejects(blk[:-1] + b"\x04", "source 4 on kind 5")
-lww_rejects(unb[:-1] + b"\x01", "a source on kind 6")
-lww_rejects(unb[:-9] + D.u64(1) + b"\x00", "a blocked_ms on kind 6")
-lww_rejects(pre[:-9] + D.u64(1_766_000_000_000) + b"\x01", "blocked_ms and source on kind 2")
-lww_rejects(blk[:-9], "without blocked_ms and source (the 59-114 B layout)")
-lww_rejects(blk[:-33], "without undoes, blocked_ms and source (the 35-66 B layout)")
-lww_rejects(blk + b"\x00", "with a trailing byte")
+      D.parse_sync_lww(unb[:-24] + D.u64(D.SYNC_COUNTER_MAX - 1) + DEV)[5] == (D.SYNC_COUNTER_MAX - 1, DEV))
+lww_rejects(unb + bytes(9), "with blocked_ms and source (the version 2 layout)")
+lww_rejects(unb[:-24], "without undoes (the 35-66 B layout)")
+lww_rejects(unb + b"\x00", "with a trailing byte")
 lww_rejects(D.encode_sync_lww(13, b"\x01", 0, DEV, 0), "counter 0")
 lww_rejects(D.encode_sync_lww(13, b"\x01", D.SYNC_COUNTER_MAX, DEV, 0), "counter SYNC_COUNTER_MAX")
 lww_rejects(D.encode_sync_lww(13, b"\x01", 5, bytes(16), 0), "zero device_id")
 lww_rejects(D.encode_sync_lww(13, bytes(57), 5, DEV, 0), "key_len 57")
 check("key_len 56 is accepted", D.parse_sync_lww(D.encode_sync_lww(1, bytes(56), 5, DEV, 0))[1] == bytes(56))
-lww_rejects(b"\x05\x00" + bytes(65), "key_len 0")
+lww_rejects(b"\x01\x00" + bytes(56), "key_len 0")
 lww_rejects(D.encode_sync_lww(21, X, 5, DEV, 0), "kind 21")
 lww_rejects(D.encode_sync_lww(0, X, 5, DEV, 0), "kind 0")
+
+# Op (record 24, M5c-layouts §6): one sync op with its header, of kind 5, 23, 24, 26, 27, 29 or 31
+import devlink_vectors as DV  # noqa: E402
+OPB = DV.block_op(X, 1_766_000_000_000, 1, bytes([0x53]) * 32, 5, DEV)
+OPC = DV.came_op(X, 1_766_000_000_000 - 1000, 0x123, 4, DEV)
+
+
+def op_rejects(body, why):
+    try:
+        D.parse_op_record(body)
+        check(f"Op {why} is refused", False)
+    except D.Abort as a:
+        check(f"Op {why} is refused with BadRecord", a.reason == D.BAD_RECORD)
+
+
+check("an Op record of a Block parses, keyed by account || counter || device_id",
+      D.parse_op_record(OPB) == (5, X + D.u64(5) + DEV))
+check("an Op record of a Came parses, keyed by account || at_ms || way || by[..15]",
+      D.parse_op_record(OPC) == (23, OPC[30:86]))
+op_rejects(b"\x02" + OPB[1:], "with SYNC_VERSION 2")
+op_rejects(OPB[:1] + b"\x19" + OPB[2:], "of kind 25 (Answered stays in SyncLww)")
+op_rejects(OPB[:1] + b"\x01" + OPB[2:], "of kind 1")
+op_rejects(OPB[:1] + b"\x1c" + OPB[2:], "of kind 28 (HeardAhead is gone)") if not DV.W.HEARD_AHEAD else None
+op_rejects(OPB[:30 + 42] + bytes(32) + OPB[30 + 74:], "of a Block with S zero")
+op_rejects(OPB + b"\x00", "with a trailing byte")
+op_rejects(OPB[:-1], "one byte short")
 
 # SyncGone (§7.3 row 22, 33 B): kind (4, 5, 6, 11) ‖ key_hash (8) ‖ counter (8) ‖ device_id (16)
 KH = bytes([0x4B]) * 8
@@ -186,7 +206,7 @@ gone_rejects(D.encode_sync_gone(4, KH, 2, bytes(16)), "zero device_id")
 gone_rejects(g4[:-1], "of 32 B")
 gone_rejects(g4 + b"\x00", "of 34 B")
 try:
-    D.check_record_body(D.record(18, unb[:-33] + bytes(24) + tail9))
+    D.check_record_body(D.record(18, unb[:-24] + bytes(24)))
     check("N's state check refuses a bad SyncLww record", False)
 except D.Abort as a:
     check("N's state check refuses a bad SyncLww record with BadRecord", a.reason == D.BAD_RECORD)
@@ -223,19 +243,32 @@ check("a record between the SyncLww and SyncGone rows is refused", not order_ok(
 check("a SyncLww row after the SyncGone rows is refused", not order_ok([L, G(4, KH, 2), L]))
 check("a second run of SyncGone rows is refused", not order_ok([L, G(4, KH, 2), OTHER, G(5, KH, 2)]))
 check("SyncGone rows with no SyncLww rows are accepted", order_ok([OTHER, G(4, KH, 2), G(5, KH, 2), END]))
+OB, OC = D.record(24, OPB), D.record(24, OPC)
+check("Op records right behind the SyncGone rows, by kind and key, are accepted",
+      order_ok([OTHER, L, G(4, KH, 2), OB, OC, END]))
+check("Op records right behind the SyncLww rows when there is no SyncGone row are accepted",
+      order_ok([OTHER, L, OB, OC, END]))
+check("Op records alone are accepted", order_ok([OTHER, OB, OC, END]))
+check("Op records out of order are refused", not order_ok([L, G(4, KH, 2), OC, OB]))
+check("a repeated Op record is refused", not order_ok([L, G(4, KH, 2), OB, OB]))
+check("an Op record before the SyncGone rows is refused", not order_ok([L, OB, G(4, KH, 2)]))
+check("a record between the SyncGone rows and the Op records is refused", not order_ok([L, G(4, KH, 2), OTHER, OB]))
+check("a second run of Op records is refused", not order_ok([L, G(4, KH, 2), OB, OTHER, OC]))
 
-# cross vectors from the Rust side's inputs (orch, 2026-12-18): bodies only (its golden files frame
-# them with ver 0x01, which orch raised as a test-file mistake; the spec says 0x02)
-import devlink_vectors as DV  # noqa: E402
-RUST = {
-    "devrec_sync_lww_block": "05380a03fbf4ede6dfd0c9c2bbb4ada69f9089827b746d665f5049423b342d261f1000000000000000626a635c554e4738312a231c150e07fff000000000000000626a635c554e4738312a231c150e07fff000000000000000000000000000000000000000000000000000000000000000000000019c1c38a40d02",
+# cross vectors from the Rust side's inputs (orch, 2026-12-18): bodies only. Version 3: the SyncLww
+# bodies are the Rust side's version 2 bodies without their last 9 bytes (blocked_ms and source,
+# zero there); the Block is an Op record now, for which the Rust side has no value yet
+RUST_V2 = {
     "devrec_sync_lww_unblock": "06380a03fbf4ede6dfd0c9c2bbb4ada69f9089827b746d665f5049423b342d261f1000000000000000626a635c554e4738312a231c150e07fff00000000000000064625b544d463f3029221b140d06fef7e80000019c1c38a40c00000000000000626a635c554e4738312a231c150e07fff0000000000000000000",
-    "devrec_sync_gone": "067a736c655e5748410000000000000066827b746d665f5049423b342d261f1009",
+    "devrec_sync_lww_prekey": "0230120b04fcf5eee7d8d1cac3bcb5aea798918a837c756e6758514a433c352e2718110a03fbf4ede6dfd0c9c2bbb4ada69f0000000000000065726b645d564f4039322b241d160f00f80000000000000000000000000000000000000000000000000000000000000000000000000000000000",
 }
-RUST["devrec_sync_lww_prekey"] = "0230120b04fcf5eee7d8d1cac3bcb5aea798918a837c756e6758514a433c352e2718110a03fbf4ede6dfd0c9c2bbb4ada69f0000000000000065726b645d564f4039322b241d160f00f80000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+RUST_GONE = "067a736c655e5748410000000000000066827b746d665f5049423b342d261f1009"
 cb = DV.cross_bodies()
-for name, hx in RUST.items():
-    check(f"cross vector {name}: the body equals the Rust side's", cb[name][1].hex() == hx)
+for name, hx in RUST_V2.items():
+    check(f"cross vector {name}: the Rust side's version 2 body without blocked_ms and source",
+          hx.endswith("00" * 9) and cb[name][1].hex() == hx[:-18])
+check("cross vector devrec_sync_gone: the body equals the Rust side's", cb["devrec_sync_gone"][1].hex() == RUST_GONE)
+check("cross vector devrec_op_block: an Op record of kind 5 that parses", D.parse_op_record(cb["devrec_op_block"][1])[0] == 5)
 
 # LinkedBy (§7.3 kind 23, orch 2026-12-21): E's device_id, the very next record after OwnManifest
 from devlink_sm import E_DEVICE, N_DEVICE, pattern  # noqa: E402
@@ -257,7 +290,7 @@ def lb_result(recs, manifest=MAN):
         return str(a)
 
 
-check("LinkedBy is kind 23, 16 B, framed 23, ver 0x02, len", LB(E_DEVICE) == b"\x17\x02" + D.u32(16) + E_DEVICE)
+check("LinkedBy is kind 23, 16 B, framed 23, ver 0x03, len", LB(E_DEVICE) == b"\x17\x03" + D.u32(16) + E_DEVICE)
 check("the writer puts LinkedBy right after OwnManifest, before the first OwnPrekey",
       [r[0] for r in D.with_linked_by([R1, R2, R3, R3], E_DEVICE)] == [1, 2, 23, 3, 3])
 check("in place, naming E: accepted, and N learns E", lb_result([R1, R2, LB(E_DEVICE), R3, END23]) == E_DEVICE)

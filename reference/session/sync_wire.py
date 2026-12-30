@@ -5,13 +5,15 @@ Written from docs/spec/M5a-devices-mailboxes.md at 64d5ef8 (branch claude/m5a-sp
 §7.4-§7.7, only. Nothing here is random (§4.4).
 """
 
+import os
+
 import prims
 
 # --- constants (§7.5) and labels (§7.6) ----------------------------------------------------------
 L_SYNC_KEY_HASH = "hushpeer/v1/sync/key-hash"
 L_SYNC_DIGEST = "hushpeer/v1/sync/digest"
 
-SYNC_OP_VER = 0x02                  # §7.4: from step 6b; 0x01 is refused
+SYNC_OP_VER = 0x03                  # M5c-layouts §4 and §7: SYNC_VERSION 3, the header stays; 1, 2 refused
 SYNC_COUNTER_MAX = 1 << 63
 SYNC_COUNTER_JUMP = 1 << 32
 SYNC_KEY_HASH_LEN = 8
@@ -25,14 +27,23 @@ SYNC_DIGEST_GAP_MS = 3_600_000
 CONTENT_MAX = 65_535
 
 K_DIGEST, K_LIST = 21, 22
-DIGEST_KINDS = tuple(list(range(1, 12)) + list(range(13, 19)))      # 1-11, 13-18: 17 kinds
-assert len(DIGEST_KINDS) == 17
+# M5c-layouts §4 (a65adaa8): "In the digest: all of the new ones", 23 to 29 and 31. HeardAhead (28)
+# goes with RIDC (orch, 2026-12-30); HP_HEARD_AHEAD=1 keeps it, should the Stand-in object.
+HEARD_AHEAD = os.environ.get("HP_HEARD_AHEAD") == "1"
+M5C_KINDS = (23, 24, 25, 26, 27) + ((28,) if HEARD_AHEAD else ()) + (29, 31)
+DIGEST_KINDS = tuple(list(range(1, 12)) + list(range(13, 19))) + M5C_KINDS   # 1-11, 13-18, M5c's
+assert len(DIGEST_KINDS) == (25 if HEARD_AHEAD else 24)
 NOT_HASHED = (12, 19, 20)
+OP_KINDS = set(range(1, 23)) | set(M5C_KINDS)  # 30 is kept for piece 4
 K_AKS = 7
 
 # §4.4 key bytes, per kind
 KEY_LEN = {1: 32, 3: 32, 4: 32, 5: 56, 6: 56, 2: 48, 7: 32, 8: 8, 9: 8, 11: 8, 10: 12, 13: 1, 14: 16,
-           15: 1, 16: 32, 17: 32, 18: 16}
+           15: 1, 16: 32, 17: 32, 18: 16,
+           # M5c-layouts §4: Came, Mark, Answered, LinkShared, DoorOpened, HeardAhead, DoorList, BlockedBy
+           23: 56, 24: 48, 25: 32, 26: 4, 27: 40, 28: 41, 29: 1, 31: 41}
+if not HEARD_AHEAD:
+    del KEY_LEN[28]
 
 
 class WireError(Exception):
@@ -84,6 +95,26 @@ def key_bytes(kind, *fields):
     elif kind in (13, 15):
         (v,) = fields
         k = u8(v) if isinstance(v, int) else v
+    elif kind == 23:                         # account ‖ at_ms ‖ way ‖ by[..15]
+        account, at_ms, way, by = fields
+        k = account + u64(at_ms) + u8(way) + by[:15]
+    elif kind == 24:                         # account ‖ device_id
+        account, device_id = fields
+        k = account + device_id
+    elif kind == 26:                         # number
+        (number,) = fields
+        k = u32(number)
+    elif kind == 27:                         # the whole body: group ‖ at_ms
+        group, at_ms = fields
+        k = group + u64(at_ms)
+    elif kind == 28:                         # kind ‖ counter ‖ device_id ‖ the maker's device_id
+        k_, counter, device_id, maker = fields
+        k = u8(k_) + u64(counter) + device_id + maker
+    elif kind == 29:                         # one zero byte
+        k = bytes(1)
+    elif kind == 31:                         # account ‖ s_id ‖ state
+        account, s_id, state = fields
+        k = account + s_id + u8(state)
     else:
         (k,) = fields
     if kind not in KEY_LEN:
@@ -147,13 +178,13 @@ def digest(kind, sorted_entries):
 def encode_digest_body(digests):
     """digests: {kind: 16 B} for every digest kind."""
     assert sorted(digests) == list(DIGEST_KINDS)
-    return u8(17) + b"".join(u8(k) + digests[k] for k in DIGEST_KINDS)
+    return u8(len(DIGEST_KINDS)) + b"".join(u8(k) + digests[k] for k in DIGEST_KINDS)
 
 
 def parse_digest_body(b):
     if len(b) < 1:
         raise WireError("Truncated")
-    if b[0] != 17:
+    if b[0] != len(DIGEST_KINDS):
         raise WireError("OutOfRange(SyncLen)")
     out, o = {}, 1
     for want in DIGEST_KINDS:
@@ -281,7 +312,7 @@ def parse_op_header(b):
     if b[0] != SYNC_OP_VER:
         raise WireError("UnknownVersion")
     kind, counter, dev, ln = b[1], be(b[2:10]), b[10:26], be(b[26:30])
-    if not 1 <= kind <= 22:
+    if kind not in OP_KINDS:
         raise WireError("OutOfRange(SyncKind)")
     if not 1 <= counter < SYNC_COUNTER_MAX:
         raise WireError("OutOfRange(SyncCounter)")

@@ -17,6 +17,10 @@ import hashlib
 import os
 import sys
 
+if "--heard-ahead" in sys.argv:              # section 11 may then hold kind 28 too (none here)
+    sys.argv.remove("--heard-ahead")
+    os.environ["HP_HEARD_AHEAD"] = "1"
+
 import cover_vectors as cv
 import m5a_crypto as mc
 import prims
@@ -49,6 +53,7 @@ REINTRO_NOTICE_LEN = 266
 SETUP_CONTACT_LEN = 7176
 PREKEY_RECORD_LEN = 6860
 AKS_LEN = 318                                                 # Q-BR-18 (orch's layout, 2026-12-28)
+BACKUP_V2_VERSION = 0x03          # M5c-layouts §6 and §7: the blob's first byte and the AD's version byte
 
 
 def pattern(name, n):
@@ -282,18 +287,23 @@ def encode_blob(d):
     sec.append(u8(1) + u16(1) + aks(d["own"]) + d["beacon_seed"])
     cs = b""
     for c in d["contacts"]:
-        flags = (1 if c["verified"] else 0) | (2 if c["reintro_secret"] else 0)
+        flags = (1 if c["verified"] else 0) | (2 if c["reintro_secret"] else 0) | (4 if c["not_answered"] else 0)
         assert 1 <= len(c["devices"]) <= 8 and len(set(c["devices"])) == len(c["devices"])
         cs += (c["account_id"] + u8(len(c["name"])) + c["name"] + u8(len(c["nickname"])) + c["nickname"] + u8(flags)
                + aks(c["aks"]) + u8(len(c["devices"])) + b"".join(c["devices"]) + (c["reintro_secret"] or b""))
     sec.append(u8(2) + u16(len(d["contacts"])) + cs)
-    sec.append(u8(3) + u16(len(d["blocks"])) + b"".join(a + u64(t) + u8(s) for a, t, s in d["blocks"]))
+    # M5c-layouts §6: one entry for each Block that stands, 98 B, strictly ascending by account ‖ counter ‖ device_id
+    blocks = sorted(d["blocks"], key=lambda b: (b["account"], b["counter"], b["device_id"]))
+    ents = [u64(b["counter"]) + b["device_id"] + b["account"] + u64(b["blocked_ms"]) + u8(b["source"]) + u8(b["again"])
+            + b["S"] for b in blocks]
+    assert all(len(e) == 98 for e in ents) and len(set(ents)) == len(ents)
+    sec.append(u8(3) + u16(len(ents)) + b"".join(ents))
     sec.append(u8(4) + u16(len(d["mailboxes"])) + b"".join(
         u8(m["slot"]) + m["account_id"] + m["key"] + u8(m["state"]) + u64(m["asked_ms"]) + u64(m["listen_until_epoch"])
         for m in d["mailboxes"]))
     sec.append(u8(5) + u16(len(d["invites"])) + b"".join(
         i["invite_tag"] + u8(2) + i["seed"] + u8(1 if i["access_key"] else 0) + (i["access_key"] or bytes(32))
-        + name_field(i["label"]) + u64(i["created_ms"]) + u32(i["expiry_min"]) + u8(i["state"]) + u8(i["min_work"])
+        + i["key_secret"] + name_field(i["label"]) + u64(i["created_ms"]) + u32(i["expiry_min"]) + u8(i["state"]) + u8(i["min_work"])
         + i["creator_device_id"] for i in d["invites"]))
     sec.append(u8(6) + u16(len(d["invite_prekeys"])) + b"".join(
         p["invite_tag"] + u32(p["prekey_id"]) + u64(p["created_s"]) + p["seed"] + u64(p["superseded_ms"])
@@ -301,8 +311,12 @@ def encode_blob(d):
     sec.append(u8(7) + u16(len(d["settings"])) + b"".join(u8(i) + v for i, v in d["settings"]))
     sec.append(u8(8) + u16(1) + u64(d["manifest_floor"]))
     sec.append(u8(9) + u16(1) + u32(d["left_out"]))
+    # M5c-layouts §6: section 11, last, after "left out": len (2) ‖ op, strictly ascending by kind and key
+    ops = sorted(d["ops"], key=lambda o: (o[0], o[1]))
+    assert len({(k, key) for k, key, _ in ops}) == len(ops)
+    sec.append(u8(11) + u16(len(ops)) + b"".join(u16(len(op)) + op for _, _, op in ops))
     body = b"".join(sec)
-    head = u8(0x02) + u64(d["seq"]) + d["seq_device"] + u32(d["made_week"]) + u32(len(body))
+    head = u8(BACKUP_V2_VERSION) + u64(d["seq"]) + d["seq_device"] + u32(d["made_week"]) + u32(len(body))
     assert len(head) == 33
     total = -(-(33 + len(body)) // BACKUP_V2_STEP) * BACKUP_V2_STEP
     assert total <= BACKUP_V2_MAX
@@ -318,20 +332,64 @@ def blob_inputs(d):
         kv += [(p + "account_id", hx(c["account_id"])), (p + "name", hx(c["name"]) or "-"),
                (p + "nickname", hx(c["nickname"]) or "-"), (p + "verified", int(c["verified"]))]
         kv += c["aks_kv"]
-        kv += [(p + "devices", ",".join(hx(x) for x in c["devices"])), (p + "reintro_secret", hx(c["reintro_secret"]) if c["reintro_secret"] else "-")]
-    for n, (a, t, s) in enumerate(d["blocks"]):
-        kv.append((f"block_{n}", f"{hx(a)} {t} {s}"))
+        kv += [(p + "devices", ",".join(hx(x) for x in c["devices"])), (p + "reintro_secret", hx(c["reintro_secret"]) if c["reintro_secret"] else "-"),
+               (p + "not_answered", int(c["not_answered"]))]
+    for n, b in enumerate(d["blocks"]):
+        kv.append((f"block_{n}", f"{b['counter']} {hx(b['device_id'])} {hx(b['account'])} {b['blocked_ms']} {b['source']} "
+                                 f"{b['again']} {hx(b['S'])}"))
     for n, m in enumerate(d["mailboxes"]):
         kv.append((f"mailbox_{n}", f"{m['slot']} {hx(m['account_id'])} {hx(m['key'])} {m['state']} {m['asked_ms']} {m['listen_until_epoch']}"))
     for n, i in enumerate(d["invites"]):
         kv.append((f"invite_{n}", f"{hx(i['invite_tag'])} {hx(i['seed'])} {hx(i['access_key']) if i['access_key'] else '-'} "
-                                  f"{hx(i['label']) or '-'} {i['created_ms']} {i['expiry_min']} {i['state']} {i['min_work']} {hx(i['creator_device_id'])}"))
+                                  f"{hx(i['label']) or '-'} {i['created_ms']} {i['expiry_min']} {i['state']} {i['min_work']} {hx(i['creator_device_id'])} "
+                                  f"{hx(i['key_secret'])}"))
     for n, p in enumerate(d["invite_prekeys"]):
         kv.append((f"invite_prekey_{n}", f"{hx(p['invite_tag'])} {p['prekey_id']} {p['created_s']} {hx(p['seed'])} {p['superseded_ms']} {p['delete_after_ms']}"))
     for n, (i, v) in enumerate(d["settings"]):
         kv.append((f"setting_{n}", f"{i} {hx(v)}"))
     kv += [("manifest_floor", d["manifest_floor"]), ("left_out", d["left_out"])]
+    for n, (k, _, op) in enumerate(d["ops"]):
+        kv.append((f"op_{n}", f"{k} {hx(op)}"))
     return kv
+
+
+def m5c_ops(name, contacts, blocks, seq_device):
+    """Section 11's ops (M5c-layouts §4 and §6), with their headers: a Came of two contacts and of
+    each blocked account, a Mark of a blocked account's device, Open now, the door list and a
+    BlockedBy. Every body passes layout_vectors.check (M5c-layouts §4's decoder)."""
+    import sync_wire as W
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "blocking"))
+    import layout_vectors as LV
+    out, c = [], [100]
+
+    def op(kind, body, key):
+        assert LV.check(kind, body) is None, (kind, LV.check(kind, body))
+        c[0] += 1
+        out.append((kind, key, W.encode_op(kind, c[0], seq_device, body)))
+
+    t0 = 1766000000000
+    for n, ct in enumerate(contacts[:2]):
+        if n == 0:                                    # by a given key: number ‖ 28 zero bytes
+            way, by, tail = 1, u32(0x00000123) + bytes(28), bytes(6)
+        else:                                         # by a friend: day, n, named
+            way, by, tail = 4, contacts[2]["account_id"], u32(20450) + u8(3) + u8(1)
+        body = ct["account_id"] + u64(t0 + n) + u8(way) + by + tail
+        op(23, body, body[:41] + by[:15])
+    for n, b in enumerate(blocks):
+        num = u32(0x40000000 | (0x2ABC + n))          # by a public copy
+        body = b["account"] + u64(b["blocked_ms"] - 3600000) + u8(2) + num + bytes(28) + bytes(6)
+        op(23, body, body[:41] + num + bytes(11))
+    b0 = blocks[0]
+    dev = pattern(f"{name}/blocked_device", 16)
+    mark = pattern(f"{name}/mark", 8)
+    op(24, b0["account"] + dev + u8(1) + mark + bytes(8), b0["account"] + dev)
+    op(27, bytes(32) + u64(t0 + 5000), bytes(32) + u64(t0 + 5000))
+    marks = sorted(pattern(f"{name}/door_{i}", 8) for i in range(128))
+    op(29, b"".join(m + u32(20450 + 730 - i % 90) for i, m in enumerate(marks)), bytes(1))
+    who, s_ = pattern(f"{name}/blocked_by", 32), pattern(f"{name}/s", 32)
+    s_id = prims.derive("hushpeer/v1/block/id", s_, 32)[:8]
+    op(31, who + s_id + u32(20450) + u8(1) + s_, who + s_id + u8(1))
+    return out
 
 
 def make_blob(name, n_contacts, seq):
@@ -346,20 +404,27 @@ def make_blob(name, n_contacts, seq):
                          "nickname": b"" if n % 3 else f"nick {n}".encode(), "verified": n % 2 == 0,
                          "aks": a, "aks_kv": akv,
                          "devices": [pattern(f"{cn}/device_{k}", 16) for k in range(1 + n % 8)],
-                         "reintro_secret": pattern(cn + "/reintro_secret", 32) if n % 5 else None})
+                         "reintro_secret": pattern(cn + "/reintro_secret", 32) if n % 5 else None,
+                         "not_answered": n % 4 == 3})
     d = {"account_id": pattern(name + "/account_id", 32), "seq": seq, "seq_device": pattern(name + "/seq_device", 16),
          "made_week": 2922, "own": own, "own_kv": own_kv, "beacon_seed": bs, "contacts": contacts,
-         "blocks": [(pattern(f"{name}/blocked_{k}", 32), 1766000000000 + k, 1 + k % 3) for k in range(3)],
+         # three accounts, the first blocked twice (two of V's devices): four Blocks that stand
+         "blocks": [{"counter": 7 + 3 * j, "device_id": pattern(f"{name}/block_dev_{j % 2}", 16),
+                     "account": pattern(f"{name}/blocked_{k}", 32), "blocked_ms": 1766000000000 + k + j,
+                     "source": 1 + k % 3, "again": j % 2, "S": pattern(f"{name}/S_{k}", 32)}
+                    for j, k in enumerate((0, 1, 2, 0))],
          "mailboxes": [{"slot": s, "account_id": pattern(f"{name}/mbox_acc_{s}", 32), "key": pattern(f"{name}/mbox_key_{s}", 32),
                         "state": 2 if s < 2 else 1, "asked_ms": 1765000000000 + s, "listen_until_epoch": 0} for s in (0, 1, 3)],
          "invites": [{"invite_tag": pattern(f"{name}/inv_tag_{k}", 8), "seed": pattern(f"{name}/inv_seed_{k}", 32),
                       "access_key": pattern(f"{name}/inv_access_{k}", 32) if k else None,
                       "label": b"club" if k else b"", "created_ms": 1764000000000 + k, "expiry_min": 0 if k else 1440,
-                      "state": 1, "min_work": 20 + k, "creator_device_id": pattern(f"{name}/inv_dev_{k}", 16)} for k in range(2)],
+                      "state": 1, "min_work": 20 + k, "creator_device_id": pattern(f"{name}/inv_dev_{k}", 16),
+                      "key_secret": pattern(f"{name}/inv_key_secret_{k}", 32)} for k in range(2)],
          "invite_prekeys": [{"invite_tag": pattern(f"{name}/inv_tag_{k}", 8), "prekey_id": 1 + k, "created_s": 1764000000 + k,
                              "seed": pattern(f"{name}/inv_pk_seed_{k}", 32), "superseded_ms": 0, "delete_after_ms": 0} for k in range(2)],
          "settings": [(1, u8(1)), (2, u8(0)), (3, u32(86400)), (4, name_field("Mira".encode()))],
          "manifest_floor": 12, "left_out": 0}
+    d["ops"] = m5c_ops(name, contacts, d["blocks"], d["seq_device"])
     return d
 
 
@@ -367,7 +432,7 @@ def backup_case(name, root_seed, d, nonce, weeks, comment):
     backup_key = prims.derive(ACCOUNT_BACKUP, root_seed, 32)
     piece_key = prims.derive(IDENTITY_BACKUP_PIECE, root_seed, 32)
     plain, body_len = encode_blob(d)
-    sealed = nonce + prims.aead_seal(backup_key, nonce, NET_RECOVERY_BACKUP + u8(0x02) + d["account_id"], plain)
+    sealed = nonce + prims.aead_seal(backup_key, nonce, NET_RECOVERY_BACKUP + u8(BACKUP_V2_VERSION) + d["account_id"], plain)
     assert len(sealed) == len(plain) + 28
     pieces = cut_pieces(sealed, BACKUP_PIECES_MAX)
     inputs = [("case", "text:" + name), ("op", "text:backup_v2"), ("root_seed", hx(root_seed))] + blob_inputs(d)
@@ -440,22 +505,27 @@ HEADS = {
 #
 # op = week_of: (unix_s / 86400 + 3) / 7 (the week of 1970-01-01 is 0, weeks start on Monday).
 # op = backup_v2: backup_key = derive_key(identity/backup-key, root_seed); piece_key = derive_key(identity/backup-piece, root_seed);
-#   the blob: 02 ‖ u64(seq) ‖ seq_device ‖ u32(made_week) ‖ u32(body_len) ‖ body ‖ zeros to the next multiple of 16 KiB,
-#   body = sections 1..9, each u8(section) ‖ u16(count) ‖ entries:
+#   BACKUP_V2_VERSION 3 (M5c-layouts §6 and §7, a65adaa8):
+#   the blob: 03 ‖ u64(seq) ‖ seq_device ‖ u32(made_week) ‖ u32(body_len) ‖ body ‖ zeros to the next multiple of 16 KiB,
+#   body = sections 1..9 and 11, each u8(section) ‖ u16(count) ‖ entries:
 #     1 own set: the address key set (318 B: 02 ‖ 03 ‖ u64 aks_version ‖ u64 manifest_version ‖ u64 effective_epoch ‖
 #       tag_key ‖ addr_key ‖ u8 intro_permitted ‖ intro_key ‖ u8 mbox_count ‖ 5 × mbox_key ‖ beacon_pub ‖ 0000) ‖ beacon_seed;
-#     2 contacts: account_id ‖ u8 len ‖ name ‖ u8 len ‖ nickname ‖ u8 flags (1 verified, 2 has reintro_secret) ‖
+#     2 contacts: account_id ‖ u8 len ‖ name ‖ u8 len ‖ nickname ‖ u8 flags (1 verified, 2 has reintro_secret, 4 not answered yet) ‖
 #       set (318) ‖ u8 devices ‖ device_id × n ‖ reintro_secret if flag 2;
-#     3 blocks: account_id ‖ u64 blocked_ms ‖ u8 source; 4 mailboxes: u8 slot ‖ account_id ‖ key ‖ u8 state ‖ u64 asked_ms ‖
-#       u64 listen_until_epoch; 5 invites (kind 2): invite_tag ‖ 02 ‖ seed ‖ u8 has_access ‖ access_key or zeros ‖ u8 len ‖
+#     3 blocks, each Block that stands, strictly ascending by account ‖ counter ‖ device_id: u64 counter ‖ device_id ‖
+#       account ‖ u64 blocked_ms ‖ u8 source ‖ u8 again ‖ S (98 B); 4 mailboxes: u8 slot ‖ account_id ‖ key ‖ u8 state ‖ u64 asked_ms ‖
+#       u64 listen_until_epoch; 5 invites (kind 2): invite_tag ‖ 02 ‖ seed ‖ u8 has_access ‖ access_key or zeros ‖ key_secret ‖ u8 len ‖
 #       label zero-padded to 64 ‖ u64 created_ms ‖ u32 expiry_min ‖ u8 state ‖ u8 min_work ‖ creator_device_id;
 #     6 invite prekeys: invite_tag ‖ u32 prekey_id ‖ u64 created_s ‖ seed ‖ u64 superseded_ms ‖ u64 delete_after_ms;
-#     7 settings: u8 id ‖ value (1: 1 B, 2: 1 B, 3: u32, 4: u8 len ‖ name zero-padded to 64); 8 u64 manifest_floor; 9 u32 left_out.
-#   sealed = nonce (12) ‖ ChaCha20-Poly1305(backup_key, nonce, "hushpeer/v1/net/recovery-backup" ‖ 02 ‖ account_id, blob);
+#     7 settings: u8 id ‖ value (1: 1 B, 2: 1 B, 3: u32, 4: u8 len ‖ name zero-padded to 64); 8 u64 manifest_floor; 9 u32 left_out;
+#     11 M5c's ops, with their sync headers (SYNC_VERSION 3): u16 len ‖ op, strictly ascending by kind, then key (M5c-layouts §4).
+#   sealed = nonce (12) ‖ ChaCha20-Poly1305(backup_key, nonce, "hushpeer/v1/net/recovery-backup" ‖ 03 ‖ account_id, blob);
 #   pieces as BackupPiece; piece_tag_<week>_<i> = keyed_hash(piece_key, u32_be(week) ‖ u8(i))[..8].
 #   Inputs of a mailbox: "slot account_id key state asked_ms listen_until_epoch"; of an invite: "invite_tag seed access_key
 #   label created_ms expiry_min state min_work creator_device_id"; of an invite prekey: "invite_tag prekey_id created_s seed
-#   superseded_ms delete_after_ms"; of a block: "account_id blocked_ms source"; of a setting: "id value".
+#   superseded_ms delete_after_ms"; of a block: "counter device_id account blocked_ms source again S"; of a setting: "id value";
+#   of an op of section 11: "kind op" (the op whole, header included). An invite's last field is its key_secret;
+#   a contact's not_answered is flag 4. BackupPiece keeps its own ver 0x02.
 """,
 }
 

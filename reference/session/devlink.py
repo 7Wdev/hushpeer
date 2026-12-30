@@ -68,7 +68,7 @@ REASON_NAME = {1: "Declined", 2: "WrongDigits", 3: "AuthRefused", 4: "Timeout", 
                11: "Cancelled", 12: "Internal"}
 
 DIR_EN, DIR_NE = 0x01, 0x02
-VER = 0x02           # DEVLINK_VERSION (spec delta 2026-12-16): message bodies, sealed AD, th_3', records
+VER = 0x03           # DEVLINK_VERSION 3 (M5c-layouts §6 and §7): message bodies, sealed AD, th_3', records
 LINKCODE_VER = 0x01  # LinkCode keeps 0x01
 
 
@@ -299,32 +299,40 @@ def parse_records(plain):
 REC_OWN_MANIFEST, REC_OWN_PREKEY, REC_LINKED_BY = 2, 3, 23
 REC_SYNC_LWW = 18
 REC_SYNC_GONE = 22
+REC_OP = 24          # M5c-layouts §6: one sync op as encoded in §4, header included
 K_BLOCK, K_UNBLOCK = 5, 6
 SYNC_LWW_KEY_MAX = 56
 SYNC_GONE_KINDS = (4, 5, 6, 11)
+# M5c-layouts §6: SyncLww has no rows of the kinds that go as Op records; Answered (25) is not one
+# of them, so its row stays (orch, 2026-12-30)
+LWW_KINDS = (set(range(1, 21)) - {K_BLOCK}) | {25}
 
 
-def encode_sync_lww(kind, key, counter, device_id, tombstone_until_ms, undoes=None, blocked=None):
-    """§7.3 row 18: kind (1) ‖ key_len (1) ‖ key ‖ counter (8) ‖ device_id (16) ‖
-    tombstone_until_ms (8) ‖ undoes (24) ‖ blocked_ms (8) ‖ source (1). `undoes` = counter (8, BE) ‖
-    device_id (16) is the Block an Unblock (kind 6) names, all zeros for every other kind.
-    `blocked` = (blocked_ms, source) is a Block row's own (kind 5), zero for every other kind."""
+def op_record_kinds():
+    import sync_wire as W
+    return {5, 23, 24, 26, 27, 29, 31} | ({28} if W.HEARD_AHEAD else set())
+
+
+def encode_sync_lww(kind, key, counter, device_id, tombstone_until_ms, undoes=None):
+    """§7.3 row 18, DEVLINK_VERSION 3: kind (1) ‖ key_len (1) ‖ key ‖ counter (8) ‖ device_id (16) ‖
+    tombstone_until_ms (8) ‖ undoes (24). `undoes` = counter (8, BE) ‖ device_id (16) is the Block an
+    Unblock (kind 6) names, all zeros for every other kind. blocked_ms and source are gone with the
+    Block rows (M5c-layouts §6)."""
     u = bytes(24) if undoes is None else u64(undoes[0]) + undoes[1]
-    b = bytes(9) if blocked is None else u64(blocked[0]) + u8(blocked[1])
-    return u8(kind) + u8(len(key)) + key + u64(counter) + device_id + u64(tombstone_until_ms) + u + b
+    return u8(kind) + u8(len(key)) + key + u64(counter) + device_id + u64(tombstone_until_ms) + u
 
 
 def parse_sync_lww(body):
-    """Checks a SyncLww body (§7.3 row 18, 68-123 B); a malformed one aborts the link with BadRecord.
-    The op kind is 1..=20 (Q-M5a-30); key_len 1..=SYNC_LWW_KEY_MAX (56, Q-S17)."""
+    """Checks a SyncLww body (§7.3 row 18, 59-114 B); a malformed one aborts the link with BadRecord.
+    The op kind is one of LWW_KINDS; key_len 1..=SYNC_LWW_KEY_MAX (56, Q-S17)."""
     if len(body) < 2:
         raise Abort(BAD_RECORD, "SyncLww short")
     kind, kl = body[0], body[1]
-    if not 1 <= kind <= 20:
+    if kind not in LWW_KINDS:
         raise Abort(BAD_RECORD, "SyncLww kind")
     if not 1 <= kl <= SYNC_LWW_KEY_MAX:
         raise Abort(BAD_RECORD, "SyncLww key_len")
-    if len(body) != 2 + kl + 8 + 16 + 8 + 24 + 8 + 1:
+    if len(body) != 2 + kl + 8 + 16 + 8 + 24:
         raise Abort(BAD_RECORD, "SyncLww length")
     o = 2 + kl
     key = body[2:o]
@@ -332,7 +340,6 @@ def parse_sync_lww(body):
     dev = body[o + 8:o + 24]
     tomb = int.from_bytes(body[o + 24:o + 32], "big")
     u = body[o + 32:o + 56]
-    bms, src = int.from_bytes(body[o + 56:o + 64], "big"), body[o + 64]
     if not 1 <= counter < SYNC_COUNTER_MAX:
         raise Abort(BAD_RECORD, "SyncLww counter")
     if dev == bytes(16):
@@ -350,15 +357,55 @@ def parse_sync_lww(body):
         if ud == bytes(16):
             raise Abort(BAD_RECORD, "SyncLww undoes device_id")
         undoes = (uc, ud)
-    if kind == K_BLOCK:
-        if not 1 <= src <= 3:
-            raise Abort(BAD_RECORD, "SyncLww source on kind 5 not 1..3")
-        blocked = (bms, src)
-    else:
-        if bms != 0 or src != 0:
-            raise Abort(BAD_RECORD, "SyncLww blocked_ms or source not zero on a kind other than 5")
-        blocked = None
-    return kind, key, counter, dev, tomb, undoes, blocked
+    return kind, key, counter, dev, tomb, undoes
+
+
+def op_key(kind, op):
+    """The key of an op of an Op record (M5c-layouts §4), for the order of the records."""
+    b, dev, counter = op[30:], op[10:26], op[2:10]
+    if kind == 5:
+        return b[:32] + counter + dev                 # as before: account ‖ counter ‖ device_id
+    if kind == 23:
+        return b[:41] + b[41:56]                      # account ‖ at_ms ‖ way ‖ by[..15]
+    if kind == 24:
+        return b[:48]
+    if kind == 26:
+        return b[:4]
+    if kind == 27:
+        return b
+    if kind == 28:
+        return b[:25] + dev
+    if kind == 29:
+        return bytes(1)
+    if kind == 31:
+        return b[:40] + b[44:45]                      # account ‖ s_id ‖ state
+    raise ValueError(kind)
+
+
+def parse_op_record(body):
+    """An Op record (24): the header as M5a §7.4 (SYNC_VERSION 3), a kind that goes this way, and a
+    body that M5c-layouts §4's decoder takes. Returns (kind, key)."""
+    import sync_wire as W
+    sys_path_blocking()
+    import layout_vectors as LV
+    try:
+        kind, counter, dev, b = W.parse_op_header(body)
+    except W.WireError as e:
+        raise Abort(BAD_RECORD, f"Op header: {e.code}")
+    if kind not in op_record_kinds():
+        raise Abort(BAD_RECORD, "Op kind")
+    why = LV.check(kind, b)
+    if why is not None:
+        raise Abort(BAD_RECORD, f"Op body: {why}")
+    return kind, op_key(kind, body)
+
+
+def sys_path_blocking():
+    import os
+    import sys
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "blocking")
+    if p not in sys.path:
+        sys.path.insert(0, p)
 
 
 def encode_sync_gone(kind, key_hash, counter, device_id):
@@ -385,6 +432,8 @@ def check_record_body(rec):
         parse_sync_lww(rec[6:])
     elif rec[0] == REC_SYNC_GONE:
         parse_sync_gone(rec[6:])
+    elif rec[0] == REC_OP:
+        parse_op_record(rec[6:])
 
 
 class StateOrder:
@@ -392,13 +441,33 @@ class StateOrder:
     then device_id. The 33 B body is those fields in that order, big-endian, so the byte order is the
     sort order. READING (Q-M5a-32): strictly ascending (a repeated row is malformed); one unbroken run
     of SyncGone rows, which, when there are SyncLww rows, starts at the record after the last one; no
-    SyncLww or SyncGone row after the run."""
+    SyncLww or SyncGone row after the run.
+    DEVLINK_VERSION 3 (M5c-layouts §6): the Op records stand right behind SyncGone, strictly ascending
+    by kind and key (orch, 2026-12-30). READING: one unbroken run, starting at the record after the
+    last SyncGone row, or after the last SyncLww row if there is none; nothing of the three after it."""
 
     def __init__(self):
         self.prev, self.lww_seen, self.gone_body, self.gone_done = None, False, None, False
+        self.op_last, self.op_done = None, False
 
     def feed(self, rec):
         kind = rec[0]
+        if kind == REC_OP:
+            if self.op_done or (self.op_last is None and (self.lww_seen or self.gone_body is not None)
+                                and self.prev not in (REC_SYNC_LWW, REC_SYNC_GONE)):
+                raise Abort(BAD_RECORD, "Op not right behind the SyncGone rows")
+            if self.op_last is None and self.prev == REC_SYNC_LWW and self.gone_body is not None:
+                raise Abort(BAD_RECORD, "Op not right behind the SyncGone rows")
+            k = parse_op_record(rec[6:])
+            if self.op_last is not None and k <= self.op_last:
+                raise Abort(BAD_RECORD, "Op records not in ascending order")
+            self.op_last = k
+            self.prev = kind
+            return
+        if self.op_last is not None:
+            self.op_done = True
+            if kind in (REC_SYNC_LWW, REC_SYNC_GONE):
+                raise Abort(BAD_RECORD, "SyncLww or SyncGone after the Op records")
         if kind == REC_SYNC_GONE:
             if self.gone_done or (self.lww_seen and self.gone_body is None and self.prev != REC_SYNC_LWW):
                 raise Abort(BAD_RECORD, "SyncGone not right after the SyncLww rows")
