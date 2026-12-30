@@ -23,6 +23,19 @@ Rulings folded in (orch, 2026-12-16/17; Q-S1..Q-S7 and the six that followed):
 - a suppressed digest trigger, or a 256-op cut, sends one digest at the end of the hour;
 - on link up the pending ops go first, then the digest;
 - lists only over a live link (the 7-day mailbox path is not modelled).
+
+M5c's kinds (docs/spec/M5c-layouts.md §4 at a65adaa8, without HeardAhead; orch 2026-12-30):
+- Came (23) and Mark (24) live while their account is a contact (a kind 1 row), a Block of it is
+  known (a kind 5 row, standing or undone and not yet in sync_gone), or a ContactRemoved of it is
+  not yet in sync_gone (a kind 4 row). A Came also lives while its key can still open the door:
+  way 1 or 2, and a personal link of V's stands (a kind 8 row whose value says so). Of the Came
+  rows that nothing but the key keeps, the CAME_KEPT_MAX newest stay, by at_ms and then by key.
+  An op of these kinds for any other account leaves no row; ContactRemoved neither guards nor
+  deletes them; when nothing keeps them any more they go, with no sync_gone row;
+- Answered (25) goes with kinds 1 to 3 in everything: it needs the contact, a removal guards and
+  deletes it, and with no ContactAdded row left it goes;
+- BlockedBy (31): the state is in the key; a row with state 2 guards and deletes the one with 1;
+- LinkShared (26), DoorOpened (27) and DoorList (29): rows of their own, the newest id wins.
 """
 
 from sync_wire import *  # noqa: F401,F403
@@ -30,10 +43,18 @@ import sync_wire as W
 from sync_repair import compare
 
 # kinds that need a stored contact or invite, and the removal that guards each
-NEEDS = {2: 1, 3: 1, 9: 8, 10: 8}
-REMOVAL_OF = {1: 4, 2: 4, 3: 4, 8: 11, 9: 11, 10: 11}
-COVERED_BY = {4: (1, 2, 3), 11: (8, 9, 10)}
+NEEDS = {2: 1, 3: 1, 9: 8, 10: 8, 25: 1}
+REMOVAL_OF = {1: 4, 2: 4, 3: 4, 8: 11, 9: 11, 10: 11, 25: 4}
+COVERED_BY = {4: (1, 2, 3, 25), 11: (8, 9, 10)}
 K_BLOCK, K_UNBLOCK = 5, 6
+K_CAME, K_MARK, K_BLOCKED_BY = 23, 24, 31
+BY_ACCOUNT = (K_CAME, K_MARK)
+CAME_KEPT_MAX = 4096
+
+
+def personal(val):
+    """A kind 8 row's value that says the link is a personal one (the model's stand-in)."""
+    return isinstance(val, tuple) and len(val) > 0 and val[0] == "personal"
 
 
 def block_key(account_id, op_id):
@@ -47,7 +68,7 @@ def key_op_id(key):
 
 def owner_key(kind, key):
     """The contact's account_id or the invite_tag that a key belongs to."""
-    if kind in (1, 2, 3, 4):
+    if kind in (1, 2, 3, 4, 25):
         return key[:32]
     if kind in (8, 9, 10, 11):
         return key[:8]
@@ -70,6 +91,7 @@ class Device:
         self.pages = {}          # (peer, kind) -> [parsed pages]
         self.rounds = {}         # peer -> {"aks": set re-sent, "backs": {(kind, key)} sent back}; READING (Q-S16)
         self.events = []
+        self.came_kept_max = CAME_KEPT_MAX
 
     def ev(self, now, what):
         self.events.append((now, what))
@@ -174,6 +196,12 @@ class Device:
                         out.append((session_dev, ("op", rk, ok, gone_hit[2], gone_hit[3], None)))
                         self.ev(now, f"sync_gone hit: removal (kind {rk}) sent back under its stored id")
                 return out
+        if kind == K_BLOCKED_BY and key[40] == 1 and (K_BLOCKED_BY, key[:40] + b"\x02") in self.lww:
+            self.ev(now, "BlockedBy (it stands) dropped: its end is held")
+            return out
+        if kind in BY_ACCOUNT and not self._lives(kind, key):
+            self.ev(now, f"op kind {kind} dropped: nothing keeps its account (no row)")
+            return out
         if kind in NEEDS and (NEEDS[kind], owner_key(kind, key)) not in self.lww:
             self.ev(now, f"op kind {kind} dropped: no contact or invite (no row)")
             return out
@@ -200,7 +228,42 @@ class Device:
                     if k2 in COVERED_BY[kind][1:] and owner_key(k2, key2) == ok:
                         del self.lww[(k2, key2)]
                         self.ev(now, f"kind {k2} row with no kind {head} row left deleted (orphan)")
+        if kind == K_BLOCKED_BY and key[40] == 2 and self.lww.pop((K_BLOCKED_BY, key[:40] + b"\x01"), None):
+            self.ev(now, "BlockedBy (it stands) deleted by its end")
+        self._sweep_m5c(now)
         return out
+
+    # --- M5c: what keeps a Came or a Mark ----------------------------------------------------------
+    def _personal_link(self):
+        return any(k == 8 and personal(r["val"]) for (k, _), r in self.lww.items())
+
+    def _lives(self, kind, key):
+        """True if the account keeps the row, "key" if only the Came's key does, else False."""
+        acct = key[:32]
+        if (1, acct) in self.lww or (4, acct) in self.lww:
+            return True
+        if any(k == K_BLOCK and kk[:32] == acct for (k, kk) in self.lww):
+            return True
+        if kind == K_CAME and key[40] in (1, 2) and self._personal_link():
+            return "key"
+        return False
+
+    def _sweep_m5c(self, now):
+        key_only = []
+        for (k, key) in list(self.lww):
+            if k not in BY_ACCOUNT:
+                continue
+            why = self._lives(k, key)
+            if not why:
+                del self.lww[(k, key)]
+                self.ev(now, f"kind {k} row: nothing keeps its account any more, deleted")
+            elif why == "key":
+                key_only.append(key)
+        if len(key_only) > self.came_kept_max:
+            key_only.sort(key=lambda kk: (kk[32:40], kk), reverse=True)
+            for kk in key_only[self.came_kept_max:]:
+                del self.lww[(K_CAME, kk)]
+            self.ev(now, f"Came rows kept by their key alone: the {self.came_kept_max} newest stay")
 
     def _aks_greater(self, a, b):
         """a, b: (mv, av, maker, set318). §4.3 with step 6a's order; ties to the lower BLAKE3."""
@@ -283,6 +346,7 @@ class Device:
             self.lww[(kind, key)] = row
             self.clock = max(self.clock, r["id"][0])
         self.gone |= set(gone)
+        self._sweep_m5c(0)
 
     def live_blocks(self, account_id):
         """Block keys of the account with no Unblock row, ascending."""
@@ -318,6 +382,7 @@ class Device:
                     if r2 is not None:
                         self.gone.add((k2, W.key_hash(self.shk, k2, key), r2["id"][0], r2["id"][1]))
                 self.ev(now, "Block/Unblock pair 90 days after its Unblock shrunk to sync_gone")
+        self._sweep_m5c(now)
         out = []
         for peer, t in sorted(self.due_digest.items()):
             if now >= t and peer in self.links:

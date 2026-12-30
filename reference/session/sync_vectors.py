@@ -607,6 +607,194 @@ def sc_late_block_after_shrink(order):
     return net, [a, b, c], {"held_copy_from": src.name, "c_gone_kind_5": 1}
 
 
+# ---- 7: M5c's storage rules (M5c-layouts §4, a65adaa8, without HeardAhead; orch 2026-12-30) --------
+Z = pat(10, 32)                                    # a third account
+V2 = pat(11, 32)                                   # an account that blocked us
+PERSONAL = pat(12, 8)                              # the invite tag of V's personal link
+
+
+def came(acct, t, way, number=5):
+    by = W.u32(number) + bytes(28) if way in (1, 2) else (X if acct != X else Y)
+    return W.key_bytes(23, acct, t, way, by)
+
+
+def net_unblock(net, x, acct, deliver_to=(), lose_to=()):
+    for op in x.unblock(acct, net.now):
+        for d in x.pending:
+            x.pending[d].discard((6, op[2]))
+        for n in deliver_to:
+            net.queue.append((x.dev, DEV[n], op))
+        for n in lose_to:
+            net.log.append((net.now, x.dev, DEV[n], ("lost",) + op[1:]))
+    net.run()
+
+
+def has(devs, kind, key):
+    return [(kind, key) in x.lww for x in devs]
+
+
+def sc_m5c_came_outlives(order):
+    """X comes by a given key on A; A removes X (lost to C); B lets X in again by a one-time link (no
+    Came) and blocks it; A unblocks. The Came stays on all three throughout: a removal neither guards
+    nor deletes it, and it outlives the end of the block. Order 0: B meets C first; order 1: A meets C."""
+    a, b, c = devices("ABC")
+    net = Net([a, b, c])
+    net.op(a, 1, X, "contact X", deliver_to="BC")
+    k = came(X, net.now, 1)
+    net.op(a, 23, k, ("came", 1), deliver_to="BC")
+    net.op(a, 4, X, "removed", deliver_to="B", lose_to="C")
+    assert has([a, b, c], 23, k) == [True] * 3, "the removal leaves the Came"
+    net.link(b, c, 0) if order == 0 else net.link(a, c, 0)
+    assert (4, X) in c.lww and has([a, b, c], 23, k) == [True] * 3
+    net.advance(HOUR)
+    net.op(b, 1, X, "contact X again", deliver_to="AC")
+    net.op(b, 5, X, "block (B)", deliver_to="AC")
+    assert all(x.blocked(X) for x in (a, b, c)) and has([a, b, c], 23, k) == [True] * 3
+    net_unblock(net, a, X, deliver_to="BC")
+    assert not any(x.blocked(X) for x in (a, b, c)) and has([a, b, c], 23, k) == [True] * 3
+    return net, [a, b, c], {"came_rows": sum(has([a, b, c], 23, k))}
+
+
+def sc_m5c_came_kept_by_key(order):
+    """V's personal link stands. X comes by its given key and is removed (lost to C until repair).
+    91 days later the removal is in sync_gone on all: only the key keeps the Came now, and it stays.
+    When V gives the link up (InviteRevoked), the Came goes, with no sync_gone row. Order 0: A meets
+    C first; order 1: B meets C first."""
+    a, b, c = devices("ABC")
+    net = Net([a, b, c])
+    net.op(a, 8, PERSONAL, ("personal", 1), deliver_to="BC")
+    net.op(a, 1, X, "contact X", deliver_to="BC")
+    k = came(X, net.now, 1)
+    net.op(a, 23, k, ("came", 1), deliver_to="BC")
+    net.op(a, 4, X, "removed", deliver_to="B", lose_to="C")
+    net.link(a, c, 0) if order == 0 else net.link(b, c, 0)
+    for x in (a, b, c):
+        for y in (a, b, c):
+            if x is not y:
+                x.link_down(y.dev)
+    net.advance(91 * DAY)
+    assert all((4, X) not in x.lww for x in (a, b, c)), "the removal is in sync_gone on all"
+    assert has([a, b, c], 23, k) == [True] * 3 and all(x._lives(23, k) == "key" for x in (a, b, c))
+    net.op(a, 11, PERSONAL, "given up", deliver_to="BC")
+    assert has([a, b, c], 23, k) == [False] * 3, "no personal link: nothing keeps it"
+    return net, [a, b, c], {"came_rows": 0}
+
+
+def sc_m5c_came_before_contact(order):
+    """A lets X in; the ContactAdded is lost to C, the Came reaches it: C drops it and keeps no row.
+    Repair sends kind 1 before kind 23, so C has both after one round. Order 0: B meets C first;
+    order 1: A meets C first."""
+    a, b, c = devices("ABC")
+    net = Net([a, b, c])
+    net.op(a, 1, X, "contact X", deliver_to="B", lose_to="C")
+    k = came(X, net.now, 4)
+    net.op(a, 23, k, ("came", 4), deliver_to="BC")
+    assert has([a, b, c], 23, k) == [True, True, False], "C: nothing keeps X, no row"
+    net.link(b, c, 0) if order == 0 else net.link(a, c, 0)
+    assert has([a, b, c], 23, k) == [True] * 3 and (1, X) in c.lww
+    return net, [a, b, c], None
+
+
+def sc_m5c_blocked_by_end(order):
+    """V2 blocked us and ended it: A hears the end (state 2), which reaches B and is lost to C. C,
+    away, then hears the notice late and writes "it stands" (state 1) with a higher id, lost to both.
+    When C meets A (order 0) or B (order 1), its "stands" is dropped against the end, and the end
+    deletes C's own: only the end is left anywhere."""
+    a, b, c = devices("ABC")
+    net = Net([a, b, c])
+    sid = pat(13, 8)
+    end, stands = V2 + sid + W.u8(2), V2 + sid + W.u8(1)
+    net.op(a, 31, end, None, deliver_to="B", lose_to="C")
+    net.advance(HOUR)
+    net.op(c, 31, stands, None, lose_to="AB")
+    assert (31, stands) in c.lww
+    net.link(c, a, 0) if order == 0 else net.link(c, b, 0)
+    for x in (a, b, c):
+        for y in (a, b, c):
+            if x is not y:
+                x.link_down(y.dev)
+    net.advance(2 * HOUR)
+    net.link(a, b, 0)
+    net.link(b, c, 0)
+    net.link(a, c, 0)
+    assert has([a, b, c], 31, stands) == [False] * 3 and has([a, b, c], 31, end) == [True] * 3
+    return net, [a, b, c], None
+
+
+def sc_m5c_answered_with_removal(order):
+    """B answers X (lost to A); A removes X with a higher id, which reaches B and deletes B's Answered
+    as it does kinds 2 and 3. No Answered row is left when they meet, in either order."""
+    a, b = devices("AB")
+    net = Net([a, b])
+    net.op(a, 1, X, "contact X", deliver_to="B")
+    net.op(b, 25, X, None, lose_to="A")
+    net.op(a, 4, X, "removed", deliver_to="B")
+    assert has([a, b], 25, X) == [False, False]
+    net.link(a, b, order)
+    assert has([a, b], 25, X) == [False, False] and (4, X) in a.lww and (4, X) in b.lww
+    return net, [a, b], None
+
+
+def sc_m5c_came_cut(order):
+    """CAME_KEPT_MAX cut to 2 for the vector. V's personal link stands; X, Y and Z come by a key, one
+    after another, and are removed. After 91 days only the key keeps their Cames: the two newest by
+    at_ms stay (Y's and Z's). Order 1: Z's Came is lost to C, which keeps X's and Y's until repair
+    brings Z's Came, and then C drops X's."""
+    a, b, c = devices("ABC")
+    for x in (a, b, c):
+        x.came_kept_max = 2
+    net = Net([a, b, c])
+    net.op(a, 8, PERSONAL, ("personal", 1), deliver_to="BC")
+    ks = {}
+    for acct in (X, Y, Z):
+        lost = "C" if (order == 1 and acct == Z) else ""
+        net.op(a, 1, acct, "contact", deliver_to="BC")
+        ks[acct] = came(acct, net.now, 1 if acct != Y else 2, number=7)
+        net.op(a, 23, ks[acct], ("came",), deliver_to="B" if lost else "BC", lose_to=lost)
+        net.op(a, 4, acct, "removed", deliver_to="BC")
+        net.advance(HOUR)
+    net.advance(91 * DAY)
+    if order == 1:
+        assert has([c], 23, ks[X]) == [True] and has([c], 23, ks[Z]) == [False]
+    net.link(a, b, 0)
+    net.link(b, c, 0)
+    net.link(a, c, 0)
+    for acct, want in ((X, False), (Y, True), (Z, True)):
+        assert has([a, b, c], 23, ks[acct]) == [want] * 3, (acct.hex()[:4], has([a, b, c], 23, ks[acct]))
+    return net, [a, b, c], {"came_kept_max": 2}
+
+
+def sc_m5c_door_list(order):
+    """A and B change the door list at once (DoorList, key one zero byte): the higher id wins on all.
+    Also LinkShared and DoorOpened as rows of their own."""
+    a, b = devices("AB")
+    net = Net([a, b])
+    net.op(a, 29, bytes(1), "list of A", lose_to="B")
+    net.op(b, 29, bytes(1), "list of B", lose_to="A")
+    net.op(a, 26, W.u32(0x123), "shared by WhatsApp", lose_to="B")
+    net.op(b, 27, bytes(32) + W.u64(T0), None, lose_to="A")
+    net.link(a, b, order)
+    assert a.lww[(29, bytes(1))]["val"] == b.lww[(29, bytes(1))]["val"] == "list of B"
+    assert (26, W.u32(0x123)) in b.lww and (27, bytes(32) + W.u64(T0)) in a.lww
+    return net, [a, b], None
+
+
+def part_m5c(kat):
+    kat.add("===== part 7: M5c's storage rules (M5c-layouts s.4 at a65adaa8, without HeardAhead)", part="m5c")
+    run_both(kat, "m5c_came_outlives", "a Came outlives a removal and the end of a block", sc_m5c_came_outlives)
+    run_both(kat, "m5c_came_kept_by_key", "after the removal is in sync_gone the key keeps the Came while the "
+             "personal link stands, and it goes when the link is given up", sc_m5c_came_kept_by_key)
+    run_both(kat, "m5c_came_before_contact", "a Came before its ContactAdded leaves no row; repair brings both",
+             sc_m5c_came_before_contact)
+    run_both(kat, "m5c_blocked_by_end", "BlockedBy: the end (state 2) guards and deletes a late 'it stands'",
+             sc_m5c_blocked_by_end)
+    run_both(kat, "m5c_answered_with_removal", "Answered goes with kinds 1 to 3 under a removal",
+             sc_m5c_answered_with_removal)
+    run_both(kat, "m5c_came_cut", "CAME_KEPT_MAX (2 here): the newest by at_ms, then key, of the Cames that only "
+             "their key keeps", sc_m5c_came_cut)
+    run_both(kat, "m5c_door_list", "DoorList, LinkShared, DoorOpened: the newest id wins", sc_m5c_door_list)
+
+
 def main():
     kat = Kat()
     part_bytes(kat)
@@ -658,6 +846,7 @@ def main():
              "copy then reaches C, which stores it as a gone kind 5 row and sends the Unblock back, so the "
              "kind 5 digests agree (Q-S20 as changed); order 0: the copy comes from B; order 1: from A",
              sc_late_block_after_shrink)
+    part_m5c(kat)
     with open(OUT, "w", encoding="utf-8", newline="\n") as f:
         f.write("# M5a §4.4 lost-op repair vectors (reference/session/sync_vectors.py)\n\n")
         f.write("\n\n".join(kat.recs) + "\n")
