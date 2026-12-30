@@ -1,6 +1,6 @@
 use super::*;
 use super::super::register_again_tests::actor;
-use super::super::{now_ms, tagdir, Internal};
+use super::super::{mpsc, now_ms, relay_id, tagdir, Actor, Internal, NetEvent};
 use crate::dht::DhtApi;
 use crate::NetError;
 use n0_mainline::MutableItem;
@@ -87,6 +87,8 @@ fn each_is_looked_up_once_the_new_ones_first() {
 #[derive(Clone)]
 struct Slow {
     at: Infohash,
+    /// This one's lookup never ends.
+    stuck: Option<Infohash>,
     runs: Arc<Mutex<(usize, usize)>>,
 }
 
@@ -122,6 +124,9 @@ impl DhtApi for Slow {
             each(vec![HOLDER]);
         }
         tokio::time::sleep(Duration::from_millis(3_750)).await;
+        if self.stuck == Some(ih) {
+            std::future::pending::<()>().await;
+        }
         self.runs.lock().unwrap().0 -= 1;
     }
     async fn put_mutable(&self, _: MutableItem) -> Result<(), NetError> {
@@ -142,7 +147,7 @@ impl DhtApi for Slow {
 async fn a_restore_dials_the_holder_as_soon_as_it_is_found() {
     let tags: Vec<Tag> = (0..28).map(|n| tag(n + 1)).collect();
     for (of, within) in [(0, 1), (27, 20)] {
-        let dht = Slow { at: tagdir::held_infohash(&tags[of]), runs: Default::default() };
+        let dht = Slow { at: tagdir::held_infohash(&tags[of]), stuck: None, runs: Default::default() };
         let (mut a, (_events, mut inner, _links)) = actor(dht.clone());
         let t = now_ms();
         a.fetch_recovery(tags.clone(), &[], &[]);
@@ -165,7 +170,7 @@ async fn a_restore_dials_the_holder_as_soon_as_it_is_found() {
 #[tokio::test(start_paused = true)]
 async fn a_join_does_not_wait_for_a_restore() {
     let tags: Vec<Tag> = (0..28).map(|n| tag(n + 1)).collect();
-    let dht = Slow { at: tagdir::held_infohash(&tag(900)), runs: Default::default() };
+    let dht = Slow { at: tagdir::held_infohash(&tag(900)), stuck: None, runs: Default::default() };
     let (mut a, (_events, mut inner, _links)) = actor(dht);
     a.fetch_recovery(tags, &[], &[]);
     let t = now_ms();
@@ -173,4 +178,44 @@ async fn a_join_does_not_wait_for_a_restore() {
     while !matches!(inner.recv().await.expect("the actor"), Internal::TagPeers(_)) {}
     let ms = now_ms() - t;
     assert!(ms <= 1_000, "found after {ms} ms");
+}
+
+/// Runs the actor's inner messages and ticks for `ms`: when it chose among relays, and among how many.
+async fn choices(a: &mut Actor<Slow>, events: &mut mpsc::UnboundedReceiver<NetEvent>, inner: &mut mpsc::UnboundedReceiver<Internal>, ms: u64) -> Vec<(u64, usize)> {
+    let t = tokio::time::Instant::now();
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let mut chosen = Vec::new();
+    while t.elapsed() < Duration::from_millis(ms) {
+        tokio::select! {
+            _ = tick.tick() => a.tick_anchors(now_ms()),
+            i = inner.recv() => match i.expect("the actor") {
+                Internal::Relays(v) => a.relays_seen(v),
+                Internal::LookedUp(l) => a.looked_up(&l),
+                _ => {}
+            },
+        }
+        while let Ok(e) = events.try_recv() {
+            if let NetEvent::RelaysFound { n } = e {
+                chosen.push((t.elapsed().as_millis() as u64, n));
+            }
+        }
+    }
+    chosen
+}
+
+/// The search for relays looks up its two days side by side, also while a restore and many messages have
+/// their places, and chooses once, when both are over. A lookup that never ends delays the choice to 5 s
+/// after the first relay, not to the end of the 30 s; and if it finds nothing more, nothing is chosen again.
+#[tokio::test(start_paused = true)]
+async fn the_search_for_relays_takes_as_long_as_one_lookup() {
+    let day = relay_id::day_of(now_ms() / 1000);
+    let [today, before] = [day, day - 1].map(relay_id::swarm_infohash);
+    for (stuck, from, to) in [(None, 4_000, 4_500), (Some(today), 5_250, 6_000)] {
+        let (mut a, (mut events, mut inner, _links)) = actor(Slow { at: before, stuck, runs: Default::default() });
+        a.reflexive = Some(HOLDER);
+        a.fetch_recovery((0..28).map(|n| tag(n + 1)).collect(), &[], &[]);
+        a.seek((100..160).map(tag).collect());
+        let chosen = choices(&mut a, &mut events, &mut inner, 29_000).await;
+        assert!(matches!(chosen[..], [(t, 1)] if (from..=to).contains(&t)), "{chosen:?}, one stuck: {}", stuck.is_some());
+    }
 }

@@ -52,6 +52,9 @@ pub use past::AnchorsHad;
 
 /// A client looks for relays this often while it has fewer than `ANCHORS_MIN` anchors.
 const ANCHOR_SEARCH: Duration = Duration::from_secs(30);
+/// How long after the first relay found the search waits for the others (orch, 2026-12-30): a lookup that
+/// takes its [`LOOKUP_MAX`] must not leave a new device without an anchor for that long.
+const RELAYS_WAIT: Duration = Duration::from_secs(5);
 /// A client that left an anchor which had no room for its tags doesn't take it again for this long.
 const ANCHOR_FULL_AWAY: Duration = Duration::from_secs(3600);
 /// A dialed relay candidate must send a valid `RelayHello` within this time.
@@ -620,6 +623,7 @@ enum Internal {
     InviteFound(Vec<SocketAddrV4>),
     Published,
     RelayReady(Box<RelayIdentity>, u64),
+    /// Relays found on their swarm (`choose_relays`).
     Relays(Vec<SocketAddrV4>),
     /// A relay candidate was dialed: its link `node_key` and address (its hello is awaited).
     RelayDialed(NodeId, SocketAddrV4),
@@ -972,6 +976,10 @@ struct Actor<D: DhtApi> {
     recovery_sought: HashMap<[u8; 8], (u64, u64)>,
     /// The lookups of anchors and holders under way, for every purpose.
     lookups: lookups::Lookups,
+    /// What the search for relays has found since the last choice, and when the first of them came.
+    relays_found: (BTreeSet<SocketAddrV4>, Option<u64>),
+    /// A choice was made before both days' lookups had ended ([`RELAYS_WAIT`]).
+    relays_early: bool,
     relay_peers: std::collections::HashSet<LinkId>,
     /// M5a §6.3, mailbox: the backup pieces held for their owners (`NetCmd::SetKept`).
     kept: recovery::Kept,
@@ -1024,7 +1032,7 @@ impl<D: DhtApi> Actor<D> {
     fn new(cfg: NetConfig, dht: D, quic: (Arc<QuicNode>, Option<Arc<QuicNode>>, Vec<SocketAddrV6>, NodeId), links: ManagerHandle, events: mpsc::UnboundedSender<NetEvent>, port: u16, (itx, t0): (mpsc::UnboundedSender<Internal>, u64)) -> Self {
         let (quic, quic6, v6_addrs, node_key) = quic;
         let past = past::Past::new(cfg.past_anchors.clone(), now_ms());
-        Self { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), register_again: BTreeMap::new(), tags_refused: BTreeSet::new(), anchors_full: HashMap::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: HashMap::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), circuit_serial: 0, called: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), asked_tags: Vec::new(), collected_ms: 0, past, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), lookups: Default::default(), relay_peers: std::collections::HashSet::new(), kept: recovery::Kept::default(), passing: passing::Passing::default(), #[cfg(test)] said: Vec::new(), objects: beacon::Objects::default(), pieces_asked: std::collections::HashSet::new(), pieces_out: HashMap::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, announced: std::collections::BTreeSet::new(), served_changed: false, served_told: std::collections::BTreeSet::new(), ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false, bound_links: HashMap::new() }
+        Self { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), register_again: BTreeMap::new(), tags_refused: BTreeSet::new(), anchors_full: HashMap::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: HashMap::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), circuit_serial: 0, called: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), asked_tags: Vec::new(), collected_ms: 0, past, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), lookups: Default::default(), relays_found: Default::default(), relays_early: false, relay_peers: std::collections::HashSet::new(), kept: recovery::Kept::default(), passing: passing::Passing::default(), #[cfg(test)] said: Vec::new(), objects: beacon::Objects::default(), pieces_asked: std::collections::HashSet::new(), pieces_out: HashMap::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, announced: std::collections::BTreeSet::new(), served_changed: false, served_told: std::collections::BTreeSet::new(), ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false, bound_links: HashMap::new() }
     }
 
     /// Spec §3.1: sends the routing table's nodes for the node cache (nothing if it is empty).
@@ -1460,7 +1468,7 @@ impl<D: DhtApi> Actor<D> {
                         self.relay = Some(*id);
                         self.relay_announced_ms = 0;
                     }
-                    Internal::Relays(v) => self.dial_relays(v),
+                    Internal::Relays(v) => self.relays_seen(v),
                     Internal::RelayDue(acc, dev) => self.relay_open((acc, dev), 1),
                     Internal::RelayRetry(key, circuit_id, next) => {
                         // unanswered: given up, so it no longer blocks tier 5 for this contact;
@@ -2177,6 +2185,10 @@ impl<D: DhtApi> Actor<D> {
                 let _ = dht.announce(ih, port).await;
             });
         }
+        if self.relays_found.1.is_some_and(|t| now >= t + RELAYS_WAIT.as_millis() as u64) {
+            self.relays_early = self.lookups.any(For::Relays);
+            self.choose_relays();
+        }
         if !self.cfg.anchors || !self.wants_anchors() {
             return;
         }
@@ -2189,17 +2201,26 @@ impl<D: DhtApi> Actor<D> {
         }
         self.anchor_search_ms = now + ANCHOR_SEARCH.as_millis() as u64;
         let day = relay_id::day_of(now / 1000);
-        let dht = self.dht.clone();
-        let itx = self.itx.clone();
-        let ev = self.events.clone();
-        tokio::spawn(async move {
-            let mut v = dht.get_peers(relay_id::swarm_infohash(day)).await;
-            v.extend(dht.get_peers(relay_id::swarm_infohash(day.saturating_sub(1))).await);
-            v.sort();
-            v.dedup();
-            let _ = ev.send(NetEvent::RelaysFound { n: v.len() });
-            let _ = itx.send(Internal::Relays(v));
-        });
+        for d in [day, day.saturating_sub(1)] {
+            // no tag's lookup: they are told apart by the infohash alone
+            self.lookups.add(For::Relays, [0; 8], relay_id::swarm_infohash(d), false);
+        }
+        self.start_lookups();
+    }
+
+    fn relays_seen(&mut self, v: Vec<SocketAddrV4>) {
+        if !v.is_empty() {
+            self.relays_found.0.extend(v);
+            self.relays_found.1.get_or_insert_with(now_ms);
+        }
+    }
+
+    /// The choice is among all relays that both days have (§4.3), so it waits for the later lookup, but no
+    /// longer than [`RELAYS_WAIT`] after the first relay. What comes after that is chosen from in its turn.
+    fn choose_relays(&mut self) {
+        let (found, _) = std::mem::take(&mut self.relays_found);
+        let _ = self.events.send(NetEvent::RelaysFound { n: found.len() });
+        self.dial_relays(found.into_iter().collect());
     }
 
     /// Dials relay candidates (any key; the hello is checked on arrival), chosen as §4.3 has it.
@@ -2589,7 +2610,7 @@ impl<D: DhtApi> Actor<D> {
             For::Join => Some(&self.fetch_sought),
             For::Backup => Some(&self.recovery_sought),
             For::Seek => Some(&self.sought),
-            For::Collect => None,
+            For::Collect | For::Relays => None,
         };
         for t in due {
             let again = state.and_then(|s| s.get(t)).is_some_and(|(_, gap)| *gap > SEEK_FIRST_RETRY.as_millis() as u64);
@@ -2606,7 +2627,7 @@ impl<D: DhtApi> Actor<D> {
             let (dht, itx, found) = (self.dht.clone(), self.itx.clone(), self.itx.clone());
             tokio::spawn(async move {
                 let each = dht.get_peers_each(l.1, move |v| {
-                    let _ = found.send(Internal::TagPeers(v));
+                    let _ = found.send(if l.0 == For::Relays { Internal::Relays(v) } else { Internal::TagPeers(v) });
                 });
                 // one that never ends must not keep its place
                 let _ = tokio::time::timeout(LOOKUP_MAX, each).await;
@@ -2618,6 +2639,12 @@ impl<D: DhtApi> Actor<D> {
     fn looked_up(&mut self, l: &lookups::Lookup) {
         self.lookups.done(l);
         self.start_lookups();
+        if l.0 == For::Relays && !self.lookups.any(For::Relays) {
+            // nothing new after an early choice: nothing to choose from
+            if !std::mem::take(&mut self.relays_early) || !self.relays_found.0.is_empty() {
+                self.choose_relays();
+            }
+        }
     }
 
     /// Joiner: asks the own anchors for the wanted bundles, and looks up the inviter's anchors

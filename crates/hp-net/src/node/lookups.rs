@@ -24,6 +24,8 @@ type Infohash = [u8; 20];
 /// What a lookup is for. In this order they get a free place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum For {
+    /// The relays' swarm of a day: two of them, while this device has too few anchors.
+    Relays,
     /// An invite's bundle.
     Join,
     /// What holders keep for this device: at most `COLLECT_BATCH` a minute.
@@ -34,7 +36,7 @@ pub(super) enum For {
     Backup,
 }
 
-const KINDS: [For; 4] = [For::Join, For::Collect, For::Seek, For::Backup];
+const KINDS: [For; 5] = [For::Relays, For::Join, For::Collect, For::Seek, For::Backup];
 
 /// One lookup: what for, and the infohash.
 pub(super) type Lookup = (For, Infohash);
@@ -71,7 +73,7 @@ impl Lookups {
     fn has_place(&self, what: For) -> bool {
         let runs = |of: &[For]| self.running.iter().filter(|(w, _)| of.contains(w)).count();
         match what {
-            For::Join => true,
+            For::Relays | For::Join => true,
             For::Collect | For::Seek => runs(&[For::Collect, For::Seek]) < SEEK,
             For::Backup => runs(&[For::Backup]) < BACKUP,
         }
@@ -86,6 +88,11 @@ impl Lookups {
         let (_, ih) = self.waiting[what as usize].iter_mut().find_map(VecDeque::pop_front)?;
         self.running.insert((what, ih));
         Some((what, ih))
+    }
+
+    /// One for `what` runs or waits.
+    pub fn any(&self, what: For) -> bool {
+        self.here.iter().any(|(w, _)| *w == what)
     }
 
     /// `l` has ended.
