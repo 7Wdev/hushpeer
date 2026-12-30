@@ -1,4 +1,4 @@
-"""The rules of a group's log, second draft (docs/spec/M5b-groups.md, 6.3), as a small model.
+"""The rules of a group's log, fifth draft (docs/spec/M5b-groups.md, 6.3), as a small model.
    python reigns.py              the cases (H1 to H10 are those of 6.4)
    python reigns.py N [first]    and N random histories: is there exactly one solution, and what can late operations do?
 Not product code. Signatures and keys aren't in it: an operation's author is taken as given."""
@@ -18,13 +18,19 @@ class Log:
     """ops: a set closed under parents. seen: the accepts in the order in which this app got them."""
     def __init__(s, ops, seen=None, cap=250):
         s.ops = sorted(ops, key=lambda o: o.id); s.cap = cap; s.cache = {}
-        acc = [o for o in (seen if seen is not None else s.ops) if o.kind == "accept" and o in ops and o.t.kind == "offer" and o.t in o.anc and o.t.t == o.by]
-        s.reigns = [(None, next(o for o in s.ops if o.kind == "create").by, None)]    # (offer, owner, owner before)
-        s.starts = [None]                                                               # the accepts of each
+        gone = lambda o: any(d.kind == "devices" and d.by == o.by and d.v == o.dev for d in o.anc)      # its device was revoked, and it knew
+        acc = [o for o in (seen if seen is not None else s.ops) if o.kind == "accept" and o in ops and o.t.kind == "offer" and o.t in o.anc and o.t.t == o.by and not gone(o) and not gone(o.t)]
+        # a reign: (its owner, the one before). starts[i]: the accepts that start it. The first accept that came says only who is next
+        s.reigns = [(next(o for o in s.ops if o.kind == "create").by, None)]; s.starts = [None]
         while True:
-            a = next((a for a in acc if a.t.by == s.reigns[-1][1] and s.sees(a.t, len(s.reigns) - 1)), None)
-            if a is None: break
-            s.reigns.append((a.t, a.by, a.t.by)); s.starts.append({x for x in acc if x.t is a.t}); acc = [x for x in acc if x.t is not a.t]
+            i = len(s.reigns) - 1; now = s.reigns[-1][0]
+            of = [a for a in acc if a.t.by == now and s.sees(a.t, i) and not any(a in (st or ()) for st in s.starts)]
+            if not of: break
+            nxt = {a for a in of if a.by == of[0].by}
+            if nxt and now == of[0].by: nxt = {a for a in nxt if a.t is of[0].t}                # withdrawn: each by itself
+            if i: s.starts[i] = {x for x in s.starts[i] if any(x in a.t.anc for a in nxt)}      # what the end hasn't seen is no start any more
+            s.reigns.append((of[0].by, now)); s.starts.append(nxt)
+        s.ends = [{a.t for a in st} if st else set() for st in s.starts[1:]] + [set()]          # the offers that ended reign i
         s.reign = {o: max(i for i in range(len(s.reigns)) if s.sees(o, i)) for o in s.ops}
         s.dev = [o for o in s.ops if o.kind == "devices"]
         s.by_t = {}
@@ -33,19 +39,19 @@ class Log:
             if o.kind == "leave": s.by_t.setdefault(o.by, []).append(o)
         s.level = {}
     def sees(s, o, i): return i == 0 or any(a in o.anc or a is o for a in s.starts[i])
-    def as_owner(s, o): return o.by == s.reigns[s.reign[o]][1]
+    def as_owner(s, o): return o.by == s.reigns[s.reign[o]][0]
     # --- one person, from a set of standing operations
     def about(s, x, st, k, lv):
         """start value and the operations about x that remain"""
-        j = max((i for i in range(k + 1) if x in s.reigns[i][1:]), default=None)
-        start = OUT if j is None else MEMBER if s.reigns[j][1] == x else ADMIN
+        j = max((i for i in range(k + 1) if x in s.reigns[i]), default=None)
+        start = OUT if j is None else MEMBER if s.reigns[j][0] == x else ADMIN
         ops = [o for o in s.by_t.get(x, ()) if o in st and (j is None or s.sees(o, j)) and not (o.kind == "leave" and s.as_owner(o))]
         own = [o for o in ops if o.kind != "leave" and lv(o) == 1]
         ops = [o for o in ops if o.kind == "leave" or lv(o) != 2 or not any(beside(o, q) for q in own)]
         pro = [o for o in ops if o.kind == "role" and o.v == ADMIN]
         return start, [o for o in ops if not (o.kind in ("remove", "mute") and lv(o) == 2 and any(beside(o, q) for q in pro))]
     def person(s, x, st, k, lv):
-        if s.reigns[k][1] == x: return OWNER, False
+        if s.reigns[k][0] == x: return OWNER, False
         start, ops = s.about(x, st, k, lv)
         last = lambda os: [o for o in os if not any(o in q.anc for q in os)]
         ends = [o for o in ops if o.kind in ("remove", "leave")]
@@ -56,12 +62,12 @@ class Log:
         mu = last([o for o in ops if o.kind in ("mute", "unmute") and not any(o in e.anc for e in ends)])
         return role, any(o.kind == "mute" for o in mu)
     def people(s, st, k, lv):
-        r = {x: s.person(x, st, k, lv) for x in set(s.by_t) | {y for i in range(k + 1) for y in s.reigns[i][1:] if y}}
+        r = {x: s.person(x, st, k, lv) for x in set(s.by_t) | {y for i in range(k + 1) for y in s.reigns[i] if y}}
         r = {x: v for x, v in r.items() if v[0]}
-        if len(r) > s.cap:                                               # full: owner, admins, then by their first standing word
+        if len(r) > s.cap:                                               # full: owner, admins, then by who added them, then by their first standing word
             def rank(x):
-                a = [o.key for o in s.about(x, st, k, lv)[1] if o.kind == "add" or (o.kind == "role" and o.v == ADMIN)]
-                return (-r[x][0], min(a, default=(0, 0)))
+                a = [(lv(o), o.key) for o in s.about(x, st, k, lv)[1] if o.kind == "add" or (o.kind == "role" and o.v == ADMIN)]
+                return (-r[x][0], min(a, default=(0, (0, 0))))
             room = sorted(r, key=rank); r = {x: r[x] for i, x in enumerate(room) if i < s.cap or r[x][0] >= ADMIN}
         return r
     def policy(s, st, lv, field, dflt, strict):
@@ -79,8 +85,8 @@ class Log:
     def counts(s, r, st, lv):
         """an act by an admin counts unless the owner's word, a promotion or a reign stands beside it"""
         if lv(r) == 1: return True
-        for i, (t, new, old) in enumerate(s.reigns):
-            if i and r.t in (new, old) and r not in t.anc and not s.sees(r, i): return False
+        for i, (new, old) in enumerate(s.reigns):
+            if i and r.t == new and not any(r in t.anc for t in s.ends[i - 1]) and not s.sees(r, i): return False
         o1 = [q for q in s.by_t.get(r.t, ()) if q in st and q.kind != "leave" and lv(q) == 1]
         if any(beside(q, r) for q in o1): return False
         return not any(q in st and q.kind == "role" and q.v == ADMIN and beside(q, r) and not (lv(q) == 2 and any(beside(q, z) for z in o1)) for q in s.by_t.get(r.t, ()))
@@ -89,9 +95,9 @@ class Log:
         L = lv(o)
         if not s.right(o, st, lv, L): return False
         rev = [d for d in s.dev if d.by == o.by and d.v == o.dev and o not in d.anc]
-        end = s.reigns[s.reign[o] + 1][0] if L == 1 and s.reign[o] + 1 < len(s.reigns) else None
-        if end is not None and o not in end.anc: return False             # the reign was over
-        acts = [end] if end is not None else [] if L == 1 else [r for r in s.by_t.get(o.by, ()) if r in st and r.kind in ("remove", "mute", "role") and r.v != ADMIN and lv(r) is not None and lv(r) < L and s.counts(r, st, lv)]
+        end = s.ends[s.reign[o]] if L == 1 else ()
+        if end and not any(o in t.anc for t in end): return False         # the reign was over
+        acts = list(end) if L == 1 else [r for r in s.by_t.get(o.by, ()) if r in st and r.kind in ("remove", "mute", "role") and r.v != ADMIN and lv(r) is not None and lv(r) < L and s.counts(r, st, lv)]
         settled = lambda v: any(o in r.anc and v not in r.anc for r in acts)
         if any(not settled(d) for d in rev): return False
         if L == 1: return True
@@ -129,7 +135,7 @@ class Log:
     def state(s, st=None, lv=None):
         if st is None: st, lv = s.walk(), s.lv
         k = len(s.reigns) - 1; p = s.people(st, k, lv)
-        return (s.reigns[k][1], tuple(sorted(p.items())), s.policy(st, lv, "open", False, False), s.policy(st, lv, "send", True, False))
+        return (s.reigns[k][0], tuple(sorted(p.items())), s.policy(st, lv, "open", False, False), s.policy(st, lv, "send", True, False))
     def solutions(s):
         """every set of standing operations that agrees with itself; no order, no levels one after the other"""
         fix = frozenset(o for o in s.ops if o.kind in FREE); var = [o for o in s.ops if o.kind not in FREE]; out = []
@@ -202,6 +208,19 @@ def cases():
     T("orch's circle of two promotions", ops | {z1, z2, p1, p2, Op("P", 1, "remove", "Ra0", parents=[p1]), Op("Q", 1, "open", v=False, parents=[p2])}, lambda r: r["P"] == r["Q"] == "admin")
     ops, h = base("A", admins="A"); adds = [Op("A", 1, "add", f"N{i}", parents=[h]) for i in range(4)]; adds2 = [Op("O", 1, "add", f"P{i}", parents=[h]) for i in range(4)]
     T("more join at once than there's room for (6)", ops | set(adds + adds2), lambda r: len(r) == 6 and r["A"] == "admin", cap=6)
+    # --- the reference's findings on the second draft (617560ce, its section 5)
+    ops, h = base("D", "T"); d = Op("O", 2, "devices", v=1, parents=[h]); t, a = give(d, "O", "T"); T("an offer from a phone that knew it was revoked", ops | {d, t, a}, lambda r: r["O"] == "owner")
+    d2 = Op("D", 2, "devices", v=1, parents=[h]); t, a = give(d2, "O", "D"); T("an accept from a phone that knew it was revoked", ops | {d2, t, a}, lambda r: r["O"] == "owner")
+    ops, h = base("D", "X", "Y", "E"); t1 = Op("O", 1, "offer", "D", parents=[h]); t2 = Op("O", 2, "offer", "D", parents=[h]); a1 = Op("D", 1, "accept", t1, parents=[t1]); a2 = Op("D", 2, "accept", t2, parents=[t2]); g = ops | {t1, t2, a1, a2, Op("D", 1, "remove", "X", parents=[a1]), Op("D", 2, "remove", "Y", parents=[a2])}
+    for sn in ([a1, a2], [a2, a1]): T(f"two offers to D, D's two devices accept one each, #{sn[0].id} came first", g, lambda r: r == {"D": "owner", "O": "admin", "E": "member"}, seen=sn)
+    m = Op("D", 1, "remove", "X", parents=[a1]); t3, a3 = give(m, "D", "E"); late = Op("O", 1, "remove", "Y", parents=[h]); t4 = Op("O", 1, "offer", "D", parents=[late]); a4 = Op("D", 2, "accept", t4, parents=[t4])
+    for sn in ([a1, a3, a4], [a4, a1, a3]): T(f"O and D, both owners of before, slip a second offer in, dated back, #{sn[0].id} came first", ops | {t1, a1, m, t3, a3, late, t4, a4}, lambda r: r == {"E": "owner", "D": "admin", "O": "admin", "Y": "member"}, seen=sn)
+    ops, h = base("M", "N", "Q"); h2 = Op("O", 1, "open", v=True, parents=[h]); old = ops | {h2}; n = Op("O", 1, "add", "N2", parents=[h2]); z = Op("M", 1, "add", "Z", parents=[h2]); far = Op("M", 1, "add", "W", parents=[n])
+    T("full: a member's Add, dated back, pushes out nobody whom the owner added", old | {n, z}, lambda r: "N2" in r and "Z" not in r, cap=5)
+    ops, h = base("D", "M"); h = Op("O", 1, "open", v=True, parents=[h]); ops.add(h); t, a = give(h, "O", "D"); de = Op("D", 1, "role", "O", MEMBER, [a]); n = Op("D", 1, "add", "N", parents=[de])
+    T("full: an owner of before, now a member, stays before who came later", ops | {t, a, de, n}, lambda r: set(r) == {"D", "M", "O"}, cap=3)
+    ops, h = base("D", "X", "V", admins="X"); t = Op("O", 1, "offer", "D", parents=[h]); w = Op("O", 1, "offer", "O", parents=[t]); rv = Op("X", 1, "remove", "V", parents=[t]); wa = Op("O", 1, "accept", w, parents=[w, rv]); rx = Op("O", 1, "remove", "X", parents=[wa]); av = Op("O", 1, "add", "V", parents=[rx]); a = Op("D", 1, "accept", t, parents=[t])
+    T("the offer's withdrawal was signed with it; O takes it back, acts, and D accepts months later", ops | {t, w, rv, wa, rx, av, a}, lambda r: r == {"O": "owner", "D": "member", "V": "member"}, seen=[wa, a])
     print(f"{sum(R)} of {len(R)} cases as they should be"); return all(R)
 # ---------------------------------------------------------------- random
 KINDS = ["add"] * 5 + ["remove"] * 4 + ["role"] * 5 + ["mute", "unmute", "leave", "devices", "open", "open", "send", "offer", "offer", "offer"] + ["accept"] * 9
@@ -249,6 +268,11 @@ def props(runs, first=0, n=9, many=11):
             if o not in L.st and not any(o in q.anc for q in ops):
                 stat["void"] += 1
                 if Log(ops - {o}, [a for a in seen if a is not o]).state() != now: hit("something void changed the state", s)
+        for _ in range(3):                                                # another order of arrival: another state only with other owners
+            o2 = [o for o in seen]; g.shuffle(o2); q = []
+            while o2: a = next(x for x in o2 if not any(y in x.anc for y in o2)); o2.remove(a); q.append(a)
+            M = Log(ops, q); stat["order"] = stat.get("order", 0) + 1
+            if M.reigns == L.reigns and M.state() != now: hit("the same owners, and another state", s)
         # late operations: by whom the present owner has removed, with parents that haven't seen it
         for r in [r for r in L.st if r.kind == "remove" and lv(r) == 1 and L.reign[r] == len(L.reigns) - 1 and r.t not in people
                   and not any(r in o.anc and r.t in (o.by, o.t) for o in ops)]:   # and that was the last word on them
@@ -257,14 +281,14 @@ def props(runs, first=0, n=9, many=11):
                 view = frozenset().union(*[o.anc | {o} for o in tips]); more = set(); who = r.t
                 for _ in range(g.choice([1, 1, 2, 3])):                   # alone, or by way of a helper
                     o = rnd_op(g, list("OABCDZ"), view, who, g.choice([1, 2]), g.choice(KINDS + ["leave", "devices", "devices"]))
-                    if o is None or (o.kind == "accept" and L.reigns[-1][1] == o.t.by): continue      # an open offer of the present owner's: see the text
+                    if o is None or (o.kind == "accept" and L.reigns[-1][0] == o.t.by): continue      # an open offer of the present owner's: see the text
                     more.add(o); view = view | {o}
                     if o.kind == "add": who = o.t if o.t == "Z" else who
                 if not more: continue
                 stat["out_late"] += 1
                 if Log(ops | more, seen + sorted((a for a in more if a.kind == "accept"), key=lambda a: a.id)).state() != now: hit("somebody whom the owner removed changed something afterwards", s)
         # an owner of before
-        for w in {x[2] for x in L.reigns[1:]} - {now[0]}:
+        for w in {x[1] for x in L.reigns[1:]} - {now[0]}:
             for _ in range(8):
                 tips = [o for o in ops if not L.sees(o, len(L.reigns) - 1)]
                 if not tips: continue
