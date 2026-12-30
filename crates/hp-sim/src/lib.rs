@@ -6,5 +6,6 @@
 #![forbid(unsafe_code)]
 
 pub mod baseline;
+pub mod groups;
 pub mod model;
 pub mod sim;

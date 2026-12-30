@@ -1,0 +1,59 @@
+--- a/src/actor/socket.rs
++++ b/src/actor/socket.rs
+@@ -38,6 +38,7 @@
+ /// with platform-optimal settings.
+ #[derive(Debug)]
+ struct UdpIo {
++    late: std::sync::Arc<std::net::UdpSocket>,
+     socket: UdpSocket,
+     state: noq_udp::UdpSocketState,
+     /// Receive buffer, large enough for a whole GRO batch.
+@@ -49,10 +50,12 @@
+     fn bind(addr: SocketAddr) -> io::Result<Self> {
+         let std_socket = std::net::UdpSocket::bind(addr)?;
+         let state = noq_udp::UdpSocketState::new((&std_socket).into())?;
++        let late = std::sync::Arc::new(std_socket.try_clone()?);
+         let socket = UdpSocket::from_std(std_socket)?;
+         // With GRO, one receive can return up to `gro_segments` datagrams.
+         let batch = vec![0; MTU * state.gro_segments().get()].into_boxed_slice();
+         Ok(Self {
++            late,
+             socket,
+             state,
+             batch,
+@@ -106,6 +109,7 @@
+         let Self {
+             socket,
+             state,
+             batch,
++            ..
+         } = self;
+         socket.try_io(Interest::READABLE, || {
+             let mut iov = [IoSliceMut::new(batch)];
+@@ -278,6 +281,17 @@
+     /// Flush all queued outgoing packets.
+     pub async fn flush(&mut self) {
+         while let Some((bytes, addr)) = self.outbox.pop_front() {
++            let lag = crate::LAG.load(std::sync::atomic::Ordering::Relaxed);
++            if lag > 0 {
++                let late = self.io.late.clone();
++                let u = rand::random::<f64>();
++                let ms = 25.0 + lag as f64 * u * u;
++                tokio::spawn(async move {
++                    tokio::time::sleep(std::time::Duration::from_micros((ms * 1000.0) as u64)).await;
++                    let _ = late.send_to(&bytes, addr);
++                });
++                continue;
++            }
+             if let Err(e) = self.io.send_to(&bytes, addr).await {
+                 debug!(?e, "Error sending UDP packet");
+             }
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -38,3 +38,6 @@
+ 
+ /// Incoming UDP datagram filter.
+ pub use actor::socket::DatagramHook;
++
++/// How much later a datagram goes out at most, ms, on top of 25 (0: at once).
++pub static LAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
