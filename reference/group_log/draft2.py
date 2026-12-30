@@ -492,11 +492,9 @@ class Group:
         self.cache_state[key] = out
         return out
 
-    def person(self, x, S, k):
-        """Rule 6 (a) to (f) for X; returns (Person, the key of 6(g))."""
+    def remaining(self, x, S, k):
+        """Rule 6 (b) and (c) for X: (the operations about X that remain, start in, start admin)."""
         L = self.log
-        if x == self.owners[k]:
-            return Person("owner", False), None                    # (a)
         earlier = [j for j in range(k) if self.owners[j] == x]
         if earlier:                                                 # (b)
             start_in, start_admin = True, True
@@ -519,6 +517,14 @@ class Group:
         proms = [h for h in ops if is_promotion(L.ops[h])]
         ops = [h for h in ops if not (L.ops[h].kind == "Leave" and any(
             self.beside(h, q) and not self._leave_kept(h, q) for q in proms))]
+        return ops, start_in, start_admin
+
+    def person(self, x, S, k):
+        """Rule 6 (a) to (f) for X; returns (Person, the key of 6(g))."""
+        L = self.log
+        if x == self.owners[k]:
+            return Person("owner", False), None                    # (a)
+        ops, start_in, start_admin = self.remaining(x, S, k)
 
         def last(hs):
             return [h for h in hs if not any(self.seen(q, h) for q in hs)]

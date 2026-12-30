@@ -40,9 +40,34 @@ class KeyReadings:
     # Rule 2: "One whose key counts by then adds the devices that it lists": by then in the order
     # in which they came ("came", the words), or by what that Devices has seen ("seen").
     devices: str = "came"
+    # Orch's six sentences after 153e92f3:
+    # 1. a key counts for a device only if the account's manifest names that device.
+    manifest: bool = False
+    # 2. what was before X was last out counts no longer ("orch": a reign or SetRole of X that a
+    #    remaining Remove or Leave of X has seen, if a standing Add of X has seen that one; then that
+    #    Add's join key counts), or the wording orch didn't take ("after_add": only promotions that
+    #    have seen X's last Add), or neither ("none").
+    reset: str = "none"
+    # 3. SetRole to member has `keys` too; if not empty, it takes the place of the lists before it.
+    demote_keys: bool = False
 
 
 KTEXT = KeyReadings()
+V9 = KeyReadings(session="add", devices="seen", manifest=True, reset="orch", demote_keys=True)
+
+
+class VDict(dict):
+    """The statuses, counting their own changes, so that what is worked out from them can be kept
+    exactly as long as they stay the same."""
+    version = 0
+
+    def __setitem__(self, k, v):
+        type(self).version += 1
+        super().__setitem__(k, v)
+
+    def __delitem__(self, k):
+        type(self).version += 1
+        super().__delitem__(k)
 
 
 def keys_of(o):
@@ -50,12 +75,26 @@ def keys_of(o):
 
 
 class KeyGroup(D2.Group):
-    def __init__(self, ops, cfg=TEXT, arrival=None, limit=8, sessions=None, kcfg: KeyReadings = KTEXT):
+    @property
+    def st(self):
+        return self._st
+
+    @st.setter
+    def st(self, d):
+        type(VDict).__setattr__(VDict, "version", VDict.version + 1)
+        self._st = d if isinstance(d, VDict) else VDict(d)
+
+    def __init__(self, ops, cfg=TEXT, arrival=None, limit=8, sessions=None, kcfg: KeyReadings = KTEXT,
+                 manifests=None, inert=frozenset()):
+        """manifests: account -> the devices its manifest names (its own and revoked ones); by
+        default X1, X2 and X3 for every account X (the model has no manifests of its own)."""
         self.kcfg = kcfg
+        self.manifests = manifests
         self.sessions = dict(sessions or {})
         self._lists = {}
         self._building = True
-        super().__init__(ops, cfg, arrival, limit)
+        self.inert = frozenset(inert)          # forced to have no effect, for comparisons
+        super().__init__(ops, cfg, arrival, limit, inert)
         self._building = False
 
     # -- §4.3 rule 2: what follows from a list --------------------------------------------------
@@ -63,11 +102,22 @@ class KeyGroup(D2.Group):
         """Go through X's Devices among `seen` in the order in which they came, from `base`.
         Returns (device -> key, the devices revoked by a Devices that counts)."""
         L = self.log
+        own = frozenset(d for d in seen if L.ops[d].kind == "Devices" and L.ops[d].author == x)
+        ck = (tuple(sorted(base.items())), x, own)
+        memo = self.__dict__.setdefault("_follow_memo", {})
+        if ck not in memo:
+            m, rev = self._follow(base, x, seen)
+            memo[ck] = (m, frozenset(rev))
+        m, rev = memo[ck]
+        return dict(m), set(rev)
+
+    def _follow(self, base, x, seen):
+        L = self.log
         m = dict(base)
         revoked = set()
         counted = []
-        for d in sorted((d for d in seen if L.ops[d].kind == "Devices" and L.ops[d].author == x),
-                        key=lambda d: self.arrival[d]):
+        for d in sorted((d for d in seen if L.ops[d].kind == "Devices" and L.ops[d].author == x
+                         and d not in self.inert), key=lambda d: self.arrival[d]):
             o = L.ops[d]
             if self.kcfg.devices == "seen":
                 m_d, _ = self.follow(base, x, L.anc[d])
@@ -99,7 +149,15 @@ class KeyGroup(D2.Group):
             for (a, dev), k in self.sessions.items():
                 if a == x:
                     out[dev] = k
+        if self.kcfg.manifest:
+            named = self.manifest_of(x)
+            out = {d: k for d, k in out.items() if d in named}
         return out
+
+    def manifest_of(self, x):
+        if self.manifests is not None and x in self.manifests:
+            return self.manifests[x]
+        return {f"{x}1", f"{x}2", f"{x}3"}
 
     # -- §4.3 rule 1: the list that counts ------------------------------------------------------
     def reign_list(self, j):
@@ -117,9 +175,28 @@ class KeyGroup(D2.Group):
         L = self.log
         if x == self.owners[k]:
             return self.reign_list(k), "owner", None
-        proms = [p for p in seen if is_promotion(L.ops[p]) and L.ops[p].arg("member") == x
-                 and self.stands(p)]
+        proms = [p for p in seen if self._gives_list(L.ops[p], x) and self.stands(p)]
         earlier = [j for j in range(k) if self.owners[j] == x]
+        join_after = None
+        if self.kcfg.reset == "orch" and self._may_reset(x, seen):
+            S = frozenset(q for q in seen if self.stands(q))
+            rem, _, _ = self.remaining(x, S, k)
+            outs = [r for r in rem if L.ops[r].kind in ("Remove", "Leave")]
+            adds = [a for a in seen if L.ops[a].kind == "Add" and L.ops[a].arg("member") == x
+                    and self.stands(a)]
+            cut = [r for r in outs if any(r in L.anc[a] for a in adds)]
+            if cut:
+                before = frozenset().union(*(L.anc[r] for r in cut))
+                proms = [p for p in proms if p not in before]
+                earlier = [j for j in earlier if not (self.starts[j] & before)]
+                join_after = [a for a in adds if all(r in L.anc[a] for r in cut)]
+        elif self.kcfg.reset == "after_add":
+            adds = [a for a in seen if L.ops[a].kind == "Add" and L.ops[a].arg("member") == x
+                    and self.stands(a)]
+            last_adds = [a for a in adds if not any(a in L.anc[b] for b in adds)]
+            proms = [p for p in proms if all(a in L.anc[p] for a in last_adds)]
+            if last_adds and not proms:
+                join_after = last_adds                 # and then the join key of that Add counts
         if earlier:
             j = max(earlier)
             end = self.starts[j + 1]
@@ -138,9 +215,11 @@ class KeyGroup(D2.Group):
             return m, "promoted", None
         adds = [a for a in seen if L.ops[a].kind == "Add" and L.ops[a].arg("member") == x
                 and (self.kcfg.join_add == "any" or self.stands(a))]
+        if join_after is not None:
+            adds = [a for a in adds if a in join_after]
         joins = {L.ops[a].arg("join"): a for a in adds if L.ops[a].arg("join")}
         cands = [d for d in seen if L.ops[d].kind == "Devices" and L.ops[d].author == x
-                 and L.ops[d].arg("join") in joins and joins[L.ops[d].arg("join")] in L.anc[d]]
+                 and d not in self.inert and L.ops[d].arg("join") in joins and joins[L.ops[d].arg("join")] in L.anc[d]]
         # "A join key signs this one and no other": the first that came of each join key.
         firsts = {}
         for d in sorted(self._all_join_signed(x), key=lambda d: self.arrival[d]):
@@ -152,17 +231,39 @@ class KeyGroup(D2.Group):
         b = keys_of(L.ops[d])
         return b, "join", b
 
+    def _may_reset(self, x, seen):
+        """Sentence 2 can only apply if a Remove or Leave of X, and an Add of X that has seen it,
+        are among `seen` (whatever their statuses)."""
+        L = self.log
+        outs = [r for r in seen if (L.ops[r].kind == "Remove" and L.ops[r].arg("member") == x)
+                or (L.ops[r].kind == "Leave" and L.ops[r].author == x)]
+        if not outs:
+            return False
+        return any(L.ops[a].kind == "Add" and L.ops[a].arg("member") == x
+                   and any(r in L.anc[a] for r in outs) for a in seen)
+
+    def _gives_list(self, o, x):
+        """A SetRole of X whose list counts: a promotion, or (sentence 3) a demotion with keys."""
+        if o.kind != "SetRole" or o.arg("member") != x:
+            return False
+        if is_promotion(o):
+            return True
+        return self.kcfg.demote_keys and bool(o.arg("keys"))
+
     def _all_join_signed(self, x):
         L = self.log
         return [d for d in L.order if L.ops[d].kind == "Devices" and L.ops[d].author == x
-                and L.ops[d].arg("join")]
+                and L.ops[d].arg("join") and d not in self.inert]
 
     def list_for(self, x, seen, k):
         """device -> key that counts for an operation by X that has seen `seen`, in reign k;
         and the devices revoked by what counts."""
         L = self.log
-        proms = frozenset(p for p in seen if is_promotion(L.ops[p]) and L.ops[p].arg("member") == x)
-        st = tuple(sorted((p, self.stands(p)) for p in proms))
+        if self.kcfg.reset == "orch" and self._may_reset(x, seen):
+            rel = frozenset(p for p in seen if L.ops[p].kind not in D2.RULE2)
+        else:
+            rel = frozenset(p for p in seen if self._gives_list(L.ops[p], x))
+        st = tuple(sorted((p, self.stands(p)) for p in rel))
         adds = frozenset(a for a in seen if L.ops[a].kind == "Add" and L.ops[a].arg("member") == x)
         st2 = tuple(sorted((a, self.stands(a)) for a in adds)) if self.kcfg.join_add == "stands" else ()
         ck = (x, seen, k, st, st2)
@@ -173,6 +274,15 @@ class KeyGroup(D2.Group):
         return self._lists[ck]
 
     def key_ok(self, h):
+        ck = (h, VDict.version, self.partial)
+        memo = self.__dict__.setdefault("_key_ok_memo", {})
+        if ck not in memo:
+            if len(memo) > 200000:
+                memo.clear()
+            memo[ck] = self._key_ok(h)
+        return memo[ck]
+
+    def _key_ok(self, h):
         L = self.log
         o = L.ops[h]
         if o.kind == "Create":
@@ -184,6 +294,8 @@ class KeyGroup(D2.Group):
 
     # -- the hooks of draft2 --------------------------------------------------------------------
     def _no_effect(self, h):
+        if h in self.inert:
+            return True
         if self._building:
             return False
         o = self.log.ops[h]
@@ -197,7 +309,7 @@ class KeyGroup(D2.Group):
         the offer's."""
         L = self.log
         do, o = L.ops[d], L.ops[h]
-        if do.author != o.author:
+        if do.author != o.author or d in self.inert:
             return False
         if self._building:
             return False                           # rule 1 asks _revoked_seen, below
@@ -208,6 +320,8 @@ class KeyGroup(D2.Group):
         """The offer's key counts for the reign's owner; the Accept's key is one that the offer
         lists, or follows from that."""
         L = self.log
+        if t in self.inert or a in self.inert:
+            return False
         k = len(self.starts) - 1
         to, ao = L.ops[t], L.ops[a]
         mo, _ = self.follow(self.reign_list(k), to.author, L.anc[t])
@@ -250,7 +364,7 @@ class KeyGroup(D2.Group):
         x = o.author
         for p in L.order:
             po = L.ops[p]
-            if is_promotion(po) and po.arg("member") == x and self.beside(p, h) and self.stands(p) \
+            if self._gives_list(po, x) and self.beside(p, h) and self.stands(p) \
                     and self.level(p) == 1:
                 m, _ = self.follow(keys_of(po), x, L.anc[h])
                 if self.with_sessions(x, m).get(o.device) != o.arg("key"):
@@ -283,8 +397,8 @@ class KeyGroup(D2.Group):
         return F.key() + (tuple((x, self.keys_now(x)) for x in sorted(F.roles)),)
 
 
-def outcome(ops, cfg=TEXT, arrival=None, limit=8, sessions=None, kcfg=KTEXT):
-    g = KeyGroup(ops, cfg, arrival, limit, sessions, kcfg)
+def outcome(ops, cfg=TEXT, arrival=None, limit=8, sessions=None, kcfg=KTEXT, inert=frozenset()):
+    g = KeyGroup(ops, cfg, arrival, limit, sessions, kcfg, inert=inert)
     return g.run(), g
 
 

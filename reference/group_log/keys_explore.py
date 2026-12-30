@@ -87,10 +87,16 @@ def sessions_all(ops):
     return {(x, d): T(d) for x in acc for d in two(x)}
 
 
-def cheat_ops(rng, ops, g, F, added):
+def cheat_ops(rng, ops, g, F, added, inside=False):
+    """outside: no rights today. inside: a member or admin today, who also writes in its own name:
+    dated-back Removes, Leaves, and Adds with join keys of its own (and then that newcomer's
+    first Devices, forged)."""
     L = g.log
-    cands = [x for x in H.PEOPLE if x != F.owner and (x not in F.roles or
-             (x in g.owners[:-1] and F.roles.get(x) != "admin"))]
+    if inside:
+        cands = [x for x in F.roles if x != F.owner]
+    else:
+        cands = [x for x in H.PEOPLE if x != F.owner and (x not in F.roles or
+                 (x in g.owners[:-1] and F.roles.get(x) != "admin"))]
     cands = [x for x in cands if any(o.author == x for o in ops)]
     if not cands:
         return None
@@ -98,6 +104,33 @@ def cheat_ops(rng, ops, g, F, added):
     key = T(f"{c}1")
     pool = list(ops)
     new = []
+    if inside:
+        for i in range(rng.randint(1, 3)):
+            pre = [rng.choice(pool[:max(2, len(pool) * 2 // 3)]).h]
+            if new and rng.random() < 0.5:
+                pre = [new[-1].h]
+            y = rng.choice([p for p in H.PEOPLE if p != c])
+            n = 8000 + i
+            k = rng.choice(["Remove", "Leave", "Add", "Add", "Mute", "Promote"])
+            dev = f"{c}{rng.choice([1, 2])}"
+            if k == "Leave":
+                o = mk(c, dev, "Leave", pre, nonce=n, key=T(dev))
+                new.append(o)
+            elif k == "Add":
+                j = f"j:{y}:c{n}"
+                o = mk(c, dev, "Add", pre, nonce=n, key=T(dev), member=y, join=j)
+                fd = mk(y, f"{y}1", "Devices", [o.h], nonce=n, key=key,
+                        keys=((f"{y}1", key), (f"{y}9", key)), revoke=None, join=j)
+                new += [o, fd]
+                added.setdefault(c, []).append(y)
+            elif k == "Promote":
+                o = mk(c, dev, "SetRole", pre, nonce=n, key=T(dev), member=y, role="admin",
+                       keys=((f"{y}1", key),))
+                new.append(o)
+            else:
+                o = mk(c, dev, k, pre, nonce=n, key=T(dev), member=y)
+                new.append(o)
+            pool += new[-2:] if k == "Add" else new[-1:]
     for i in range(rng.randint(1, 4)):
         pre = [rng.choice(pool[:max(2, len(pool) * 2 // 3)]).h]
         if new and rng.random() < 0.5:
@@ -110,7 +143,7 @@ def cheat_ops(rng, ops, g, F, added):
             mine = added.get(c, [])
             if mine and rng.random() < 0.7:
                 y = rng.choice(mine)
-                joins = [o.arg("join") for o in ops if o.kind == "Add" and o.arg("member") == y]
+                joins = [o.arg("join") for o in pool if o.kind == "Add" and o.arg("member") == y]
                 j = rng.choice(joins)
             else:
                 j = None
@@ -145,9 +178,41 @@ def cheat_ops(rng, ops, g, F, added):
 KCFG = K.KTEXT
 
 
-def solve(ops, arrival=None, sessions=None):
+def place_first(arr, ops, new):
+    """Each new op as early as its parents allow."""
+    out = list(arr)
+    for o in new:
+        pos = max((out.index(p) for p in o.preds), default=0)
+        out.insert(pos + 1, o.h)
+    return out
+
+
+def closed(ops, sub):
+    """The ops of `sub` whose parents are all in ops or in what is kept of `sub`."""
+    have = {o.h for o in ops}
+    out = []
+    for o in sub:                                  # `sub` is in an order with parents first
+        if all(p in have for p in o.preds):
+            out.append(o)
+            have.add(o.h)
+    return out
+
+
+def allowed(new, c):
+    """What the cheat may do anyway: its own-name ops; (the lying adder, known) the forged first
+    Devices of somebody, signed with a join key; and anything in the name of somebody whom it
+    promotes or adds itself in these ops (§4.3, "what is left": an admin can promote X with keys
+    of their own and act as X; an adder can be a plain member in the newcomer's name)."""
+    own = [o for o in new if o.author == c]
+    named = {o.arg("member") for o in own if o.kind in ("Add", "SetRole") and o.arg("role") != "member"}
+    liar = [o for o in new if o.author != c and ((o.kind == "Devices" and o.arg("join"))
+                                                 or o.author in named)]
+    return own, liar
+
+
+def solve(ops, arrival=None, sessions=None, inert=frozenset()):
     """The state by the walk, checked against every equation; None if that fails."""
-    g = K.KeyGroup(ops, TEXT, arrival, sessions=sessions, kcfg=KCFG)
+    g = K.KeyGroup(ops, TEXT, arrival, sessions=sessions, kcfg=KCFG, inert=inert)
     sol, ok = g.walk()
     if not ok:
         return None, g
@@ -159,8 +224,15 @@ def main():
     seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
     part = (sys.argv[3] if len(sys.argv) > 3 else "full") == "part"
     global KCFG
-    for kv in sys.argv[4:]:                       # readings, e.g. devices=seen
+    places = ("last",)
+    for kv in sys.argv[4:]:                       # readings, e.g. devices=seen; v9; place=both
+        if kv == "v9":
+            KCFG = K.V9
+            continue
         k, v = kv.split("=")
+        if k == "place":
+            places = ("first", "last") if v == "both" else (v,)
+            continue
         KCFG = K.replace(KCFG, **{k: v})
     rng = random.Random(seed)
     t0 = time.time()
@@ -217,26 +289,39 @@ def main():
             if g2.full_key(F2) != gb.full_key(base):
                 bump(f"ARRIVAL CHANGED ({name})")
                 show(f"arrival changed ({name})", ops, f"{gb.full_key(base)} -> {g2.full_key(F2)}")
-        # cheat
-        lo = cheat_ops(rng, ops, g, F, added)
-        if lo:
-            c, new = lo
-            if not new:
+        # cheats: outside (no rights today) and inside (a member or admin today)
+        for inside in (False, True):
+            lo = cheat_ops(rng, ops, g, F, {k: list(v) for k, v in added.items()}, inside)
+            if not lo or not lo[1]:
                 continue
-            arrc = arr + [o.h for o in new]
-            for name, sess, base, gb in (("no sessions", None, F, g), ("sessions", ses, Fs, gs)):
-                if base is None:
-                    continue
-                F3, g3 = solve(ops + new, arrc, sess)
-                bump(f"cheat tried ({name})")
-                if F3 is None:
-                    bump(f"cheat ({name}): walk not a solution")
-                    show(f"cheat walk ({name})", ops + new, "")
-                    continue
-                if F3.key() != base.key():
-                    bump(f"CHEAT CHANGED THE STATE ({name})")
-                    show(f"cheat changed ({name})", ops + new,
-                         f"cheat {c}: {describe(base)} -> {describe(F3)}")
+            c, new = lo
+            who = "inside" if inside else "outside"
+            own, liar = allowed(new, c)
+            for place in places:
+                arrc = place_first(arr, ops, new) if place == "first" else arr + [o.h for o in new]
+                for name, sess in (("no sessions", None), ("sessions", ses)):
+                    tag = f"{who}, {place}, {name}"
+                    F3, g3 = solve(ops + new, arrc, sess)
+                    keep = set(o.h for o in own + liar)
+                    forged = frozenset(o.h for o in new if o.h not in keep)
+                    F4, g4 = solve(ops + new, arrc, sess, inert=forged)
+                    bump(f"cheat tried ({tag})")
+                    if F3 is None or F4 is None:
+                        bump(f"cheat ({tag}): walk not a solution")
+                        continue
+                    if F3.key() != F4.key():
+                        bump(f"FORGERIES CHANGED THE STATE ({tag})")
+                        show(f"forgeries changed ({tag})", ops + new,
+                             f"cheat {c}: own+allowed {describe(F4)} -> all {describe(F3)}")
+                    base_k = (F if name == "no sessions" else Fs)
+                    if not inside and base_k is not None:
+                        F5, _ = solve(ops + new, arrc, sess,
+                                      inert=frozenset(o.h for o in new if o.author != c))
+                        if F5 is not None and F5.key() != base_k.key():
+                            bump(f"OUTSIDE CHEAT'S OWN OPS CHANGED ({tag})")
+                            show(f"own ops changed ({tag})", ops + new, f"cheat {c}: {describe(base_k)} -> {describe(F5)}")
+                        if liar and F4.key() != (F5.key() if F5 else None):
+                            bump(f"lying adder, known ({tag})")
     print(f"\nseed {seed}, lists {'part' if part else 'full'}, {KCFG}, {time.time() - t0:.0f} s")
     for k in sorted(stats):
         print(f"  {k:44} {stats[k]}")

@@ -35,8 +35,13 @@ def op(author, device, kind, preds=(), key=None, nonce=0, **args):
     return mk(author, device, kind, preds, nonce=nonce, key=key or T(device), **args)
 
 
-def run(ops, arrival=None, sessions=None, kcfg=K.KTEXT, cfg=TEXT, quiet=False):
+KC = K.KTEXT          # the readings the cases run under: K.KTEXT (the words) or K.V9 (orch's six)
+
+
+def run(ops, arrival=None, sessions=None, kcfg=None, cfg=TEXT, quiet=False):
     """The arrival order is the order in which the case lists the operations."""
+    if kcfg is None:
+        kcfg = KC
     if arrival is None:
         arrival = [o.h for o in ops]
     states, g = K.outcome(ops, cfg, arrival, sessions=sessions, kcfg=kcfg)
@@ -111,11 +116,11 @@ def k_copy_old_hash():
     ops, last = base()
     r = op("O", "O1", "Remove", [last], member="M")
     copy = op("O", "O1", "Remove", [last], key=T("M1"), member="M")
-    old = replace(K.KTEXT, op_hash="old")
+    old = replace(KC, op_hash="old")
     got, arr = K.received(ops + [copy, r], old)
     S, st, g = one(got, arrival=arr, kcfg=old)
     assert "M" in S.roles, "the copy should have won"
-    got, arr = K.received(ops + [copy, r], K.KTEXT)
+    got, arr = K.received(ops + [copy, r], KC)
     S2, st2, g2 = one(got, arrival=arr)
     assert "M" not in S2.roles and st2[r.h] and not st2[copy.h]
 
@@ -127,7 +132,7 @@ def k_copy_create():
     ops, last = base()
     c = ops[0]
     fake = op("O", "O1", "Create", key=T("M1"), name="g")
-    old = replace(K.KTEXT, op_hash="old")
+    old = replace(KC, op_hash="old")
     # M signs as O1 with its own key; the newcomer gets the copy of Create first, then the log
     tail2 = op("O", "O1", "Remove", [last], key=T("M1"), member="A")
     got, arr = K.received([fake] + ops + [tail2], old)
@@ -135,7 +140,7 @@ def k_copy_create():
     assert "A" not in S.roles, "with the old hash M acts as the founder"
     print("    and O's own operations have no effect there:", [g.log.ops[h].short_k() for h in g.log.order
                                                              if g._no_effect(h)][:4])
-    got, arr = K.received(ops + [tail2], K.KTEXT)
+    got, arr = K.received(ops + [tail2], KC)
     S2, st2, _ = one(got, arrival=arr)
     assert "A" in S2.roles and not st2[tail2.h]
 
@@ -166,7 +171,10 @@ def k_old_owner_dated_back():
     a4 = op("D", "D9", "Accept", [t4], key=T("O2"), transfer=t4.h)
     act4 = op("D", "D9", "Remove", [a4, rm], key=T("O2"), member="A")
     S4, st4, _ = one(ops + [t4, a4, t, a, rm, act4], sessions=sess)
-    assert "A" not in S4.roles and st4[act4.h], "found: only the manifest could stop it"
+    if KC.manifest:
+        assert "A" in S4.roles and not st4[act4.h]
+    else:
+        assert "A" not in S4.roles and st4[act4.h], "found: only the manifest could stop it"
 
 
 @case
@@ -205,7 +213,7 @@ def k_lying_adder_member():
     assert "Y" not in S2.roles
     print("    X's keys now:", g2.keys_now("X"))
     print("  reading session=add:")
-    S3, st3, g3 = one(ops + [a, fake, real, rx], sessions=sess, kcfg=replace(K.KTEXT, session="add"))
+    S3, st3, g3 = one(ops + [a, fake, real, rx], sessions=sess, kcfg=replace(KC, session="add"))
     print("    X's keys now:", g3.keys_now("X"))
 
 
@@ -238,6 +246,14 @@ def k_demoted_keeps_false_list():
     S, st, g = one(ops + [p, dm, xa, fa])
     print("    X's keys now:", g.keys_now("X"))
     assert "Y" not in S.roles and "Z" in S.roles, "found: the false list outlives the demotion"
+    if KC.demote_keys:
+        print("  the owner's demotion lists X's keys (sentence 3):")
+        dm2 = op("O", "O1", "SetRole", [p], nonce=2, member="X", role="member", keys=lst("X1", "X2"))
+        xa2 = op("X", "X1", "Add", [dm2], member="Y", join="j:Y")
+        fa2 = op("X", "X1", "Add", [dm2], key=T("A1"), member="Z", join="j:Z")
+        S2, st2, g2 = one(ops + [p, dm2, xa2, fa2])
+        print("    X's keys now:", g2.keys_now("X"))
+        assert "Y" in S2.roles and "Z" not in S2.roles
 
 
 @case
@@ -268,7 +284,10 @@ def k_false_list_survives_readd():
     fa = op("X", "X1", "Add", [dv], key=T("A1"), member="Z", join="j:Z")
     S, st, g = one(ops + [p, lv, ra, dv, xa, fa])
     print("    X's keys now:", g.keys_now("X"))
-    assert "X" in S.roles and "Y" not in S.roles and "Z" in S.roles, "found"
+    if KC.reset == "orch":
+        assert "X" in S.roles and "Y" in S.roles and "Z" not in S.roles
+    else:
+        assert "X" in S.roles and "Y" not in S.roles and "Z" in S.roles, "found"
 
 
 @case
@@ -286,8 +305,11 @@ def k_former_admin_new_phone():
     sess = {("X", "X3"): T("X3")}
     S, st, g = one(ops + [p, rm, ra, dv, lv], sessions=sess)
     print("    X's keys now:", g.keys_now("X"))
-    assert "X" in S.roles, "found: X3's Leave does nothing"
-    S2, _, g2 = one(ops + [p, rm, ra, dv, lv], sessions=sess, kcfg=replace(K.KTEXT, session="add"))
+    if KC.reset == "orch" or KC.session == "add":
+        assert "X" not in S.roles
+    else:
+        assert "X" in S.roles, "found: X3's Leave does nothing"
+    S2, _, g2 = one(ops + [p, rm, ra, dv, lv], sessions=sess, kcfg=replace(KC, session="add"))
     print("    with session=add, X's keys now:", g2.keys_now("X"))
     assert "X" not in S2.roles
 
@@ -312,7 +334,7 @@ def k_leave_beside_promotion():
     assert S2.roles.get("X") == "admin"
     sess = {("X", "X1"): T("X1"), ("X", "X2"): T("X2")}
     S3, _, _ = one(ops + [a, fake, real, lv, p, lv2], sessions=sess,
-                   kcfg=replace(K.KTEXT, session="add"), quiet=True)
+                   kcfg=replace(KC, session="add"), quiet=True)
     print("    the same with sessions (session=add):", describe(S3))
     assert "X" not in S3.roles
 
@@ -331,8 +353,78 @@ def k_start_beside():
     assert S.owner == "X" and "B" in S.roles and not st[fx.h]
 
 
+@case
+def k_member_readds_admin():
+    """Orch's test of sentence 2's wording: members may add; M, a plain member, adds admin A once
+    more with a join key of M's, writes "A"'s first Devices with it and M's key, and as "A" removes
+    member B. Under "promotions only if they have seen X's last Add" that works; under orch's
+    sentence (only past a remaining Remove or Leave) A's promotion still counts and it doesn't."""
+    ops, last = base(members_add=True)
+    ra = op("M", "M1", "Add", [last], member="A", join="j:A:M")
+    fd = op("A", "A1", "Devices", [ra], key=T("M1"), keys=lst("A1", fake=T("M1")), revoke=None, join="j:A:M")
+    rb = op("A", "A1", "Remove", [fd], key=T("M1"), member="B")
+    res = {}
+    for reset in ("after_add", "orch"):
+        S, st, g = one(ops + [ra, fd, rb], kcfg=replace(KC, reset=reset), quiet=True)
+        res[reset] = S
+        print(f"    reset={reset}: {describe(S)}; A's keys now {g.keys_now('A')}")
+    assert "B" not in res["after_add"].roles, "the attack should work against that wording"
+    assert "B" in res["orch"].roles
+
+
+@case
+def k_admin_readds_member():
+    """Sentence 2 (orch, after 153e92f3): admin A removes plain member X, adds X again with a join
+    key of A's, and writes X's first Devices for it with A's key before X does. Then "X" (A) adds
+    Z, and X's own Add of Y comes. Under the third draft's words X's first join Devices of all
+    stays first, so nothing changes; under sentence 2 A is X's adder now and, at apps without a
+    session to X, speaks for X and silences X. A session to X ends it (sentences 1 and 4)."""
+    ops, last = base(members_add=True)
+    rm = op("A", "A1", "Remove", [last], member="X")
+    ra = op("A", "A1", "Add", [rm], member="X", join="j:X:A")
+    fd = op("X", "X1", "Devices", [ra], key=T("A1"), keys=lst("X1", fake=T("A1")), revoke=None, join="j:X:A")
+    rd = op("X", "X1", "Devices", [fd], keys=lst("X1", "X2"), revoke=None, join="j:X:A")
+    fz = op("X", "X1", "Add", [rd], key=T("A1"), member="Z", join="j:Z")
+    xy = op("X", "X2", "Add", [rd], member="Y", join="j:Y")
+    hist = ops + [rm, ra, fd, rd, fz, xy]
+    S, st, g = one(hist, quiet=True)
+    print(f"    no session: {describe(S)}; X's keys {g.keys_now('X')}")
+    sess = {("X", "X1"): T("X1"), ("X", "X2"): T("X2")}
+    S2, st2, g2 = one(hist, sessions=sess, quiet=True)
+    print(f"    session to X: {describe(S2)}; X's keys {g2.keys_now('X')}")
+    if KC.reset == "orch":
+        assert "Z" in S.roles and "Y" not in S.roles, "found: A speaks for X and silences X"
+        assert "Z" not in S2.roles and "Y" in S2.roles
+    else:
+        assert "Z" not in S.roles and "Y" in S.roles
+
+
+@case
+def k_reset_dated_back_remove():
+    """Sentence 2 against a dated-back Remove: X was promoted by O. Admin B writes a Remove of X
+    dated back to when X was a member, and adds X again with a join key of B's and a forged first
+    Devices. The Remove is beside the promotion, so 6(c) drops it: no remaining Remove, nothing
+    is reset, and B's "X" has no effect. The same with a promotion by admin A (level 2)."""
+    for by in ("O", "A"):
+        ops, last = base(members_add=True)
+        p = op(by, f"{by}1", "SetRole", [last], member="X", role="admin", keys=lst("X1", "X2"))
+        rm = op("B", "B1", "Remove", [last], member="X")          # dated back: hasn't seen p
+        pb = op("O", "O1", "SetRole", [p], member="B", role="admin", keys=lst("B1", "B2"))
+        ra = op("B", "B1", "Add", [rm, pb], member="X", join="j:X:B")
+        fd = op("X", "X1", "Devices", [ra], key=T("B1"), keys=lst("X1", fake=T("B1")), revoke=None, join="j:X:B")
+        fz = op("X", "X1", "Remove", [fd], key=T("B1"), member="D")
+        S, st, g = one(ops + [p, rm, pb, ra, fd, fz], quiet=True)
+        print(f"    promoted by {by}: {describe(S)}; X's keys {g.keys_now('X')}")
+        assert S.roles.get("X") == "admin" and "D" in S.roles
+
+
 def main():
-    names = sys.argv[1:] or list(CASES)
+    global KC
+    args = sys.argv[1:]
+    if args and args[0] == "--v9":
+        KC = K.V9
+        args = args[1:]
+    names = args or list(CASES)
     fails = 0
     for n in names:
         print(f"\n== {n}: {' '.join(CASES[n].__doc__.split())}")
@@ -342,7 +434,7 @@ def main():
             fails += 1
             print(f"  FAILED {e!r}")
         sys.stdout.flush()
-    print(f"\n{len(names)} cases, {fails} failures")
+    print(f"\n{len(names)} cases, {fails} failures, readings {KC}")
     return 1 if fails else 0
 
 
