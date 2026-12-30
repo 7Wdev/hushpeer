@@ -1,5 +1,6 @@
 """What does it cost a relay to be found under its clients' tags?   python relays.py
 A small model of one lookup in a DHT of many nodes (BEP-5): how many questions, how many bytes. Then: how many devices one relay carries.
+Superseded: piece S and the helper on announcing found 60 to 71 KB for an announce, not the 12 of this model (docs/reports/M5b-sim.md).
 Not measured on the real DHT. Only the time of an announce is (docs/spikes/dht-punch.md: 3.0 s in the median)."""
 import random, statistics as st
 B = 40                                                                    # bits of an id that matter with up to 2^24 nodes

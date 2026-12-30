@@ -137,6 +137,10 @@ def cases():
     T("O gave the group to D. Later O offers it to 'D' again, dated back, with keys of O's own, and accepts as D", ops | {t, a, t2, a2, x}, lambda r, L: "M" in r and r["D"] == "owner", [*sorted(ops, key=lambda o: o.id), t, a, t2, a2, x])
     T("... where that came first, the two apps have different keys for D, and S shows it", ops | {t, a, t2, a2}, lambda r, L: L.keys() != Log(ops | {t, a, t2, a2}).keys(), [*sorted(ops, key=lambda o: o.id), t2, a2, t, a])
     T("... until a session says whose they are", ops | {t, a, t2, a2, x}, lambda r, L: "M" in r and L.keys()["D"] == Log(ops | {t, a, t2, a2}).keys()["D"], [*sorted(ops, key=lambda o: o.id), t2, a2, x, t, a], said=[("D", 1), ("D", 2)])
+    # orch: a copy of an operation, signed with another key and sent ahead of the real one. By the hash it's another operation (layouts 4.1)
+    ops, h, j = start("A", "M", admins="A"); real = op("O", 1, "remove", "M", parents=[h]); copy = op("O", 1, "remove", "M", parents=[h], k="M1~")
+    T("H11 the owner removes M, who sends the same fields with a key of their own ahead", ops | {copy, real}, lambda r, L: "M" not in r, [*sorted(ops, key=lambda o: o.id), copy, real])
+    T("... with the copy alone, as where the real one was 'here already', M stays", ops | {copy}, lambda r, L: "M" in r)
     # the group changes hands again and again
     ops, h, j = start("D", "E", "M"); g = set(ops); tip, own, first = h, "O", None
     for to in "DEODEO":

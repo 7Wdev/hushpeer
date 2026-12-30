@@ -1,6 +1,6 @@
 # M5b layouts: groups on the wire and in the stores
 
-**Status: third draft, 2026-12-30. Orch has approved the second (8205259894) with one change, whose key an admin or owner has. That is in now (§4.3), with the reference's 24 open spots (8205331934), and 16 that the helper on the wire found. The Stand-in's yes is still to come.** It belongs to `docs/spec/M5b-groups.md` (below: "the spec"). Every size here is worked out by `docs/reports/group-models/layouts.py`.
+**Status: fourth draft, 2026-12-30. Orch has approved the second (8205259894), and the key rule of the third (8217466793), which the reference still tries. New here: the hash of an operation holds its key (§4.1), and a forged message uses nothing up (§2.2), both found by orch (8217531303, 8217539445). The Stand-in's yes is still to come.** It belongs to `docs/spec/M5b-groups.md` (below: "the spec"). Every size here is worked out by `docs/reports/group-models/layouts.py`.
 
 **Conventions,** as everywhere in `hp-wire`:
 - Numbers are big-endian. `(n)` is a length in bytes, `×` repeats. Bits are counted from 0. An `ObjectRef` has 65 B, and `object_hash` and `object_tag(i)` are those of M5a §7.4. `anchors` is `count (1, 0..=3) ‖ (endpoint (18) ‖ node_key (32)) × count`, in the order in which they are to be tried.
@@ -9,6 +9,7 @@
 - A decoder refuses an unknown kind, a flag that isn't named here, a list that isn't in the order said, and trailing bytes. An encoder never writes what its own decoder refuses.
 - **Numbers** come from orch's table, `docs/wire-numbers.md`: M5b's own ranges. Cover kinds 6 and 7 and AD type `0x12` are in it.
 - **A device is always named by account and `device_id`,** in every key of a table, a map or a hash. A device chooses its own id, so somebody can link one with the id of another member's.
+- **What one member sends never takes the place of what another one wrote** *(orch)*. Whatever is kept by a name (a hash, a number, a hint, a place) is kept only once it's shown whose it is. What follows from it is said in each place below.
 - **Sizes:** `GROUP_OP_MAX` is 40 960 B for a whole operation. An object has at most 98 304 B sealed, as `MANIFEST_OBJECT_MAX`.
 - **Where the code goes:** new files, so that M5c's piece 2 isn't in the way. `hp-wire`: `group.rs`, `group_op.rs`, `group_records.rs`. The enums in `session.rs`, `sync.rs`, `devlink.rs` and `backup.rs` get their new values and nothing else.
 
@@ -88,10 +89,12 @@ signature    = Ed25519 as above, label SIG_GROUP_MESSAGE, msg = ad ‖ plain[64.
 E            = BLAKE3(0x17 ‖ envelope[5..400])[0..16]
 ```
 
+- **An envelope whose signature doesn't hold changes nothing** *(orch)*: its key, its number and its hint stay as they were, it isn't kept, passed on or acked, and no part of it is stored. `ck_n`, `mk` and a key that was passed over are wiped only once the signature has held, and keys of numbers passed over are kept only then. *Every member has every writer's chain key. So a forged envelope could otherwise use up the key of the real one.*
+- **A hint can fit several chains,** since a member can copy another one's `hint_key`. All that fit are tried.
 - `ck_n` and `mk` are wiped once used. Kept are the keys of at most `GROUP_SKIP_MAX` (1 000) numbers that were passed over, for 30 days. A chain ends after 1 000 messages or 7 days, so `n` < 1 000.
 - **`E` names the envelope without its arc,** the same at everybody. A device's place on the ring is `u16(BLAKE3(E ‖ account_id ‖ device_id)[0..2])`. So a helper that hasn't the writer's chain yet can pass it on as well. **At most `GROUP_BLIND` (10) of these in 10 min for each group,** and none that came under a secret that has been replaced. *Nobody can say who wrote one that doesn't open, so `GROUP_RATE` doesn't hold it, and one stamp of rubbish with a large arc would cost the others up to 500 (orch).*
 - **An arc** is all places from `from` up to but without `to`, across 65 535 to 0 if `to` < `from`. `from = to` is the empty arc. Nobody ever gives away the whole ring as one arc: whoever has it cuts it.
-- `seen_envelope` has `E`, not the hash of the 400 B, or each arc would be another message.
+- `seen_envelope` has `E`, not the hash of the 400 B, or each arc would be another message. An envelope that's known and comes with another arc isn't shown again, but its arc is served. *Otherwise somebody could send the real one ahead with an empty arc.*
 - As a `Flow` frame it's taken only if a chain opens it at once (M3 §6.7). Otherwise the answer is "not taken", §5.
 
 **Its ack.** `ack_secret = KEYED(ack_key, E)[0..16]`, then M1b §6.7 as always (`ack_t`, slot 4). `ack_key` is the one that the *receiver* has told the *sender of this copy* (§3, `Hello`): `ack_key(H) = DERIVE(GROUP_ACK, own ack root (32) ‖ group_id ‖ account_id ‖ device_id of H, 32)`. A receiver finds the sender by trying: 498 hashes, about 0.1 ms. A copy that fits none is taken without an ack.
@@ -152,7 +155,11 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 | `signature` | 3 373 | M0's hybrid `sign(SIG_GROUP_OP, op_hash)` |
 | *join key and signature* | 1 984, 3 373 | only in `Devices` with flag bit 0: `sign(SIG_GROUP_JOIN, op_hash)` |
 
-- `op_hash = DERIVE(GROUP_OP, all fields before key, 32)`. `group_id` is the `op_hash` of `Create`. `op_key_hash = DERIVE(GROUP_OP_KEY, key, 32)`, and `join_key_hash` the same of a join key.
+- **`op_hash = DERIVE(GROUP_OP, fields before key ‖ op_key_hash ‖ [join_key_hash, only for a Devices with flag bit 0], 32)`** *(orch, 8217531303)*. `group_id` is the `op_hash` of `Create`, and so holds the founder's key.
+  - *Why the keys are in it:* before, Mallory could put a key of her own beside the fields of `Remove(Mallory)`, sign the same hash and send that ahead. Its key doesn't count, so it did nothing, and the real one was "here already". Now hers is another operation.
+  - Two signatures by the same key over one hash are one operation.
+  - **An operation is kept, also as one that waits, only once its hash and its signatures hold.** Until then every notice about it is followed, whoever sent it: the first one may name an object with something else in it.
+- `op_key_hash = DERIVE(GROUP_OP_KEY, key, 32)`, and `join_key_hash` the same of a join key.
 - 5 459 B without parents and body, about 5.6 KB for a usual one. The largest is a `SetPolicy` for 2 000 devices with 38 KB, so `GROUP_OP_MAX` is 40 960 B.
 - **Depth** is 1 for `Create`, else 1 more than the deepest parent. It isn't in the operation; each app works it out.
 - An operation dated more than `PREKEY_FUTURE_SKEW` ahead of the clock waits. No rule of §6.3 uses `at_ms`; it's for the app, for `until`, and for the door of links.
@@ -220,7 +227,7 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 **Changed: a reign's keys come from the first `Accept` that came, not from every start that is left** (8205264498, sentence 3). *Why:* O has given the group to D. Years later O offers it to "D" once more, dated back, lists keys of O's own, and accepts as D. That `Accept` is by D's account, so it would be a start as well, and O would act as today's owner. Now such an `Accept` is a start only if its key is one that counts for D already. Where it came first, the apps differ in `S` until there's a session with D.
 
 **Tried in a small model** (`key_lists.py`, on top of `reigns.py`)
-- 28 cases, among them each attack of orch's, the reference's and this one, and a group that changes hands six times: all as they should be.
+- 30 cases, among them each attack of orch's, the reference's and this one, and a group that changes hands six times: all as they should be.
 - 7 051 random honest histories, some with lists that name one device only, some with sessions: the same state as if every key were known.
 - 3 018 of them with up to six operations by a cheat who has no rights today, and signs for the owner, admins and members with made-up keys, lists and join keys, dated back or not: nothing changed.
 - 1 639 in which every set of standing operations was tried: exactly one agrees with itself.
@@ -265,7 +272,7 @@ S         = group_id ‖ reigns (2) ‖ owner (32) × reigns ‖ people (2)
 | 1 | one operation as in §4.1 |
 | 2 | the state, §5.2 |
 | 7 | more people of a state: `people (2) ‖ person × people`, §5.2 |
-| 3 | operations without keys and signatures: `(len (2) ‖ op_key_hash (32) ‖ fields before key ‖ [join_key_hash (32), only for a Devices with flag bit 0]) ×`, `len` being all after itself, **in the order in which they came** to the one who writes it, so parents first |
+| 3 | operations without keys and signatures *(each `op_hash` can be worked out from it, so a wrong key hash fits no parent)*: `(len (2) ‖ op_key_hash (32) ‖ fields before key ‖ [join_key_hash (32), only for a Devices with flag bit 0]) ×`, `len` being all after itself, **in the order in which they came** to the one who writes it, so parents first |
 | 4 | the payload of long content, §2.3 |
 | 5 | a picture (M7) |
 | 6 | keys and signatures: `count (1) ‖ (op_hash ‖ with_join (1) ‖ key ‖ signature [‖ join key ‖ join signature]) × count` |
@@ -296,10 +303,10 @@ Only on a link that is bound to a device of the group. The part header is the ne
 
 | Type | Name | Fields |
 |---|---|---|
-| 1 | `Took` | `E (16) ‖ from (2) ‖ to (2) ‖ yes (1)` |
-| 2 | `Served` | `E (16) ‖ from (2) ‖ to (2) ‖ acks (2)` |
+| 1 | `Took` | `E (16) ‖ from (2) ‖ to (2) ‖ answer (1)`: 1 took it, 2 has the message and serves nobody (paused), 3 can't open it |
+| 2 | `Served` | `E (16) ‖ from (2) ‖ to (2) ‖ acks (2)`, for each part of an arc as it's done |
 | 3 | `AskObject` | `count (1, 1..=8) ‖ object_hash (32) × count` |
-| 4 | `Object` | `object_hash (32) ‖` one piece of the sealed `GroupObject`, in the form of M5a's `BackupPiece` (§7.4). One message for each piece, 14 at most |
+| 4 | `Object` | `object_hash (32) ‖` one piece of the sealed `GroupObject`, in the form of M5a's `BackupPiece` (§7.4). One message for each piece, 14 at most. Pieces are kept by who sent them until the hash over all holds |
 
 A device that isn't in the group answers nothing, as if the channel weren't there.
 
