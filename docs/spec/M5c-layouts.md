@@ -69,16 +69,16 @@ A mark is `r (4) ‖ m (4)`. A device has two if its two places for the secret d
 | 25 `Answered` | `account (32)` | the same |
 | 26 `LinkShared` | `number (4) ‖ link (8) ‖ shared_ms (8) ‖ public (1) ‖ to_kind (1) ‖ to (32) ‖ app (1 + 32) ‖ note (1 + 64)` | `number` |
 | 27 `DoorOpened` | `group (32) ‖ at_ms (8)` | the whole body |
-| 28 `HeardAhead` | `kind (1) ‖ counter (8) ‖ device_id (16) ‖ heard_ms (8)` | `kind ‖ counter ‖ device_id ‖` the maker's `device_id` |
+| 28 | free: `HeardAhead` was taken out before any release (orch, 8230980270) | |
 | 29 `DoorList` | `(mark (8) ‖ until (4)) × 128`, strictly ascending by mark | one zero byte |
 | 30 | kept for who waits (piece 4) | |
 | 31 `BlockedBy` | `account (32) ‖ s_id (8) ‖ day (4) ‖ state (1) ‖ s (32)` | `account ‖ s_id ‖ state` |
 | 13 `Setting`, id 5 | "Ask me first", 0 or 1 | the id |
 
 - **`Block`.** `S` is never zero. Blocks with the same `S` are one person ("This is Tom", spec §3.5). `told` are the devices for which the maker has made a notice, strictly ascending, the free places zero. `blocked_ms` is the maker's clock, or the time of the account's last `Came` if that is later: a block never comes before what it blocks.
-- **`Mark`** with one mark has zeros in the second place. **`app` and `note`** are a length and then a field of fixed size, zeros behind the text. **`HeardAhead`'s** maker is the device of its own header.
+- **`Mark`** with one mark has zeros in the second place. **`app` and `note`** are a length and then a field of fixed size, zeros behind the text.
 - **`Came`.** `way`: 1 a given key, 2 a public one, 3 a group, 4 a friend. `by`: the key's number, a u32, and 28 zero bytes; the group's id; the friend's account. Neither of the last two is ever zero. `day`, `n` and `named` (0 or 1: the account stood in the word) are the introduction's, and zero for every other way. *A word is used up if another account has a `Came` with the same friend, day and n.* One-time links and people met nearby have none: V has chosen them.
-- **`LinkShared`.** `number` is that of the key, with its kind on top, `link` the invite tag. `public = 1` on a given one: V has made it public by hand, and every `Came` by it counts as by a public one with that number. `to_kind`: 0 unknown, 1 an account, 2 a group; `to` is zero exactly when it is unknown, and `link` never is. It isn't in the backup: after a restore a copy is "a link that you shared before", and one that was made public by hand is a given one again. That closes more and never less.
+- **`LinkShared`.** `number` is that of the key, with its kind on top, `link` the invite tag. `public = 1` on a given one: V has made it public by hand, and every `Came` by it counts as by a public one with that number. *`public` says whether the copy counts as a public one. It's 1 for each key whose kind is public, and 0 there is refused; on a given one it's 0, or 1 once V has made it public by hand (orch, 8228106219).* `to_kind`: 0 unknown, 1 an account, 2 a group; `to` is zero exactly when it is unknown, and `link` never is. It isn't in the backup: after a restore a copy is "a link that you shared before", and one that was made public by hand is a given one again. That closes more and never less.
 - **`DoorOpened`.** `group` zero is "Open now", else "Let members write to me again".
 - **`DoorList`.** The list behind the link as V's devices share it, and the day on which each place ends. Which places are real isn't said: they are those that belong to a blocked account's `Mark`. If two devices change it at once, one of the two wins, and whoever sees that a blocked account's mark is missing puts it in again.
 - **`BlockedBy`.** `state`: 1 it stands, 2 ended, and then `s` is zero. A later block has another `s`, so another row, and an old end never ends it. **The state is in the key, and a row with 2 guards and deletes the one with 1:** else a device that was away and hears its notice late would write "it stands" with a higher id after the end (the blocking helper, 8219963508). An ended row stays, some 80 B.
@@ -94,14 +94,13 @@ A mark is `r (4) ‖ m (4)`. A device has two if its two places for the secret d
 - `Answered` goes with kinds 1 to 3 in everything, below a removal and below the cut.
 - **A device's `Mark` changes at most once a day** (`MARK_EVERY`), the first one at once. A contact's device could else say another one each minute, and each goes to all of V's devices.
 
-**The time that counts.** For kinds 5, 23 and 27 the time is the body's or, if it is earlier, the earliest `heard_ms` of any `HeardAhead` that names the op.
+**Times and clocks** (orch, 8230980270 and 8231174653). An op says what its maker's clock showed, and no device corrects another one's. The door (spec §3.4) needs three rules for it:
 
-- A device makes a `HeardAhead` for an op whose time is more than `PREKEY_FUTURE_SKEW` (10 min) after its own clock, and only while **its own clock is confirmed:** within the last 7 days it has got content objects from devices of two different *old friends* whose `sent_ms` was within those 10 minutes of its clock at that moment, **and none from an old friend whose `sent_ms` was more than 10 minutes after it.** Else a phone that is two days behind confirms itself with mail that waited for two days.
-- **An old friend** has been a contact for at least 7 days (by this device's clock and by `Came` or the contact's row), isn't blocked, and V has written to them. By the link anybody becomes a contact without V doing anything: a pest with two accounts could read the wrong time out of what V's app sends, answer by it, and so confirm it, or keep every clock of V's unconfirmed with one message a week that is dated ahead (8221655943). A new user has no old friends for a week: the later time stands then, the safe side.
-- **The store keeps the latest time that the clock has ever shown.** While the clock is below it, it isn't confirmed, and what confirmed it before no longer counts: a phone that was right yesterday can come up behind after an empty battery. Once two new confirmations have come since it fell below, the kept time is set to now, or a clock that stood in 2030 once would never be confirmed again (8219963508, 8219989021).
-- *Without the second half a device whose clock is behind would do harm, and that is the more frequent fault.* Without a confirmed clock the later time stands: the door stays shut for longer, and "Open now" is there.
-- **A `Came` whose op id is below that of a `Block` of the same account never counts as later than that `Block`:** its time is then the `Block`'s, if that is earlier. "Below" is the order of op ids, `(counter, device)`. A `Came` with a higher one, made beside the block, counts as later and shuts the door for longer: the safe side. Else, with both written by a clock that is ahead and a `HeardAhead` for the `Block` alone, the block would come before what it blocks.
-- **"Now" at the door** is the device's clock, or the latest time that counts among kinds 5, 23 and 27 if that is later. So a word that lies a few minutes ahead shuts the door at once, and "Open now" always comes after the word that it ends.
+- **"Now" is the device's own clock.** A time of kind 5, 23 or 27 that is later than that counts as now. So a word that lies ahead shuts the door at once, and its time only starts to run when the clock gets there; "Open now" ends it.
+- **"Open now", and "Let members write to me again", end exactly the words whose op id is below their own,** whatever the times are. The device that V taps on has heard of the words that it shows, so its op has a higher counter. `at_ms` is only for showing.
+- **An account came after a word** if one of its `Came`s by a public copy, at or before the time of its own word, is at or after the earlier word's time, or has a counter that is at least the earlier word's. *One of them, and not the last one:* else a further way in could take the factor away.
+
+*An earlier version had an op `HeardAhead`, by which a device whose clock two old friends had confirmed told the others when it heard of an op from the future. orch's search found histories in which a plain block by a device that was ahead opened a 60-day door; without the op, and with these rules, there are none, and nothing has to be confirmed.* What is left is in the spec, section 7.
 
 ## 5. The unblock object
 
@@ -117,15 +116,17 @@ One fragment (M1b §6.4) of object type `0x18`, under the cover of kind 8: `secr
 
 **Links** (`InviteRow`, 201 B, it was 169) have `key_secret (32)` after the access key: not zero in a personal link, zero in a one-time one.
 
-**Device link,** `DEVLINK_VERSION` 3. A new record 24, `Op`: one sync op as it is encoded in §4, header included, of kind 5, 23, 24, 26 to 29 or 31. The new device stores it with its id. `SyncLww` no longer has rows of these kinds, nor its fields `blocked_ms` and `source`. So the body of a block is said once.
+**Device link,** `DEVLINK_VERSION` 3. A new record 24, `Op`: one sync op as it is encoded in §4, header included, of kind 5, 23, 24, 26, 27, 29 or 31. These records stand behind the `SyncGone` ones in one unbroken run, ascending by kind and key as in section 11 of the backup, since what may stand depends on the rows before them (orch, 8229139964). The new device stores each with its id. `SyncLww` no longer has rows of these kinds, nor its fields `blocked_ms` and `source`: it keeps kinds 1 to 4, 6 to 20 and 25. So the body of a block is said once.
 
 **Backup,** `BACKUP_V2_VERSION` 3:
 
 - Section 3, blocks, one entry for each `Block` that stands, strictly ascending: `counter (8) ‖ device_id (16) ‖ account (32) ‖ blocked_ms (8) ‖ source (1) ‖ again (1) ‖ S (32)`, 98 B, in the order of `account ‖ counter ‖ device_id`. An account can have several.
-- Section 11, ops as in §4 with their header, each after its length: `len (2) ‖ op`, strictly ascending by kind and key: `Came` of the contacts and blocked accounts that are in this backup, `Mark` of the blocked ones, `DoorOpened`, `HeardAhead`, `DoorList` and `BlockedBy`. The section comes last, after "left out"; 10 is kept for groups.
+- Section 11, ops as in §4 with their header, each after its length: `len (2) ‖ op`, strictly ascending by kind and key: `Came` of the contacts and blocked accounts that are in this backup, `Mark` of the blocked ones, `DoorOpened`, `DoorList` and `BlockedBy`. The section comes last, after "left out"; 10 is kept for groups.
 - The `Came` rows that nothing but the key keeps go in last, the newest first, as far as there is room beside all contacts.
 - *Contacts' marks aren't in it:* their devices give them again with a new session.
 - **After a restore the blocks are ops again, with the ids that they had.** Before, they had no op, so an unblock never reached a device that was linked later. *Such an op is no decision of the user's on this device:* if the search finds a newer backup without the block, the block goes.
+- **A backup from before (version 1) names the blocked accounts and nothing else.** Their blocks stand without an op while the search goes on, and get one of their own, with a new `S`, when it ends. The blocked one had no notice for them, so that the end isn't told at once either is all right there (orch, 8229139964).
+- **`BackupPiece` has a version number of its own, 2:** manifests and the groups' objects are cut into the same pieces.
 
 **Store:** migration 9. A store from before is refused, as at migration 7: people make their test accounts anew.
 
@@ -141,7 +142,7 @@ One fragment (M1b §6.4) of object type `0x18`, under the cover of kind 8: `secr
 - **Three devices, random ops in any order, twice, some lost, and rounds of the repair:** the same rows on all, and the same door as `door.rs` works out from the whole set.
 - A key's number is never drawn that any `Came` or `LinkShared` has, whatever its kind.
 - Tom came by a key, was removed, and the removal is forgotten; then he comes by a one-time link and is blocked: the key is dead. 5 000 who came and were removed: 4 096 rows, the same on all devices.
-- Two new accounts that answer by a wrong clock don't confirm it, and one that dates ahead doesn't keep it unconfirmed.
-- A clock behind and a clock ahead, with and without two contacts that confirm it; one that was confirmed and falls back; one that stood in 2030 once; a confirmation that lies in the clock's future.
+- Wrong clocks, behind and ahead: the reference's 314 cases (`m5c-door-ridc-inputs.kat`), and the door's laws on random histories in which any device's clock is wrong.
+- Who came by a friend's word, and with which marks, is heard of before the contact: it leaves no row, and comes once more.
 - An old backup with a block and a newer one without it, in both orders.
 - A notice that is heard after its end, on another device.

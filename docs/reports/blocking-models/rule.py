@@ -2,13 +2,14 @@
 
 V's devices work it out from a set of ops, so there is no state of its own to go wrong. Times are whole milliseconds, and nothing
 here uses floating point, so every device gets the same. The product is crates/hp-identity/src/door.rs.
+Here all clocks are right, and so the order of the times is that of the op ids. What the rule does with a wrong clock ("now" for a time that lies
+ahead, "Open now" by op ids) is in the product, in its tests, and in the reference's cases (reference/vectors/m5c-door-ridc-inputs.kat).
   ("in", t, who, key)    somebody came in; key = ("given" | "public" | "group" | "friend", which one)
   ("block", t, who)      V blocked them                 ("word", t, who)   ... and said "this one keeps coming back"
   ("undo", t, who)       V took it back                 ("open", t, key)   "Open now": all public links (None), or a group
 A made-up key opens nothing and never becomes an op. The friend of ("friend", n) is account 100 + n.
 
   python rule.py             tries the laws on small histories and many larger ones, on several cores; under a minute
-  python rule.py vectors     prints the vectors of crates/hp-identity/tests/vectors/door.kat
 """
 import itertools, multiprocessing as mp, random, sys
 
@@ -125,27 +126,7 @@ def large(seed):
         if x: bad.setdefault(x, h)
     return n, bad
 
-def vectors():
-    """Histories with everything in them, and what each key gets at ten moments: i = in, w = wait, n = new key."""
-    rng = random.Random(20261230); keys = KEYS + [("given", 9), ("friend", 9)]; name = lambda k: "%s:%d" % k if k else "all"
-    print("# hp-identity door vectors (docs/spec/M5c-blocking.md, 3.4): python rule.py vectors > door.kat. Times in ms.")
-    print("# friend:n is account 100 + n. After a history: one line for each moment, with 1 if the door remembers, and the answers for", " ".join(map(name, keys)))
-    for _ in range(300):
-        ops = []; span = rng.choice((1, 20, 90, 500))
-        for a in range(1, rng.randrange(2, 10)):
-            t = span * rng.random()
-            for _ in range(rng.choice((1, 1, 1, 2))): ops.append(("in", ms(t + rng.choice((0, 0, 3)) * rng.random()), a, rng.choice(KEYS + KEYS[1:3] * 2)))
-            for _ in range(rng.choice((0, 1, 1, 1, 2))): ops.append((rng.choice(("block", "word", "word")), ms(t + rng.choice((.002, 1, 30)) * rng.random()), a))
-            if rng.random() < .1: ops.append(("undo", ms(t + 9 * rng.random()), a))
-        if rng.random() < .1: ops.append((rng.choice(("block", "word")), ms(span * rng.random()), 101))
-        for _ in range(rng.choice((0, 0, 0, 1, 2))): ops.append(("open", ms(span * rng.random()), rng.choice((None, None, ("group", 1)))))
-        rng.shuffle(ops); print()
-        for o in ops: print(*(name(x) if x is None or type(x) is tuple else x for x in o))
-        s = work_out(ops); ends = [x[1] for x in s[3]]; now = sorted({ms(span * 1.3 * rng.random()) for _ in range(8)} | {x for b in rng.sample(ends, min(1, len(ends))) for x in (b - 1, b)})
-        for n in now: print("at", n, int(remembers(s, n)), "".join(answer(s, k, n)[0] for k in keys))
-
 if __name__ == "__main__":
-    if sys.argv[1:] == ["vectors"]: vectors(); sys.exit()
     with mp.Pool(max(1, min(10, mp.cpu_count() - 4))) as p:
         a = p.map(small, range(len(PEOPLE)), 1); b = p.map(large, range(60), 1)
     bad = {}
