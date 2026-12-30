@@ -2598,3 +2598,132 @@ fn lead_2_a_contact_added_leaves_a_request_in_that_contacts_name_apart() {
     assert_eq!(s.proven.iter().map(|x| x.from).collect::<Vec<_>>(), [[0xF2; 32]]);
     assert_eq!((sessions_with(&p.n_store, &did, &dev), sessions_with(&p.n_store, &[0xF1; 32], &dev)), (1, 1));
 }
+
+/// Somebody who was blocked, unblocked and became a contact again on E is one on N as well: with
+/// every op delivered in its turn, and when N was away for all of it. In the second case the new
+/// `ContactAdded` comes before the `Unblock` (a lower kind), so it has no effect on N, and the repair
+/// has to bring it once more.
+#[test]
+fn a_contact_added_again_after_a_block_reaches_the_other_device() {
+    for away in [false, true] {
+        let mut p = linked(&format!("ss-c-again-{away}"), 1210);
+        let d = Node::new(&format!("ss-c-again-d-{away}"), 1215);
+        let did = d.account.account_id;
+        full_contact(&mut p.e.store, &d, T0 + 10, 1);
+        drain(&mut p, T0 + 20);
+        assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), Some(false));
+        syncstore::block_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &did, 1, T0 + 30, &mut rng()).unwrap();
+        if !away {
+            drain(&mut p, T0 + 40);
+            assert!(blocked(&p.n_store, &did));
+            assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), None);
+        }
+        syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &did, T0 + 50, &mut rng()).unwrap();
+        if !away {
+            drain(&mut p, T0 + 60);
+            assert!(!blocked(&p.n_store, &did));
+            same_digests(&p);
+        }
+        full_contact(&mut p.e.store, &d, T0 + 70, 2);
+        drain(&mut p, T0 + 80);
+        round(&mut p, T0 + 90);
+        assert!(!blocked(&p.n_store, &did) && !blocked(&p.e.store, &did));
+        assert_eq!(account::contact_state(&p.e.store, &did).unwrap(), Some(false), "a contact on E, away: {away}");
+        assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), Some(false), "and on N, away: {away}");
+        assert_eq!(contact_view(&p.n_store, &did), contact_view(&p.e.store, &did));
+        same_digests(&p);
+    }
+}
+
+/// Whoever was blocked and unblocked again, and not added again, is a contact nowhere (orch,
+/// issue #1, 8205133558): the block closed what was before it, also now that it is undone.
+fn nowhere(p: &Pair, did: &[u8; 32], what: &str) {
+    for (at, st) in [("E", &p.e.store), ("N", &p.n_store)] {
+        assert!(!blocked(st, did), "{what}: not blocked on {at}");
+        assert_eq!(account::contact_state(st, did).unwrap(), None, "{what}: no contact on {at}");
+    }
+    same_digests(p);
+}
+
+/// N is away while E blocks and unblocks D. N still has D when it comes back, and the digest comes
+/// first, from either side: N's old `ContactAdded` has no effect on E, and N's contact goes.
+#[test]
+fn an_undone_block_keeps_an_old_contact_away() {
+    for n_first in [false, true] {
+        let mut p = linked(&format!("ss-c-old-{n_first}"), 1220);
+        let d = Node::new(&format!("ss-c-old-d-{n_first}"), 1225);
+        let did = d.account.account_id;
+        full_contact(&mut p.e.store, &d, T0 + 10, 1);
+        drain(&mut p, T0 + 20);
+        syncstore::block_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &did, 1, T0 + 30, &mut rng()).unwrap();
+        syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &did, T0 + 40, &mut rng()).unwrap();
+        // what E sent is lost
+        p.e.store.conn().execute("DELETE FROM sync_pending", []).unwrap();
+        assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), Some(false), "N hasn't heard");
+        if n_first {
+            let (mut me, mut mn) = (RepairMemory::default(), RepairMemory::default());
+            let (oe, on) = (own_e(&p), own_n(&p));
+            assert!(mn.start_digest(oe.device, T0 + 50));
+            let dn = syncstore::digest_op(&p.n_store, &p.hk, &on).unwrap().unwrap();
+            exchange(&mut p, vec![(false, dn.encode().unwrap().to_vec())], &mut me, &mut mn, T0 + 50);
+        }
+        round(&mut p, T0 + 60);
+        nowhere(&p, &did, "after the round");
+    }
+}
+
+/// A copy of D's old `ContactAdded` that lay in a mailbox comes to both after the block and its end:
+/// while the ops stand, and after they shrank.
+#[test]
+fn a_late_copy_of_a_contact_from_before_a_block_does_nothing() {
+    let mut p = linked("ss-c-late", 1230);
+    let d = Node::new("ss-c-late-d", 1235);
+    let did = d.account.account_id;
+    full_contact(&mut p.e.store, &d, T0 + 10, 1);
+    let old = syncstore::rebuild(&p.e.store, sync_kind::CONTACT_ADDED, &did).unwrap().expect("D's ContactAdded");
+    drain(&mut p, T0 + 20);
+    syncstore::block_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &did, 1, T0 + 30, &mut rng()).unwrap();
+    syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &did, T0 + 40, &mut rng()).unwrap();
+    drain(&mut p, T0 + 50);
+    nowhere(&p, &did, "both have heard");
+    let late = |p: &mut Pair, now: u64| {
+        let (oe, on) = (own_e(p), own_n(p));
+        let bytes = old.encode().unwrap();
+        syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut RepairMemory::default(), on.device, &bytes, None, now, &mut rng()).unwrap();
+        syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &bytes, None, now, &mut rng()).unwrap();
+    };
+    late(&mut p, T0 + 30 * DAY);
+    nowhere(&p, &did, "a late copy");
+    // a new one is no late copy
+    full_contact(&mut p.e.store, &d, T0 + 31 * DAY, 2);
+    drain(&mut p, T0 + 31 * DAY);
+    late(&mut p, T0 + 32 * DAY);
+    for st in [&p.e.store, &p.n_store] {
+        assert_eq!(account::contact_state(st, &did).unwrap(), Some(false), "added again");
+    }
+    same_digests(&p);
+}
+
+/// The first word of a block is its `Unblock`: D goes then, as if both had come in their order, and
+/// the `Block` that follows changes nothing more. But whoever was added again since stays.
+#[test]
+fn an_unblock_that_comes_first_takes_the_contact_from_before_its_block() {
+    let mut p = linked("ss-c-first", 1240);
+    let d = Node::new("ss-c-first-d", 1245);
+    let did = d.account.account_id;
+    full_contact(&mut p.e.store, &d, T0 + 10, 1);
+    drain(&mut p, T0 + 20);
+    let (oe, on) = (own_e(&p), own_n(&p));
+    syncstore::block_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &did, 1, T0 + 30, &mut rng()).unwrap();
+    syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &did, T0 + 40, &mut rng()).unwrap();
+    let ops: Vec<SyncOp> = syncstore::waiting(&p.e.store, &on.device).unwrap().into_iter().filter_map(|w| w.op).collect();
+    let of = |k: u8| ops.iter().find(|o| o.body.kind() == k).expect("made").encode().unwrap();
+    let to_n = |p: &mut Pair, bytes: &[u8]| syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, bytes, None, T0 + 50, &mut rng()).unwrap().effects;
+    assert_eq!(to_n(&mut p, &of(sync_kind::UNBLOCK)), vec![syncstore::Effect::ContactRemoved(did)]);
+    assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), None);
+    // N's user adds D again before the Block comes
+    full_contact(&mut p.n_store, &d, T0 + 60, 2);
+    assert!(to_n(&mut p, &of(sync_kind::BLOCK)).is_empty(), "nothing new");
+    assert!(!blocked(&p.n_store, &did));
+    assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), Some(false), "added again since");
+}
