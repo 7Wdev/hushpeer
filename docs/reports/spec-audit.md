@@ -2,13 +2,13 @@
 
 For orch's question in 8201803626 (issue #1), 30 December 2026. Code: read on `orch/train-5` 35f5cce8, tried on b6a02ebc. `main` e52497cb has the seven of part A too, by comparing the source; the readers compared the rest with `main` 6b641ab6.
 
-**How it was made.** Four readers went through M1a with M1b, M2 with M3 and HLD §1 to §9 and §13 to §17, M4, and M5a, rule by rule, and looked for the code and the test of each. The worst findings were then tried. *Tried* means a test in this branch that fails today; everything else is **by reading only**. Groups (M5b) and blocking (M5c) aren't built yet by plan, so they aren't in here. Corrected since: 3 and 4 (`claude/spec-cures`).
+**How it was made.** Four readers went through M1a with M1b, M2 with M3 and HLD §1 to §9 and §13 to §17, M4, and M5a, rule by rule, and looked for the code and the test of each. The worst findings were then tried. *Tried* means a test in this branch that fails today; everything else is **by reading only**. Groups (M5b) and blocking (M5c) aren't built yet by plan, so they aren't in here. Corrected since: 3, 4 and 5 (`claude/spec-cures`), 1, 2, 7 and 17 (`claude/net-faults`), 6 (`claude/m5a-safety-code`).
 
 **The tests.** All that show a fault are `#[ignore]`d, with the number here. `cargo test -p hp-net -- --ignored open_faults` and so on; whoever cures one takes `ignore` away.
 
 **Whom it reaches today.** The app's own screens don't use the engine yet (no `hp-*` in the UI crates), so it's those who run `hp-cli` or the test builds.
 
-## A. Tried: seven faults, two of them cured
+## A. Tried: seven faults, three of them cured here and the others on their own branches
 
 ### 1. One DHT node can make a device flood somebody else, or send into its own network
 - **Rule:** HLD §7.3: "Forged entries cost a few probe packets and fail the handshake."
@@ -41,8 +41,9 @@ For orch's question in 8201803626 (issue #1), 30 December 2026. Code: read on `o
 - **What stays, by reading:** "the LAN's" means that the link came to the LAN endpoint. That listens on every address, and nobody looks at where a link comes from. So a device with a public address and no firewall, or with that port forwarded, takes a link from anywhere as the LAN's.
 
 ### 5. One byte tells every neighbour who wrote a bundle
+- **Cured** (2026-12-30, `claude/spec-cures`, orch's rule): the author sends 32, and whoever hands on a 32 takes one off in 1 of 16 cases (`hp-route` `router.rs` `send_bundle`, `FIRST_HOP_ONE_IN`, provisional; spec M2 §7.2). Test: `tests/hops.rs`. **Open: `copies`,** see the last point.
 - **Rule:** HLD §9.1: "a device's own first transmission is indistinguishable from a relay transmission". The mailbox rules of M5a §5.3 rest on it.
-- **Code:** every own bundle starts with `hops_left` = 32 (`outbound.rs`), and every hand-over counts one down. So its author sends 31, and a relay 30 at most.
+- **Code, before:** every own bundle started with `hops_left` = 32 (`outbound.rs`), and every hand-over counted one down. So its author sent 31, and a relay 30 at most.
 - **Tried:** author, relay, neighbour in a row: 31 and 30.
 - **Who can:** whoever has a link: an anchor, a mailbox, a neighbour on the LAN. With the tag beside it, it reads "this device writes to that tag".
 - **Why no test saw it:** `stays.rs` gives author and relay the same header, and M9 doesn't look at hops.
@@ -50,7 +51,7 @@ For orch's question in 8201803626 (issue #1), 30 December 2026. Code: read on `o
 
 | Rule | At the recipient's mailboxes (base 5.1 to 5.7 %) | At any other device (base 18.4 to 20.0 %) |
 |---|---|---|
-| **today** | **100 %** right, 18 to 20 times the base | **100 %**, 5 times |
+| **before** | **100 %** right, 18 to 20 times the base | **100 %**, 5 times |
 | the author sends 32, whoever hands on a 32 takes one off in 1 of 4 cases | 10.2 to 10.9 %, 1.9 to 2.0 times | 30.1 to 31.5 %, 1.6 times |
 | 1 of 8 | 7.0 to 7.9 %, 1.4 times | 23.7 to 25.4 %, 1.3 times |
 | **1 of 16** | **6.1 to 6.7 %, 1.2 times** | **20.9 to 22.7 %, 1.1 times** |
@@ -59,7 +60,7 @@ For orch's question in 8201803626 (issue #1), 30 December 2026. Code: read on `o
 | the start drawn from 17 to 32 | 9.2 to 10.3 %, 1.8 times | 25.4 to 26.4 %, 1.3 to 1.4 times |
 
   - **1 of 16 is the best of these.** At a mailbox it gives a guesser a little more than the expiry does already (1.18 to 1.19 times the base, against 1.08 to 1.13).
-  - *It costs nothing here:* no copy came near 0 (at most 13 of the 32 used, 22 today), so not one hand-over changes, nor what arrives. The rules are worked out beside one run; three of them were also run for real in the router, in a small run, with the same hand-overs.
+  - *It costs nothing here:* no copy came near 0 (at most 13 of the 32 used, 22 before), so not one hand-over changes, nor what arrives. The rules are worked out beside one run; three of them were also run for real in the router, in a small run, with the same hand-overs.
   - A drawn start value is worse, since the highest value is the author's for certain.
   - *Not measured:* what many bundles to one tag from one neighbour say together.
 - **`copies` says it too, which nobody had seen.** An author's first spray carries 4. Of the bundles that came to a stranger with a 4, 99.0 to 99.5 % were the author's own (2 445 of 2 458, 2 466 of 2 484, 2 464 of 2 489), and that's 28 % of all that authors hand to strangers. A 2 is the author's in half of the cases. A mailbox always sees 1, so there it says nothing. **The cure of `hops_left` alone leaves this open,** and a cure costs copies or time, so it needs measuring of its own.
