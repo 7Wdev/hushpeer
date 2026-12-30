@@ -1,0 +1,27 @@
+[package]
+name = "ble-spike"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Spike S2 (HLD §16, needed before M6). Outside the workspace.
+[workspace]
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
+    "Devices_Bluetooth_GenericAttributeProfile",
+    "Foundation",
+    "Foundation_Collections",
+    "Security_Cryptography",
+    "Storage_Streams",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bluer = { version = "0.17", features = ["bluetoothd", "l2cap"] }
+tokio = { version = "1", features = ["rt-multi-thread", "io-util", "time", "macros"] }
+futures-util = { version = "0.3", default-features = false }
+
+[profile.release]
+opt-level = 3
