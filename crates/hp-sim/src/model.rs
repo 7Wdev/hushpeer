@@ -120,6 +120,82 @@ pub fn trace_sized(seed: u64, roam: f64, n: usize, area: f64, steps: usize) -> T
     Trace { steps: out, home }
 }
 
+/// What real Bluetooth allows, laid over a contact trace (M6 draft §6.4; diagnostics only): at most `links` links at
+/// once for each device, a link `delay` steps after two devices see each other, every link closed after `hold`
+/// steps if one of its ends has a neighbour waiting, and all links closed every `rotate` steps (the radio
+/// identity's change; 0: never). A device takes the neighbour it linked with longest ago.
+#[derive(Clone, Copy, Debug)]
+pub struct Radio {
+    pub links: usize,
+    pub delay: usize,
+    pub hold: usize,
+    pub rotate: usize,
+}
+
+/// The pairs of `t` that are linked under `r`; also the mean and the largest number of neighbours in range
+/// and the share of (pair, step) in range that is linked.
+pub fn over_radio(t: &Trace, r: Radio, seed: u64) -> (Trace, [f64; 3]) {
+    use std::collections::BTreeSet;
+    let n = t.home.len();
+    let mut rng = Rng(seed ^ 0x4D36);
+    let mut up: BTreeMap<(u16, u16), usize> = BTreeMap::new();
+    let mut seen: BTreeMap<(u16, u16), usize> = BTreeMap::new();
+    let mut last: BTreeMap<(u16, u16), usize> = BTreeMap::new();
+    let mut steps = Vec::with_capacity(t.steps.len());
+    let (mut sum, mut max, mut linked) = (0usize, 0usize, 0usize);
+    for (s, pairs) in t.steps.iter().enumerate() {
+        let now: BTreeSet<(u16, u16)> = pairs.iter().copied().collect();
+        let mut near = vec![0usize; n];
+        for &(a, b) in pairs {
+            near[a as usize] += 1;
+            near[b as usize] += 1;
+        }
+        sum += pairs.len();
+        max = max.max(near.iter().copied().max().unwrap_or(0));
+        seen.retain(|k, _| now.contains(k));
+        up.retain(|k, _| now.contains(k));
+        for k in &now {
+            seen.entry(*k).or_insert(s);
+        }
+        if r.rotate > 0 && s % r.rotate == 0 {
+            up.clear();
+            seen.values_mut().for_each(|v| *v = s);
+        }
+        let mut waits = vec![false; n];
+        for k in &now {
+            if !up.contains_key(k) {
+                waits[k.0 as usize] = true;
+                waits[k.1 as usize] = true;
+            }
+        }
+        let mut deg = vec![0usize; n];
+        for k in up.keys() {
+            deg[k.0 as usize] += 1;
+            deg[k.1 as usize] += 1;
+        }
+        let done: Vec<(u16, u16)> = up.iter().filter(|(k, at)| s - **at >= r.hold && [k.0, k.1].iter().any(|&x| waits[x as usize] && deg[x as usize] >= r.links)).map(|(k, _)| *k).collect();
+        for k in done {
+            up.remove(&k);
+            last.insert(k, s);
+            deg[k.0 as usize] -= 1;
+            deg[k.1 as usize] -= 1;
+        }
+        let mut cand: Vec<(usize, u64, (u16, u16))> = now.iter().filter(|k| !up.contains_key(k) && s - seen[k] >= r.delay).map(|k| (last.get(k).map_or(0, |l| l + 1), rng.next_u64(), *k)).collect();
+        cand.sort_unstable();
+        for (_, _, k) in cand {
+            if deg[k.0 as usize] < r.links && deg[k.1 as usize] < r.links {
+                deg[k.0 as usize] += 1;
+                deg[k.1 as usize] += 1;
+                up.insert(k, s);
+            }
+        }
+        linked += up.len();
+        steps.push(up.keys().copied().collect());
+    }
+    let mean = 2.0 * sum as f64 / (n * t.steps.len()) as f64;
+    (Trace { steps, home: t.home.clone() }, [mean, max as f64, linked as f64 / sum.max(1) as f64])
+}
+
 /// The spike's trace: 200 devices, 2000 m, 12 h.
 pub fn trace(seed: u64, roam: f64) -> Trace {
     trace_sized(seed, roam, N, AREA, STEPS)

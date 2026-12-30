@@ -266,6 +266,13 @@ fn main() {
     let d_devonly = args.iter().any(|a| a == "--focus-dev-only");
     let d_norevisit = !args.iter().any(|a| a == "--allow-revisit");
     let sat_guard = sketch_guard(&args);
+    // M6 draft, diagnostics: `--radio links,delay,hold,rotate` (the last three in steps of 10 s), `--devices n` in
+    // the same area, for a crowd
+    let radio = arg(&args, "--radio").map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect::<Vec<usize>>()).and_then(|v| match v[..] {
+        [links, delay, hold, rotate] => Some(hp_sim::model::Radio { links, delay, hold, rotate }),
+        _ => None,
+    });
+    let devices: Option<usize> = arg(&args, "--devices").and_then(|s| s.parse().ok());
     println!(
         "{:<52} {:>7} {:>7} {:>7} {:>6} {:>8} {:>7} {:>6} {:>6} {:>6} {:>5} {:>6}",
         "scenario", "deliv", "med min", "tx/msg", "fp/msg", "B/cont", "p95 B", "fill", "tokref", "quota", "tap", "time"
@@ -301,6 +308,8 @@ fn main() {
                     c.diag_focus_dev_only = d_devonly;
                     c.diag_no_revisit = d_norevisit;
                     c.sketch_guard_pct = sat_guard;
+                    c.radio = radio;
+                    c.devices = devices.unwrap_or(c.devices);
                     Sim::new(c).run()
                 };
                 let ms: Vec<Metrics> = std::thread::scope(|sc| {
