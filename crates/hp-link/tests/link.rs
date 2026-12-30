@@ -184,8 +184,13 @@ async fn masked_bytes_are_uniform() {
     a.add_peer(b.local_addrs()[0]);
     let ida = next_up(&mut ae).await;
     let _ = next_up(&mut be).await;
-    // a mix: bursts (data + ACK-only packets) and single frames (short ACKs)
-    for round in 0..120u32 {
+    // a mix: bursts (data + ACK-only packets) and single frames (short ACKs), 120 of them, and more on
+    // a machine that makes fewer datagrams of them: the test below needs 10 000
+    let end = tokio::time::Instant::now() + Duration::from_secs(60);
+    for round in 0u32.. {
+        if round >= 120 && (tap::sent() >= 10_100 || tokio::time::Instant::now() > end) {
+            break;
+        }
         for i in 0..(if round % 2 == 0 { 400 } else { 3 }) {
             a.send(ida, frame(i, 1));
         }

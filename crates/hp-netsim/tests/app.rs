@@ -64,6 +64,16 @@ pub struct Stopped {
     cpu: Option<SimCpu>,
 }
 
+/// An empty place for the store of a new app, its own also when two tests that run side by side give
+/// their apps the same name. (Two did: each deleted the other's store, and one of them failed.)
+fn fresh_dir(name: &str) -> PathBuf {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
 impl Drop for App {
     fn drop(&mut self) {
         self.tx.send(Command::Shutdown);
@@ -76,37 +86,32 @@ impl Drop for App {
 
 impl App {
     pub fn start(name: &str, world: &World, store: &SimDhtStore, host: HostId, relay: bool, seed: u64) -> Self {
-        let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = fresh_dir(name);
         Self::open(name, world, store, host, relay, false, seed, dir, Arc::new(SystemClock), old_phone(name))
     }
 
     /// As `start`, on a phone modelled by `cpu` (whatever `HP_SIM_OLD_PHONE` says).
     pub fn start_on(name: &str, world: &World, store: &SimDhtStore, host: HostId, seed: u64, cpu: SimCpu) -> Self {
-        let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = fresh_dir(name);
         Self::open(name, world, store, host, false, false, seed, dir, Arc::new(SystemClock), Some(cpu))
     }
 
     /// As `start`, with the engine's clock given (M4 §6.3: a clock the test moves forward).
     pub fn start_with_clock(name: &str, world: &World, store: &SimDhtStore, host: HostId, seed: u64, clock: Arc<dyn Clock>) -> Self {
-        let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = fresh_dir(name);
         Self::open(name, world, store, host, false, false, seed, dir, clock, old_phone(name))
     }
 
     /// As `start_with_clock`, relay or not (M5a §9.2 M1, M2: one clock that every engine shares
     /// and the test moves forward).
     pub fn start_clocked(name: &str, world: &World, store: &SimDhtStore, host: HostId, relay: bool, seed: u64, clock: Arc<dyn Clock>) -> Self {
-        let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = fresh_dir(name);
         Self::open(name, world, store, host, relay, false, seed, dir, clock, old_phone(name))
     }
 
     /// As `start`, for a node that looks for no anchors (tests of the tag directory).
     pub fn start_unanchored(name: &str, world: &World, store: &SimDhtStore, host: HostId, seed: u64) -> Self {
-        let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = fresh_dir(name);
         Self::open(name, world, store, host, false, true, seed, dir, Arc::new(SystemClock), old_phone(name))
     }
 

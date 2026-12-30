@@ -633,6 +633,16 @@ fn a_block_from_a_backup_ends_what_was_under_way() {
     let evs = live.dev.setup(&k, None, t, &mut TestRng::seeded(9)).unwrap();
     live.emit_rows(&mk, evs);
     assert!(live.out.iter().any(|x| x.to_account == Some(mk)));
+    // a message that waits in the outbox, its bundle in the router (§5.3)
+    let env = live.out.iter().find(|x| x.to_account == Some(mk)).unwrap().envelope;
+    let b = crate::outbound::build(&env, [0xAB; 8], &crate::outbound::any_cover(), None, t + 86_400_000, POSTAGE_BITS_MSG, 3, &mut TestRng::seeded(4)).unwrap();
+    live.store
+        .conn()
+        .execute("INSERT INTO outbox (envelope, to_account, created_ms, bundle, bundle_id) VALUES (?1, ?2, 1, ?3, ?4)", params![&env[..], &mk[..], b.encode().to_vec(), &b.bundle_id()[..]])
+        .unwrap();
+    let id = *b.bundle_id();
+    live.router.step(RIn::Own { bundle: b, ack_secret: None }, t, &mut TestRng::seeded(5));
+    assert!(live.router.holds(&id));
     let duty = hp_route::MailboxDuty {
         owner: mk,
         quota: 1 << 20,
@@ -651,6 +661,7 @@ fn a_block_from_a_backup_ends_what_was_under_way() {
     let live = r.n.live();
     assert!(live.dev.blocked.contains(&mk) && live.dev.sessions.is_empty());
     assert!(!live.out.iter().any(|x| x.to_account == Some(mk)), "nothing goes to it any more");
+    assert!(!live.router.holds(&id) && account::waiting_rows(live.store.conn(), &mk).unwrap().rows.is_empty(), "nor what waited");
     assert!(live.resending.is_empty(), "the join is over");
     assert!(live.router.duty_tags().is_empty(), "nothing is kept for it");
     assert!(live.dev.link_devices.is_empty());

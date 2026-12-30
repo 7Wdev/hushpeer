@@ -737,8 +737,24 @@ The mobile renderer passes the surface configuration required by the locked vers
 - **Test:** `a_device_that_another_own_device_adds_or_removes_is_named_to_the_app`.
 
 **The event of an internet link says whose node it is (Cloud helper, report, 2026-12-30, branch `claude/m5a-link-name` on `orch/train-5` 5d4f3895, for review, not gated).** For train 5. orch's cure 1 for the link that is never proven (issue #1, 8199126055); spec M4 §15.15. No change on the wire, no migration, no crash point.
+
+**A block takes what waits for the blocked account (Cloud helper, report, 2026-12-30, branch `claude/m5a-report-2` on `orch/train-5` 15bdcf4f, for review, not gated).** For train 5. Fault 6 of `docs/reports/spec-audit.md`; spec M5a §5.3. No change on the wire, no migration, no crash point.
+- **What went on:** a message built and stamped for a contact who was off stayed in the `outbox` and in the router after the block, and was still delivered. The same for receipts, for the account's own identity objects and for an address key set: whoever was blocked got the new addresses, if the set was made before the block.
+- **Now:** `account::drop_waiting_rows` deletes every outbox row to the account in the block's own transaction: a block made here, one that an own device's op brings (`refresh_block`), and one from a backup (`cut_off_in`). The engine drops the bundles from the router, the builds under way and the rows of the step that aren't in the outbox yet (`Live::stop_sending`, over `Live::dropped`, as for own devices).
+- **Not touched:** a removal keeps its rows, as before (§5.3 names the block alone). What a relay or a mailbox already holds can't be taken back.
+
+**`preview.rs`: a page of open titles, and a fuzz target over the whole fetch (Cloud helper, report, 2026-12-30, same branch).** orch's word in 8205451265.
+- `scan_html` looked for `</title` anew at each `<title>`: a page of 1 MB with nothing else took 6 s (release build, a busy PC). It looks once now, 2 ms.
+- `fuzz_targets/preview_page.rs` runs `fetch_blocking` over made-up answers: head, redirects, chunks, page. With `dechunk`'s sum checked (fault 3, not in this branch: it's the specs helper's), 15 minutes on one core with libFuzzer and the address sanitizer (cargo-fuzz 0.13.2) found nothing more in 5.5 million answers.
+
+**Two tests of `hp-netsim` and `hp-link` that failed now and then (Cloud helper, report, 2026-12-30, branch `claude/m5a-report-2` on `orch/train-5` 15bdcf4f, for review).** Tests only, no product code, and no limit is looser.
+- **`an_unacknowledged_request_is_sent_again_with_more_work_after_6_hours`, "timeout waiting for the request at A": explained, and no fault of the app.** It and `both_ends_of_a_join_hold_the_same_secret` named their apps alike (`rs-relay`, `rs-a`), and the name was the folder of the store. Side by side in one process, each deleted the other's store. The two together, before: 0 of 3 passed; with a folder for each app: 3 of 3. It failed the same without `claude/m5a-link-name`. A gate on one thread can't meet it.
+- **The same test's race, "nothing re-sent before REQUEST_RETRY_ESCALATE"** (4 of 57 runs here), is cured by orch's implementor (15bdcf4f, above). That test itself isn't touched here, only `App`'s folder.
+- **`masked_bytes_are_uniform`** goes on sending until it has its 10 000 datagrams, for 60 s at most. A debug build on 4 cores had about 9 300 in the time it was given.
+
+**The event of an internet link says whose node it is (Cloud helper, report, 2026-12-30, branch `claude/m5a-link-name`, in `orch/train-5` since 9644eb2d, not gated).** For train 5. orch's cure 1 for the link that is never proven (issue #1, 8199126055); spec M4 §15.15. No change on the wire, no migration, no crash point.
 - **What it does:** `hp-net` names each contact device's node key to `hp-link` before it dials it (`ManagerHandle::name_node`, `keep_names`). `LinkEvent::Up` carries the devices that have the link's key (`whose`), and the exchange makes its offer by them. A blocked contact, an own device or one that is no contact gets none.
-- ***Provisional, for orch,* a commit of its own:** `EXCHANGE_ANSWER_LATEST` is 10 s, it was 3 s (node-local, not HLD §17). Without it an end that dialed and is held up for 5 s still loses the link.
+- **`EXCHANGE_ANSWER_LATEST` is 10 s,** it was 3 s (node-local, not HLD §17; orch agreed, 8204859296). Without it an end that dialed and is held up for 5 s still loses the link.
 - **M6 beside 30 busy loops:** 12 of 12 runs, found after 4.11 to 12.57 s (the last 4 with both commits). Which links were never proven, and why, is in `docs/reports/M5a.md`, "M6 under load".
 - **Still open:** a link whose contact is found only by a later lookup, and a restored device's links, which have no session when they come up.
 

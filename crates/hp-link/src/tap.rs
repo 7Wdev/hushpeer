@@ -50,6 +50,11 @@ pub fn take() -> Vec<Record> {
     std::mem::take(&mut *RECORDS.lock().unwrap_or_else(|p| p.into_inner()))
 }
 
+/// How many datagrams were sent so far.
+pub fn sent() -> usize {
+    RECORDS.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|r| r.out).count()
+}
+
 /// The established marks so far.
 pub fn marks() -> Vec<(SocketAddr, u64)> {
     MARKS.lock().unwrap_or_else(|p| p.into_inner()).clone()

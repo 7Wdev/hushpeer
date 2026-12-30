@@ -26,3 +26,10 @@ path = "fuzz_targets/preview_html.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "preview_page"
+path = "fuzz_targets/preview_page.rs"
+test = false
+doc = false
+bench = false
