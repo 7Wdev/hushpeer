@@ -2,7 +2,9 @@
 
     python train.py TEXTS OUT.bin
 
-TEXTS holds own.bin, real.bin and mix.bin, each made by `describe` (README.md). The network is the
+TEXTS holds own.bin, real.bin, mix.bin and chats.bin, each made by `describe`, and chats.odds.npy,
+what the teacher says of the messages of chats.bin (README.md). The reader learns the teacher's
+doubts too: odds, not yes or no. The network is the
 one of bidi_reader.rs: every word gets a score from its spelling, 32 facts about it, its two
 neighbours and a summary of each direction's words; the message leans to the direction whose
 words score higher.
@@ -17,10 +19,11 @@ import numpy as np
 import optax
 
 TEXTS, OUT = sys.argv[1:3]
-BUCKETS, TABLE, WIDTH, WORDS, PIECES, FACTS = 4096, 16, 24, 28, 7, 32
-STEPS, BATCH, RATE, DECAY, DROP, SEED = 1200, 512, 3e-3, 1e-3, 0.15, 18
+BUCKETS, TABLE, WIDTH, WORDS, PIECES, FACTS = 16384, 16, 40, 28, 7, 32
+STEPS, BATCH, RATE, DECAY, DROP, SEED = 4000, 512, 3e-3, 1e-3, 0.15, 18
 # How much of a batch each kind of text is, before they are scaled to one.
-SHARES = dict(mix=0.32, np=0.07, two=0.1, tag=0.08, slots=0.15, real=0.2, gen=0.08, hand=0.3)
+SHARES = dict(mix=0.32, np=0.07, two=0.1, tag=0.08, slots=0.15, real=0.2, gen=0.08, hand=0.6)
+SHARES |= dict(talk=1.5, frames=0.3, closers=0.1, judged=0.12, greetings=0.03, combined=0.8)
 
 WORD = np.dtype([("facts", "<u4"), ("p", "<u2", PIECES), ("rtl", "<u2")])
 RECORD = np.dtype(
@@ -38,10 +41,18 @@ RECORD = np.dtype(
 
 
 def load(name):
-    """The records of a file, one array for each of its sets."""
+    """The records of a file, one array for each of its sets, and for each record the odds that its
+    message is written from right to left."""
     records = np.fromfile(f"{TEXTS}/{name}.bin", RECORD)
     sets = open(f"{TEXTS}/{name}.bin.sets", encoding="utf8").read().split("\n")
-    return {s: records[records["set"] == i] for i, s in enumerate(sets)}
+    known = np.zeros(len(records), [("q", "f4")] + RECORD.descr)
+    for field in RECORD.names:
+        known[field] = records[field]
+    known["q"] = records["y"]
+    if name == "chats":
+        known["q"] = np.load(f"{TEXTS}/chats.odds.npy")[records["m"]]
+        known["y"] = known["q"] > 0.5
+    return {s: known[known["set"] == i] for i, s in enumerate(sets)}
 
 
 def group(name):
@@ -58,6 +69,14 @@ parts = {
     "hand": [(own["hand"], 1.0)],
     "real": [(records, 1.0) for records in load("real").values()],
 }
+aside = []
+for name, records in load("chats").items():
+    if name in SHARES:
+        parts[name] = [(records, 1.0)]
+    else:
+        # A source of real messages. Every tenth line is kept to score the reader with.
+        aside.append(records[records["m"] % 10 == 0])
+        parts.setdefault("talk", []).append((records[records["m"] % 10 != 0], len(records) ** 0.5))
 for name, records in load("mix").items():
     parts.setdefault(group(name), []).append((records, {"nar": 3, "nur": 1.5}.get(name.split("-")[0], 1.0)))
 
@@ -79,10 +98,13 @@ print({g: sum(len(records) for records, _ in sets) for g, sets in parts.items()}
 
 def batch():
     counts = rng.multinomial(BATCH, odds)
-    d = np.concatenate([q[rng.integers(0, len(q), n)] for (q, _), n in zip(flat, counts) if n])
+    return inputs(np.concatenate([q[rng.integers(0, len(q), n)] for (q, _), n in zip(flat, counts) if n]))
+
+
+def inputs(d):
     k = d["k"]
     return dict(
-        y=d["y"].astype("f4"),
+        y=d["q"],
         facts=((k["facts"][..., None] >> np.arange(FACTS)) & 1).astype("f4"),
         p=np.where(k["p"] == 65535, BUCKETS, k["p"] % BUCKETS).astype("i4"),
         rtl=k["rtl"].astype("f4"),
@@ -122,14 +144,15 @@ def neighbour(x, k):
     return jnp.pad(x, ((0, 0), (0, 1), (0, 0)))[:, 1:]
 
 
-def score(p, x, key):
+def score(p, x, key, learning=1.0):
     table = p["E"].at[BUCKETS].set(0.0)
     # Now and then a word's spelling, a piece of it or a fact is hidden, so that no one of them is
     # relied upon.
     a, b, c = jax.random.split(key, 3)
-    hidden = jax.random.bernoulli(a, DROP, x["p"].shape[:2] + (1,)) | jax.random.bernoulli(b, 0.2, x["p"].shape)
+    hidden = jax.random.bernoulli(a, DROP * learning, x["p"].shape[:2] + (1,))
+    hidden |= jax.random.bernoulli(b, 0.2 * learning, x["p"].shape)
     pieces = jnp.where(hidden, BUCKETS, x["p"])
-    facts = jnp.where(jax.random.bernoulli(c, 0.05, x["facts"].shape), 0.0, x["facts"])
+    facts = jnp.where(jax.random.bernoulli(c, 0.05 * learning, x["facts"].shape), 0.0, x["facts"])
     mask = x["mask"][..., None]
     spelling = table[pieces].sum(2) / (PIECES**0.5) * mask
     direction = (x["rtl"][..., None] * 2 - 1) * mask
@@ -204,3 +227,13 @@ for i in range(1, STEPS + 1):
         print(f"{i} steps, {time.time() - start:.0f} s, loss {total / 400:.3f}", flush=True)
         total = 0.0
 export(params)
+
+# The tenth of the real messages that was kept, where the teacher is sure.
+plain = jax.jit(lambda p, x: score(p, x, key, 0.0))
+d = np.concatenate(aside)
+z = np.concatenate([np.asarray(plain(params, inputs(d[i : i + 4096]))) for i in range(0, len(d), 4096)])
+for begun, name in ((0, "whole"), (1, "begun")):
+    k = (np.abs(d["q"] - 0.5) > 0.4) & (d["w"] == begun)
+    print(
+        f"{name} messages read as the teacher does: {100 * np.mean((z[k] > 0) == (d['y'][k] == 1)):.2f} % of {k.sum()}"
+    )

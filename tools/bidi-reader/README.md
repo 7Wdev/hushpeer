@@ -3,7 +3,15 @@
 `crates/hushpeer-core/src/bidi_reader.bin` holds the weights of the small network in
 `bidi_reader.rs` that looks for the word that carries a message in two languages
 (`docs/ui/bidi-intent.md`, section 1, "The reader"). These programs make that file. The app needs
-none of them, and none of the text is in the repository: only the 78 456 bytes of weights are.
+none of them, and none of the text is in the repository: only the 290 040 bytes of weights are.
+
+## How the reader learns (round 19)
+
+Real messages in two languages come without a label, and nobody can label a hundred thousand of them
+by hand. So a large network, the *teacher*, learns first, from messages whose language is known
+because of how they were made and from 510 real ones judged by hand; then it judges real messages, and
+the small reader learns from its odds (*distillation*). The teacher is multilingual-e5-small (12 layers of
+384, 118 million numbers; MIT). It is needed only here: it is neither in the repository nor in the app.
 
 ## The text
 
@@ -13,6 +21,32 @@ none of them, and none of the text is in the repository: only the 78 456 bytes o
 | Requests and Wikipedia sentences | 61 812 | `tools/intent-texts.py` (`train.tsv`) | MASSIVE 1.1: CC BY 4.0; Wikipedia: CC BY-SA |
 | Requests with shared phrases exchanged | 160 422 | `slots.py`, from MASSIVE's training part in 13 languages | CC BY 4.0 |
 | Mixed sentences | 639 192 | `pairs.py`, `align`, `mix.py`, from MASSIVE and from short sentences of MultiNLI with their machine translations into Arabic and Urdu (Google's XTREME, `XNLI/translate-train`) | see below |
+| Real messages, judged by the teacher | 38 731 | `chat/fetch.py`, see the next table | see there |
+| Real messages, judged by hand | 510 | `chat/labels.tsv` | the labels: this repository's |
+| Orders and remarks around real passages, wishes beside real sentences | 25 000 | `chat/make.py`, `chat/phrases.json` | the phrases: this repository's |
+| Greetings with a word of the other language | 8 061 | the same | this repository's |
+| Short lines as people write them to each other, with something of the other language in them (for the teacher only) | 4 500 | the same, with short sentences of the texts above | the phrases: this repository's |
+| Passages of real messages and of the texts above, combined at random, judged by the teacher | 149 833 | the same | as their sources |
+
+Real messages, from public collections on huggingface.co. Only those with words of both
+directions count; user names, links, e-mail addresses and phone numbers are taken out before anything
+is written to disk.
+
+| Collection | Read | With words of both directions | Licence |
+|---|---|---|---|
+| `Zenodo-ML/Twitter100m-Tweets` | 88 million tweets | 71 314 | CC BY 4.0 |
+| `allenai/WildChat-1M`, part of `allenai/WildChat-4.8M` | questions to a chatbot | 10 010 | ODC-BY |
+| `alpindale/two-million-bluesky-posts` | 2 million posts | 656 | Apache 2.0 |
+| `aictsharif/persian-sentiment-comments` | shop reviews | 230 | Apache 2.0 |
+| `HebArabNlpProject/HebrewSentiment` | comments | 210 | "other" |
+
+Half of these messages (`sealed` in `texts.py`: a hash of the text decides) are never learnt from and
+only scored in totals. **Nobody's message is in the repository**: `chat/labels.tsv` names each by a
+hash. 65 messages of the benchmark come from a collection of public Discord servers
+(`ManBib/Discord-Unveiled-Extracted`). Because of doubts whether the people in it would agree, it is
+used to measure: no weight has learnt from it. Reading what was wrong in its studied half did show which
+words the lists lacked and which kinds of chat line to make up, so only its sealed half is a fair test. `fetch.py` does not read it, so a benchmark made again
+has 567 messages instead of 632.
 
 The README of the XTREME translations says that most MultiNLI sentences are released under the
 OANC's licence and refers to an appendix of a LICENSE file for the others; that file is not beside
@@ -26,9 +60,11 @@ spoken, and of two sentences side by side the longer one gives the label.
 
 ## Making the weights
 
-Needs Rust, Python (3.13.18 was used) with `numpy` 2.5.5, `jax` 0.12.2 and `optax` 0.2.9, and for
-`mix.py` also `spacy` 3.8 with its model `en_core_web_sm` 3.8.0. About 3 GB of disk. On four cores
-the mixtures take a minute and a half and the training half a minute.
+Needs Rust, Python (3.13.18 was used) with `numpy` 2.5.5, `jax` 0.12.2 and `optax` 0.2.9, for
+`mix.py` also `spacy` 3.8 with its model `en_core_web_sm` 3.8.0, for the teacher `tokenizers` 1.0 and
+`safetensors`, and for `fetch.py` `requests` and `pyarrow`. About 5 GB of disk. On four cores the
+mixtures take a minute and a half, the teacher's two lessons 12 and 7 minutes, its judgements 15, and the
+reader 2. `fetch.py` reads about 60 GB over the network and keeps 20 MB.
 
 ```
 T=<a directory>                      # everything below is read from and written to it
@@ -49,15 +85,42 @@ done
 cat $T/mix.??.*.tsv $T/mix.slots.tsv | awk -F'\t' '!seen[$3]++' > $T/mix.tsv
 
 (cd ../.. && HUSHPEER_OWN=$T/own.tsv cargo test --release -p hushpeer-core --lib write_reader_texts -- --ignored)
+
+E=<model.safetensors and tokenizer.json of huggingface.co/intfloat/multilingual-e5-small>
+python chat/fetch.py $T
+python -I chat/make.py $T lessons
+python -I chat/make.py $T combine 150000
+python chat/teacher.py $T $E learn $T/lesson1.tsv $T/t1.npz
+python chat/teacher.py $T $E learn $T/lesson2.tsv $T/t2.npz $T/t1.npz
+python chat/teacher.py $T $E judge $T/t2.npz $T/ask.tsv $T/ask.npy
+python chat/teacher.py $T $E judge $T/t2.npz $T/ask.combined.tsv $T/ask.combined.npy
+python -I chat/make.py $T join
+
 target/release/describe $T/own.tsv $T/own.bin 1
 target/release/describe $T/real/train.tsv $T/real.bin 1
 target/release/describe $T/mix.tsv $T/mix.bin 1
+target/release/describe $T/chats.tsv $T/chats.bin 1
 python train.py $T ../../crates/hushpeer-core/src/bidi_reader.bin
 ```
 
-The random numbers are fixed: made twice on one machine, the file was the same to the last byte.
-Another processor or version of `jax` may round differently. Afterwards train the evidence beside
-it again (`train_intent_model`, `docs/ui/bidi-intent.md`, "Training") and run all tests.
+The random numbers are fixed: made twice on one machine, the reader was the same to the last byte in
+round 18. Another processor or version of `jax` may round differently. Afterwards train the evidence
+beside it again (`train_intent_model`, `docs/ui/bidi-intent.md`, "Training"), with
+`HUSHPEER_TRAIN` the texts of `$T/real/train.tsv` and `$T/talk.tsv` in one file, and run all tests.
+
+`fetch.py` was put together after the collections had been read by several smaller programs: it was
+tried on the first file of each, not on all 60 GB, and `allenai/WildChat-4.8M` was only read in part
+then, so a fresh run finds more questions to chatbots than the table says.
 
 A change to what the reader sees (`describe`, `pieces`, or the word lists behind them) needs the
 weights to be made again, from `describe` on.
+
+## Measuring
+
+```
+python -I chat/bench.py $T open          # real messages: Hushpeer and seven published ways
+target/release/ways $T/real/dev.tsv      # the same for any file of `kind, 1 or 0, text`
+target/release/turns $T/held.tsv         # typed letter by letter: how often the line turns for nothing
+```
+
+`bench.py $T sealed` prints totals of the other half. It is for the end: choose nothing by it.
