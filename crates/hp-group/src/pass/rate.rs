@@ -39,12 +39,16 @@ struct Writer {
 pub(super) struct Rates {
     writers: BTreeMap<MemberDevice, Writer>,
     blind: Window,
-    help: Window,
+    /// Stamps for others, and the messages that they may be for, both of the last minute.
+    help: VecDeque<u64>,
+    came: VecDeque<u64>,
+    /// `GROUP_HELP_RATE` and `GROUP_HELP_MORE`.
+    help_max: (usize, usize),
 }
 
 impl Rates {
     pub(super) fn new() -> Self {
-        Self { writers: BTreeMap::new(), blind: Window::new(GROUP_BLIND, GROUP_BLIND_MS), help: Window::new(GROUP_HELP_RATE, GROUP_HELP_RATE_MS) }
+        Self { writers: BTreeMap::new(), blind: Window::new(GROUP_BLIND, GROUP_BLIND_MS), help: VecDeque::new(), came: VecDeque::new(), help_max: (GROUP_HELP_RATE, GROUP_HELP_MORE) }
     }
 
     /// Whether this envelope of `writer` is still one that others pass on; counted if it is.
@@ -79,23 +83,34 @@ impl Rates {
         ok
     }
 
+    /// Another message is one that this device passes on.
+    pub(super) fn came(&mut self, now_ms: u64) {
+        self.came.push_back(now_ms);
+    }
+
     /// Whether one more stamp for others fits in this minute.
     pub(super) fn may_help(&mut self, now_ms: u64) -> bool {
-        self.help.has_room(now_ms)
+        for w in [&mut self.help, &mut self.came] {
+            while w.front().is_some_and(|t| t.saturating_add(GROUP_HELP_RATE_MS) <= now_ms) {
+                w.pop_front();
+            }
+        }
+        let (max, more) = self.help_max;
+        self.help.len() < max.saturating_add(more.saturating_mul(self.came.len()))
     }
 
     pub(super) fn helped(&mut self, now_ms: u64) {
-        self.help.at.push_back(now_ms);
+        self.help.push_back(now_ms);
     }
 
-    /// When the next one fits, as far as is known: the last ones counted.
+    /// When the next one may fit. It's worth a look then; there may be no room yet.
     pub(super) fn help_again_ms(&self) -> Option<u64> {
-        self.help.at.front().map(|t| t.saturating_add(self.help.window_ms))
+        self.help.front().map(|t| t.saturating_add(GROUP_HELP_RATE_MS))
     }
 
     #[cfg(test)]
-    pub(super) fn set_help(&mut self, max: usize) {
-        self.help.max = max;
+    pub(super) fn set_help(&mut self, max: usize, more: usize) {
+        self.help_max = (max, more);
     }
 
     /// Forgets the writers of whom nothing counts any more.
@@ -156,6 +171,21 @@ mod tests {
         assert_eq!((0..50).filter(|i| r.blind(*i)).count(), 10);
         assert!(!r.blind(599_999));
         assert!(r.blind(600_000));
+    }
+
+    #[test]
+    fn stamps_for_others_grow_with_the_messages() {
+        let mut r = Rates::new();
+        let fill = |r: &mut Rates, now| (0..9_999).take_while(|_| r.may_help(now).then(|| r.helped(now)).is_some()).count();
+        assert_eq!(fill(&mut r, 0), 96);
+        r.came(10);
+        r.came(20);
+        assert_eq!(fill(&mut r, 20), 16);
+        assert_eq!(r.help_again_ms(), Some(60_000));
+        assert!(!r.may_help(59_999));
+        assert_eq!(fill(&mut r, 60_000), 96, "the 16 count still, and so do both messages");
+        assert_eq!(fill(&mut r, 60_020), 0, "the 16 are gone, and the room for them too");
+        assert_eq!(fill(&mut r, 120_000), 96);
     }
 
     #[test]

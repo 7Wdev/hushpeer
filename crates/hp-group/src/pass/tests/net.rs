@@ -49,11 +49,13 @@ pub struct Net {
     /// If set, no belief is wrong, but a device knows only of so many in 1 000 of those who are on
     /// that they are. A group in which nobody has written for an hour has 0: links alone tell.
     pub knows: Option<u64>,
-    /// So many messages, one after the other so far apart, the first by device 0.
+    /// So many messages, one after the other so far apart, by anybody who is on (and one of `writers`).
     pub messages: usize,
     pub every_ms: u64,
-    /// `GROUP_HELP_COPIES` and `GROUP_HELP_RATE`.
-    pub help: (usize, usize),
+    /// With `writers`: each device also has sessions with so many others, drawn.
+    pub friends: usize,
+    /// `GROUP_HELP_COPIES`, `GROUP_HELP_RATE` and `GROUP_HELP_MORE`.
+    pub help: (usize, usize, usize),
     /// Two seconds after each message a member sends the message to everybody once more, each time with an arc
     /// that is all of the ring but one place.
     pub wide_arcs: bool,
@@ -63,7 +65,7 @@ pub struct Net {
 
 impl Net {
     pub fn new(members: usize, stamp_ms: u64, contacts: u64) -> Self {
-        Self { members, stamp_ms, wrong: 100, contacts, linked: 700, bads: 0, bad: Bad::No, miss: 0, lost: 0, writers: None, behind_ms: 0, bad_contact: false, knows: None, messages: 1, every_ms: 0, help: (GROUP_HELP_COPIES, GROUP_HELP_RATE), wide_arcs: false, spares: false }
+        Self { members, stamp_ms, wrong: 100, contacts, linked: 700, bads: 0, bad: Bad::No, miss: 0, lost: 0, writers: None, behind_ms: 0, bad_contact: false, knows: None, messages: 1, every_ms: 0, friends: 0, help: (GROUP_HELP_COPIES, GROUP_HELP_RATE, GROUP_HELP_MORE), wide_arcs: false, spares: false }
     }
 }
 
@@ -76,6 +78,7 @@ pub struct Run {
     /// How many of those who are on didn't get it.
     pub missed: usize,
     pub stamps: Vec<u32>,
+    pub writer: usize,
     /// The most that a device made for others in one minute.
     pub in_a_minute: Vec<u32>,
     pub links: usize,
@@ -120,15 +123,27 @@ pub fn run(net: &Net, seed: u64) -> Run {
     let g = &mut Dice::new(seed);
     let name = |k: usize| EnvelopeId(*hp_crypto::hash(&[seed.to_be_bytes(), (k as u64).to_be_bytes()].concat()).first_chunk().unwrap());
     let n = 2 * net.members;
-    let on: Vec<bool> = (0..n).map(|i| i == 0 || g.of_1000(333)).collect();
+    let mut on: Vec<bool> = (0..n).map(|_| g.of_1000(333)).collect();
     let believed: Vec<bool> = on.iter().map(|o| o ^ g.of_1000(net.wrong)).collect();
-    let mut writer = vec![0; net.messages];
-    let live: Vec<usize> = (0..n).filter(|i| on[*i] && net.writers.is_none_or(|w| *i < w)).collect();
-    for w in writer.iter_mut().skip(1) {
-        *w = live[g.ms(0, live.len() as u64) as usize];
+    // Anybody writes. Not always the first member, who has the most contacts, since whoever joins is
+    // the contact of somebody who is in (piece S, 8219553674). Device 1 is the cheat's.
+    let may_write = |i: &usize| *i != 1 && net.writers.is_none_or(|w| *i < w);
+    if !(0..n).any(|i| on[i] && may_write(&i)) {
+        on[0] = true;
     }
+    let live: Vec<usize> = (0..n).filter(|i| on[*i] && may_write(i)).collect();
+    let writer: Vec<usize> = (0..net.messages).map(|_| live[g.ms(0, live.len() as u64) as usize]).collect();
+    let mut friends: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in (0..n).filter(|_| net.friends > 0) {
+        for _ in 0..net.friends {
+            let j = g.ms(0, n as u64) as usize;
+            friends[i].push(j);
+            friends[j].push(i);
+        }
+    }
+    let session = |i: usize, j: usize| i != j && (net.writers.is_none_or(|w| i < w || j < w) || friends[i].contains(&j));
     let named: HashMap<EnvelopeId, usize> = (0..net.messages).map(|k| (name(k), k)).collect();
-    let mut bad: Vec<bool> = (0..n).map(|i| i > 0 && g.of_1000(net.bads)).collect();
+    let mut bad: Vec<bool> = (0..n).map(|i| i != writer[0] && g.of_1000(net.bads)).collect();
     let mut links: Vec<Vec<usize>> = vec![Vec::new(); n];
     if net.contacts > 0 {
         let m = net.members;
@@ -148,7 +163,7 @@ pub fn run(net: &Net, seed: u64) -> Run {
             }
         }
     }
-    if let Some(b) = links[0].first().filter(|_| net.bad_contact) {
+    if let Some(b) = links[writer[0]].first().filter(|_| net.bad_contact) {
         bad[*b] = true;
     }
     let all: Vec<MemberDevice> = (0..n).map(device).collect();
@@ -158,9 +173,9 @@ pub fn run(net: &Net, seed: u64) -> Run {
     for i in (0..n).filter(|i| on[*i]) {
         dev[i].step(Input::Members(all.clone()), now, &mut g.0);
         dev[i].help_copies = net.help.0;
-        dev[i].rates.set_help(net.help.1);
-        dev[i].step(Input::Sessions((0..n).filter(|j| net.writers.is_none_or(|w| i < w || *j < w)).map(device).collect()), now, &mut g.0);
-        let now = now - if i == 0 { net.behind_ms } else { 0 };
+        dev[i].rates.set_help(net.help.1, net.help.2);
+        dev[i].step(Input::Sessions((0..n).filter(|j| session(i, *j)).map(device).collect()), now, &mut g.0);
+        let now = now - if i == writer[0] { net.behind_ms } else { 0 };
         for j in &links[i] {
             dev[i].step(Input::LinkUp(device(*j)), now, &mut g.0);
         }
@@ -168,7 +183,7 @@ pub fn run(net: &Net, seed: u64) -> Run {
             if !net.knows.map_or(believed[j], |k| on[j] && g.of_1000(k)) {
                 continue;
             }
-            if net.writers.is_none_or(|w| i < w || j < w) {
+            if session(i, j) {
                 dev[i].step(Input::Acked { device: device(j), e: None }, now, &mut g.0);
             }
         }
@@ -206,8 +221,8 @@ pub fn run(net: &Net, seed: u64) -> Run {
             tick[i] = u64::MAX;
         }
         // what the writer's own clock says
-        let behind = if i == 0 { net.behind_ms } else { 0 };
-        let sent_ms = |k: usize| written(k) - if writer[k] == 0 { net.behind_ms } else { 0 };
+        let behind = if i == writer[0] { net.behind_ms } else { 0 };
+        let sent_ms = |k: usize| written(k) - if writer[k] == writer[0] { net.behind_ms } else { 0 };
         let comes = |k: usize, arc, came, got: &mut Vec<Vec<Option<u64>>>| {
             let new = got[k][i].is_none();
             got[k][i].get_or_insert(now - written(k));
@@ -273,7 +288,7 @@ pub fn run(net: &Net, seed: u64) -> Run {
                 Output::Ack { came } => {
                     // without a session there is no ack
                     let (k, from) = (came as usize / n, came as usize % n);
-                    if net.writers.is_none_or(|w| i < w || from < w) {
+                    if session(i, from) {
                         push(&mut events, &mut what, now + g.ms(300, 800), from, What::In(Input::Acked { device: device(i), e: Some(name(k)) }));
                     }
                 }
@@ -290,7 +305,7 @@ pub fn run(net: &Net, seed: u64) -> Run {
         }
     }
     let live = on.iter().filter(|o| **o).count() - 1;
-    let mut r = Run { on: live * if net.spares { net.messages / 2 } else { net.messages }, links: links.iter().map(Vec::len).sum::<usize>() / 2, stamps, served, ..Run::default() };
+    let mut r = Run { on: live * if net.spares { net.messages / 2 } else { net.messages }, links: links.iter().map(Vec::len).sum::<usize>() / 2, stamps, served, writer: writer[0], ..Run::default() };
     for (k, got) in got.iter().enumerate().filter(|(k, _)| !net.spares || k % 2 == 1) {
         let mut t: Vec<u64> = (0..n).filter(|i| *i != writer[k]).filter_map(|i| got[i]).collect();
         t.sort_unstable();
@@ -347,7 +362,7 @@ pub fn many(net: &Net, runs: u64) -> Many {
         most_20: at(most, 95) as f64 / 1e3,
         missed: share(r.iter().map(|x| x.missed).sum(), r.iter().map(|x| x.on).sum()),
         each: r.iter().map(|x| x.stamps.iter().sum::<u32>() as f64 / (x.stamps.len() * net.messages) as f64).sum::<f64>() / r.len() as f64,
-        writer: at(r.iter().map(|x| u64::from(x.stamps[0])).collect(), 50) as u32,
+        writer: at(r.iter().map(|x| u64::from(x.stamps[x.writer])).collect(), 50) as u32,
         busiest: at(r.iter().map(|x| max(&x.stamps)).collect(), 50) as u32,
         minute: (at(r.iter().map(|x| max(&x.in_a_minute)).collect(), 50) as u32, at(r.iter().map(|x| max(&x.in_a_minute)).collect(), 100) as u32),
         over: [60, 120, 240].map(|m| share(devices.iter().filter(|d| **d > m).count(), devices.len().max(1))),

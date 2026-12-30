@@ -144,6 +144,10 @@ struct Message {
     ring_no: u64,
     /// What we serve ourselves, with a copy for each.
     alone_in: Vec<Arc>,
+    /// Whether few seemed to be on when its first arc was cut here. That holds for all of it: the
+    /// acks that come in meanwhile would else soon make a quiet group look like a lively one, and
+    /// the rest would be left to us.
+    few_on: Option<bool>,
     /// Copies made of it, arcs included.
     made: usize,
     /// We have done for it what one does for others: no more copies and no more arcs.
@@ -389,6 +393,18 @@ impl Pass {
         self.links.contains(d) || self.acked_ms.get(d).is_some_and(|t| now_ms < t.saturating_add(GROUP_ON_FOR_MS))
     }
 
+    /// Whether this device has a session with fewer than 1 in `GROUP_ASK_SHARE` of the others. In a
+    /// group where few write that's so for all but these, and if everybody asked them for help, they
+    /// would carry the whole group.
+    fn knows_few(&self) -> bool {
+        self.members.iter().filter(|d| self.asks(d)).count().saturating_mul(GROUP_ASK_SHARE) < self.members.len()
+    }
+
+    /// Whether an ack of it can come.
+    fn asks(&self, d: &MemberDevice) -> bool {
+        self.sessions.contains(d) || self.acked_ms.contains_key(d)
+    }
+
     // --- what comes in --------------------------------------------------------------------------
 
     fn write(&mut self, e: EnvelopeId, seq: u64, sent_ms: u64, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
@@ -438,7 +454,11 @@ impl Pass {
         let late = now_ms > until_ms;
         let stopped = m.stopped;
         let paused = self.paused;
-        let serve = !arc.is_empty() && !late && !paused && !stopped && self.rates.may_help(now_ms) && self.may_pass_on(&e, opened, old_secret, now_ms);
+        let serve = !arc.is_empty() && !late && !paused && !stopped && self.may_pass_on(&e, opened, old_secret, now_ms) && self.rates.may_help(now_ms);
+        let arc = match came {
+            Came::Link(d) if serve => self.able(&e, arc, d, now_ms),
+            _ => arc,
+        };
         // Rule 1. What we can't open goes to our links only together with an arc that we serve.
         let plain = if !paused && (opened.is_some() || serve) { self.tell(&e) } else { Vec::new() };
         match came {
@@ -460,6 +480,23 @@ impl Pass {
         give_plain(e, plain, out);
     }
 
+    /// As much of an arc that came over a link as this device gets served without doing most of it by
+    /// itself: `GROUP_ARC_DEVICES` devices for itself, and as many for each one that it can ask. In a
+    /// group where few write a reader has sessions with these alone, and with an arc of 250 devices
+    /// it would hit its limits. The giver gives the rest to others at once.
+    fn able(&mut self, e: &EnvelopeId, arc: Arc, giver: MemberDevice, now_ms: u64) -> Arc {
+        let few = self.few_on(e, now_ms);
+        let mut lacking = self.lacking(e, Some(arc), now_ms);
+        let links = self.links.iter().filter(|l| **l != giver).count();
+        let ask = if self.knows_few() { 0 } else { lacking.iter().filter(|l| l.asks && (l.on || few)).count() };
+        let able = links.saturating_add(ask).saturating_add(1).saturating_mul(GROUP_ARC_DEVICES);
+        lacking.sort_unstable_by_key(|l| l.place.wrapping_sub(arc.from));
+        match lacking.get(able).map(|l| Arc { from: arc.from, to: l.place }) {
+            Some(part) if !part.is_empty() => part,
+            _ => arc,
+        }
+    }
+
     /// The two limits on whose messages are passed on, `GROUP_RATE` and `GROUP_BLIND`, counted once for each envelope.
     fn may_pass_on(&mut self, e: &EnvelopeId, opened: Option<Opened>, old_secret: bool, now_ms: u64) -> bool {
         let Some(m) = self.messages.get_mut(e) else { return false };
@@ -468,6 +505,9 @@ impl Pass {
             Some(o) => self.rates.writer(o.writer, o.seq, now_ms),
             None => !old_secret && self.rates.blind(now_ms),
         };
+        if ok && !m.counted {
+            self.rates.came(now_ms);
+        }
         m.counted = ok;
         // what doesn't open and came under an old secret is never served, whatever came before
         ok && (opened.is_some() || !old_secret)
@@ -494,6 +534,9 @@ impl Pass {
                 continue;
             }
             if let Some(m) = self.messages.get_mut(&h.e) {
+                if !m.counted {
+                    self.rates.came(now_ms);
+                }
                 m.counted = true;
             }
             let plain = self.tell(&h.e);
@@ -521,16 +564,24 @@ impl Pass {
 
     #[allow(clippy::too_many_arguments)]
     fn took(&mut self, device: MemberDevice, e: EnvelopeId, arc: Arc, answer: Answer, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
-        let ids = self.pieces_where(|p| p.to == device && p.e == e && p.arc == arc && matches!(p.way, Way::Taking { .. }));
         if answer == Answer::Took {
+            // all of it, or the first part
+            let ids = self.pieces_where(|p| p.to == device && p.e == e && p.arc.from == arc.from && p.arc.holds(&arc) && matches!(p.way, Way::Taking { .. }));
             for id in ids {
                 let Some(p) = self.pieces.get_mut(&id) else { continue };
-                if let Way::Taking { given_ms } = p.way {
-                    p.way = Way::Serving { given_ms };
+                let (Way::Taking { given_ms }, Some(duty)) = (p.way, p.duty) else { continue };
+                let all = std::mem::replace(&mut p.arc, arc);
+                p.way = Way::Serving { given_ms };
+                if all != arc
+                    && let Some(m) = self.messages.get_mut(&e)
+                {
+                    m.idle.insert(device);
+                    self.hand(duty, Arc { from: arc.to, to: all.to }, now_ms, rng, out);
                 }
             }
             return;
         }
+        let ids = self.pieces_where(|p| p.to == device && p.e == e && p.arc == arc && matches!(p.way, Way::Taking { .. }));
         let Some(m) = self.messages.get_mut(&e) else { return };
         let lacks = answer == Answer::CantOpen && m.given.contains(&device) && !m.have.contains(&device) && m.lacks.insert(device);
         self.give_again(ids, now_ms, rng, out);
@@ -625,7 +676,7 @@ impl Pass {
         m.ring
             .iter()
             .filter(|(place, d)| arc.is_none_or(|a| a.contains(*place)) && !has(d))
-            .map(|(place, d)| Lacking { device: *d, place: *place, on: self.believed_on(d, now_ms), asks: self.sessions.contains(d) || self.acked_ms.contains_key(d) })
+            .map(|(place, d)| Lacking { device: *d, place: *place, on: self.believed_on(d, now_ms), asks: self.asks(d) })
             .collect()
     }
 
@@ -657,8 +708,11 @@ impl Pass {
         // with a bigger arc a helper who knows nobody to ask could hit its limit before its end
         let parts = parts(self.stamp_ms).max(lacking.len().div_ceil(GROUP_ARC_DEVICES));
         let mut ask: Vec<u16> = lacking.iter().filter(|l| l.on && l.asks).map(|l| l.place).collect();
-        // Too few that are on, as far as we know: the arcs go by all who can answer (rule 2).
-        if ask.len() < parts {
+        // Too few in the group that are on, as far as we know: the arcs go by all who can answer
+        // (rule 2). Not too few in this arc, or a lively group would guess as well.
+        if self.knows_few() && !self.mine(&e) {
+            ask.clear();
+        } else if self.few_on(&e, now_ms) {
             ask = lacking.iter().filter(|l| l.asks).map(|l| l.place).collect();
         }
         if lacking.len() <= parts || ask.is_empty() || alone || !in_time(now_ms, until_ms) {
@@ -670,14 +724,28 @@ impl Pass {
         }
     }
 
+    /// Whether fewer devices than one cuts parts for are believed to be on, in the whole group.
+    fn few_on(&mut self, e: &EnvelopeId, now_ms: u64) -> bool {
+        if let Some(few) = self.messages.get(e).and_then(|m| m.few_on) {
+            return few;
+        }
+        let parts = parts(self.stamp_ms);
+        let few = self.members.iter().filter(|d| self.believed_on(d, now_ms) && self.asks(d)).take(parts).count() < parts;
+        if let Some(m) = self.messages.get_mut(e) {
+            m.few_on = Some(few);
+        }
+        few
+    }
+
     /// An arc for one of the devices in it, by way of relays: for one that is believed to be on, or
-    /// else for any that can ack. If there is none to ask, we serve it.
+    /// else, if that's few in the whole group, for any that can ack. If there is none to ask, we
+    /// serve it.
     #[allow(clippy::too_many_arguments)]
     fn give(&mut self, duty: u64, e: &EnvelopeId, arc: Arc, mut tried: BTreeSet<MemberDevice>, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
         let lacking = self.lacking(e, Some(arc), now_ms);
         let ask: Vec<Lacking> = lacking.iter().filter(|l| l.asks && !tried.contains(&l.device)).copied().collect();
         let on: Vec<Lacking> = ask.iter().filter(|l| l.on).copied().collect();
-        let of = if on.is_empty() { &ask } else { &on };
+        let of = if on.is_empty() && self.few_on(e, now_ms) { &ask } else { &on };
         let until_ms = self.messages.get(e).map_or(0, |m| m.until_ms);
         match of.get(below(of.len(), rng)) {
             Some(l) if lacking.len() > 1 && in_time(now_ms, until_ms) => {
@@ -960,6 +1028,7 @@ impl Message {
             ring: Vec::new(),
             ring_no: 0,
             alone_in: Vec::new(),
+            few_on: None,
             made: 0,
             stopped: false,
         }

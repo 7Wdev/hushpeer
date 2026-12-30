@@ -29,15 +29,18 @@ pub const GROUP_RATE_DAY_MS: u64 = 86_400_000;
 pub const GROUP_BLIND: usize = 10;
 pub const GROUP_BLIND_MS: u64 = 600_000;
 
-/// But no arc for relays has more devices in it than this, half of `GROUP_HELP_COPIES`: a helper
-/// that has a session with few of them serves most by itself.
+/// But no arc for relays has more devices in it than this: a helper that has a session with
+/// few of them serves them by itself. Over a link such a helper takes no more either.
 pub const GROUP_ARC_DEVICES: usize = 24;
+/// Somebody who has a session with fewer than 1 in so many of the others asks nobody to serve an arc.
+pub const GROUP_ASK_SHARE: usize = 8;
 /// So many copies a device makes of one message that isn't its own, arcs included. *Nobody signs an
 /// arc*, so without this one member could have everybody send anybody's message to all.
-pub const GROUP_HELP_COPIES: usize = 48;
-/// And so many stamps for others in a minute, for each group. Beyond it no arc is taken, and what
-/// is taken already waits.
-pub const GROUP_HELP_RATE: usize = 240;
+pub const GROUP_HELP_COPIES: usize = 96;
+/// And so many stamps for others in a minute, for each group, and `GROUP_HELP_MORE` for each message
+/// whose arc it has taken in that minute. Beyond it no arc is taken, and what is taken already waits.
+pub const GROUP_HELP_RATE: usize = 96;
+pub const GROUP_HELP_MORE: usize = 8;
 pub const GROUP_HELP_RATE_MS: u64 = 60_000;
 /// What is over is looked for so often, and only while something goes on.
 pub const TIDY_MS: u64 = 60_000;

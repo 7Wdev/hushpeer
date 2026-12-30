@@ -223,14 +223,37 @@ fn if_few_seem_on_the_arcs_go_by_all_who_can_ack() {
     assert!(again.iter().all(|c| c.0 != first));
 }
 
+/// The acks of a quiet group come in while its first message is passed on. Counted anew each time,
+/// some 8 of them made the rest look off, and a slow writer sent 250 copies itself (88 s, not 47).
+#[test]
+fn whether_a_group_is_quiet_is_settled_once_for_a_message() {
+    let mut o = One::new(240, &[], &(1..240).collect::<Vec<_>>());
+    o.step(Input::StampTime(385));
+    let out = o.write();
+    let (copies, _) = o.copies(out);
+    let arcs = copies.iter().filter(|c| !c.1.is_empty()).count();
+    for c in copies.iter().filter(|c| !c.1.is_empty()).skip(1) {
+        o.step(Input::Acked { device: device(c.0), e: Some(E) });
+    }
+    assert!(arcs > GROUP_PARTS_SLOW);
+    let out = o.wait(GROUP_HAND_WAIT_MS);
+    let (again, _) = o.copies(out);
+    assert_eq!((again.len(), again[0].1), (1, copies[0].1), "a guess again");
+    // the next message sees them
+    let e = nth(1);
+    let sent_ms = o.now;
+    let out = o.step(Input::Write { e, seq: 2, sent_ms });
+    assert!(o.copies(out).0[0].2);
+}
+
 /// Rule 4: without a session there is no ack, so an arc for them would be given again and again.
 #[test]
 fn nobody_without_a_session_is_asked() {
     let mut o = One::new(240, &[], &(1..240).collect::<Vec<_>>());
-    o.step(Input::Sessions((1..=6).map(device).collect()));
+    o.step(Input::Sessions((1..=31).map(device).collect()));
     let out = o.write();
     let (copies, _) = o.copies(out);
-    assert!(copies.iter().filter(|c| !c.1.is_empty()).all(|c| c.0 <= 6));
+    assert!(copies.iter().filter(|c| !c.1.is_empty()).all(|c| c.0 <= 31));
     assert!(copies.iter().any(|c| !c.1.is_empty()));
 }
 
@@ -581,7 +604,64 @@ fn served_doesnt_wait_for_those_who_seem_off() {
     o.step(Input::Sessions(Vec::new()));
     let out = o.comes(5, HALF, Came::Link(device(1)));
     assert!(served(&out).is_empty());
-    assert_eq!(served(&o.copies(out).1).last().map(|x| x.1), Some(HALF));
+    let mine = out.iter().find_map(|x| if let Output::Took { arc, .. } = x { Some(*arc) } else { None });
+    assert_eq!(served(&o.copies(out).1).last().map(|x| x.1), mine);
+}
+
+/// In a group where few write, a reader has sessions with these alone. If it asked them for each
+/// arc, they'd carry the whole group: 433 stamps a minute, and 45 s for a message (orch, 8219585102).
+#[test]
+fn whoever_knows_few_takes_a_small_part_and_asks_nobody() {
+    let mut o = One::new(240, &[1], &[]);
+    o.p.acked_ms.clear();
+    o.step(Input::Sessions((2..12).map(device).collect()));
+    for i in 2..12 {
+        o.step(Input::Acked { device: device(i), e: None });
+    }
+    let out = o.comes(5, HALF, Came::Link(device(1)));
+    let Some(Output::Took { arc, answer: Answer::Took, .. }) = out.iter().find(|x| matches!(x, Output::Took { .. })).cloned() else { panic!() };
+    assert!(HALF.holds(&arc) && arc.from == HALF.from && arc != HALF);
+    let (copies, _) = o.copies(out);
+    let places = o.places();
+    assert_eq!(copies.len(), GROUP_ARC_DEVICES);
+    assert!(copies.iter().all(|c| c.1.is_empty() && arc.contains(places[c.0])));
+    // with a second link it can share, and takes as much again
+    let mut o = One::new(240, &[1, 3], &[]);
+    o.p.acked_ms.clear();
+    o.step(Input::Sessions(Vec::new()));
+    let out = o.comes(5, HALF, Came::Link(device(1)));
+    let Some(Output::Took { arc, .. }) = out.iter().find(|x| matches!(x, Output::Took { .. })).cloned() else { panic!() };
+    let n = (2..240).filter(|i| ![3, 5].contains(i) && arc.contains(places[*i])).count();
+    assert_eq!(n, 2 * GROUP_ARC_DEVICES);
+    // the whole arc if it has sessions
+    let mut o = One::new(240, &[1], &[]);
+    let out = o.comes(5, HALF, Came::Link(device(1)));
+    assert!(out.contains(&Output::Took { to: device(1), e: E, arc: HALF, answer: Answer::Took }));
+}
+
+#[test]
+fn what_a_link_leaves_of_an_arc_goes_to_others_at_once() {
+    let (mut o, f, copies) = shared();
+    let places = o.places();
+    let (d, arc) = f[0];
+    let part = Arc { from: arc.from, to: arc.from.wrapping_add(arc.to.wrapping_sub(arc.from) / 3) };
+    // not one that begins elsewhere
+    let odd = Arc { from: arc.from.wrapping_add(1), to: arc.to };
+    assert!(o.step(Input::Took { device: device(d), e: E, arc: odd, answer: Answer::Took }).is_empty());
+    let now = o.now;
+    let out = o.step(Input::Took { device: device(d), e: E, arc: part, answer: Answer::Took });
+    assert_eq!(o.now, now);
+    let again = flows(&out);
+    assert!(again.iter().all(|x| x.0 != d));
+    let (more, _) = o.copies(out);
+    for i in (4..60).filter(|i| arc.contains(places[*i])) {
+        let given = again.iter().any(|x| x.1.contains(places[i])) || more.iter().any(|c| c.0 == i);
+        assert_eq!(given, !part.contains(places[i]), "{i}");
+    }
+    assert!(more.iter().all(|c| copies.iter().all(|x| x.0 != c.0)));
+    // and it says "served" for the part
+    o.step(Input::Served { device: device(d), e: E, arc: part, acks: 4 });
+    assert!(o.p.pieces.values().all(|p| p.to != device(d)));
 }
 
 /// Rule 3: the copy of whoever seems to be on has no mailbox tags, so it's lost if they aren't.
@@ -796,8 +876,8 @@ fn a_device_with_somebody_elses_id_takes_nothing_from_them() {
 
 /// Nobody signs an arc, so somebody can send any message to all, each time with a big arc.
 #[test]
-fn a_device_makes_forty_eight_copies_for_somebody_elses_message_and_says_nothing() {
-    let mut o = One::new(120, &[], &[]);
+fn a_device_makes_so_many_copies_for_somebody_elses_message_and_says_nothing() {
+    let mut o = One::new(240, &[], &[]);
     let mut n = 0;
     for i in 0..50u16 {
         let out = o.comes(1, Arc::all_but(i.wrapping_mul(977)), Came::Relay(u64::from(i)));
@@ -813,6 +893,7 @@ fn a_device_makes_forty_eight_copies_for_somebody_elses_message_and_says_nothing
     // over a link: the last parts are never "served"
     let mut o = One::new(120, &[1], &[]);
     o.step(Input::Sessions(Vec::new()));
+    o.p.help_copies = 15;
     for i in 2..120 {
         o.p.acked_ms.remove(&device(i));
     }
@@ -820,8 +901,7 @@ fn a_device_makes_forty_eight_copies_for_somebody_elses_message_and_says_nothing
     let (copies, other) = o.copies(out);
     let said = served(&other);
     let places = o.places();
-    assert_eq!(copies.len(), GROUP_HELP_COPIES.min((2..120).filter(|i| *i != 3 && HALF.contains(places[*i])).count()));
-    assert!(copies.len() < GROUP_HELP_COPIES || said.iter().all(|x| x.1 != HALF));
+    assert_eq!((copies.len(), said.len()), (15, 1), "8 devices in a part");
     for i in (2..120).filter(|i| said.iter().any(|x| x.1.contains(places[*i]))) {
         assert!(i == 3 || copies.iter().any(|c| c.0 == i), "said to be served and isn't: {i}");
     }
@@ -841,6 +921,7 @@ fn neither_limit_counts_for_an_own_message() {
 #[test]
 fn a_device_makes_so_many_stamps_a_minute_for_others() {
     let mut o = One::new(60, &[2], &[]);
+    o.p.rates.set_help(100, 0);
     let opened = |i| Some(Opened { writer: device(1 + i as usize % 5 * 3), seq: i + 1, sent_ms: T });
     let mut made = 0;
     let mut i = 0;
@@ -859,7 +940,7 @@ fn a_device_makes_so_many_stamps_a_minute_for_others() {
         }
         i += 1;
     }
-    assert_eq!(made, GROUP_HELP_RATE);
+    assert_eq!(made, 100);
     assert!(pending.is_empty() && !o.p.others.is_empty(), "what is taken already waits");
     // no more arcs: a link hears so, by way of relays there is no ack. The message itself goes on
     let out = o.step(Input::Envelope { e: nth(i), arc: HALF, came: Came::Relay(i), opened: opened(i), old_secret: false, new: true });
@@ -874,12 +955,12 @@ fn a_device_makes_so_many_stamps_a_minute_for_others() {
     // and the rest a minute after the first, by itself
     let for_others = |o: &One| o.p.messages.values().filter(|m| m.writer != Some(device(0))).map(|m| m.made).sum::<usize>();
     while o.now < T + GROUP_HELP_RATE_MS {
-        assert_eq!(for_others(&o), GROUP_HELP_RATE);
+        assert_eq!(for_others(&o), 100);
         assert!(o.p.next_at().is_some_and(|t| t <= T + GROUP_HELP_RATE_MS));
         let out = o.wait((T + GROUP_HELP_RATE_MS - o.now).min(1_000));
         o.copies(out);
     }
-    assert_eq!(for_others(&o), 2 * GROUP_HELP_RATE);
+    assert_eq!(for_others(&o), 200);
 }
 
 /// Else an attack on some messages holds up all: 120 s in place of 20 at the slow end of 2018.
@@ -1056,7 +1137,7 @@ fn table_of_quiet_and_busy() {
         ("8 in the hour before", 200, |n| n.knows = Some(130)),
         ("10 a minute", 4, |n| (n.messages, n.every_ms) = (30, 6_000)),
         ("20 a minute", 4, |n| (n.messages, n.every_ms) = (60, 3_000)),
-        ("20 a minute, no limits", 4, |n| (n.messages, n.every_ms, n.help) = (60, 3_000, (9_999, 99_999))),
+        ("20 a minute, no limits", 4, |n| (n.messages, n.every_ms, n.help) = (60, 3_000, (9_999, 99_999, 0))),
         ("10 a minute, 10 write", 4, |n| (n.messages, n.every_ms, n.writers) = (30, 6_000, Some(10))),
     ];
     for (name, runs, f) in cases {
@@ -1074,12 +1155,30 @@ fn table_of_quiet_and_busy() {
 #[test]
 #[ignore = "the report's table: cargo test --release -p hp-group -- --ignored --nocapture"]
 fn table_of_an_attack() {
-    let limits = [("both limits", (GROUP_HELP_COPIES, GROUP_HELP_RATE)), ("120 a minute", (GROUP_HELP_COPIES, 120)), ("48 copies alone", (GROUP_HELP_COPIES, 99_999))];
+    let limits = [("both limits", (GROUP_HELP_COPIES, GROUP_HELP_RATE, GROUP_HELP_MORE)), ("48 for a message", (48, GROUP_HELP_RATE, GROUP_HELP_MORE)), ("none for a minute", (GROUP_HELP_COPIES, 99_999, 0))];
     for (name, help) in limits {
         for (members, contacts, stamp) in [(250, 0, 70), (250, 0, 385), (100, 4, 70), (100, 4, 385)] {
             let mut n = Net::new(members, stamp, contacts);
             (n.messages, n.every_ms, n.wide_arcs, n.spares, n.help) = (16, 4_000, true, true, help);
-            println!("{name:16} {members:3} members, {contacts} contacts, stamp {stamp:3} ms: {}", many(&n, 4));
+            println!("{name:17} {members:3} members, {contacts} contacts, stamp {stamp:3} ms: {}", many(&n, 4));
         }
     }
+}
+
+/// `N=60 EVERY=1000 C=2 S=385 cargo test --release -p hp-group row_by_hand -- --ignored --nocapture`
+#[test]
+#[ignore = "one row, by the environment"]
+fn row_by_hand() {
+    let v = |k: &str, d: u64| std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
+    let u = |k: &str, d: usize| v(k, d as u64) as usize;
+    let mut n = Net::new(u("M", 250), v("S", 70), v("C", 0));
+    (n.wrong, n.miss, n.messages, n.every_ms) = (v("WRONG", 100), v("MISS", 0), u("N", 1), v("EVERY", 0));
+    n.knows = std::env::var("KNOWS").ok().and_then(|x| x.parse().ok());
+    (n.writers, n.friends) = (std::env::var("WRITERS").ok().and_then(|x| x.parse().ok()), u("FRIENDS", 0));
+    n.help = (u("COPIES", GROUP_HELP_COPIES), u("RATE", GROUP_HELP_RATE), u("MORE", GROUP_HELP_MORE));
+    (n.wide_arcs, n.spares) = (v("CHEAT", 0) > 0, v("CHEAT", 0) == 2);
+    if v("IDLE", 0) > 0 {
+        (n.bads, n.bad) = (v("IDLE", 0), Bad::Idle);
+    }
+    println!("ROW {}", many(&n, v("RUNS", 200)));
 }
