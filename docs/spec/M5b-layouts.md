@@ -1,6 +1,6 @@
 # M5b layouts: groups on the wire and in the stores
 
-**Status: fourth draft, 2026-12-30. Orch has approved the second (8205259894), and the key rule of the third (8217466793). The reference has tried that rule: it holds with six sentences more (8218446351), which are in here with two of ours, tried in our own model. New beside them: the hash of an operation holds its key (§4.1), and a forged message uses nothing up (§2.2), both found by orch (8217531303, 8217539445). The Stand-in's yes is still to come.** It belongs to `docs/spec/M5b-groups.md` (below: "the spec"). Every size here is worked out by `docs/reports/group-models/layouts.py`.
+**Status: fifth draft, 2026-12-30. Approved by orch (8205259894; the fourth in 8219585102) and the Stand-in (8219597625). New since the fourth: two readings of orch in §4.3, `at_ms` in §4.1, and room for known anchors in §5.5. The reference has tried the key rule of the third draft: it holds with six sentences more (8218446351), which are in here with three of the helpers', tried in our own model. It tries two of these now; the third is new.** It belongs to `docs/spec/M5b-groups.md` (below: "the spec"). Every size here is worked out by `docs/reports/group-models/layouts.py`.
 
 **Conventions,** as everywhere in `hp-wire`:
 - Numbers are big-endian. `(n)` is a length in bytes, `×` repeats. Bits are counted from 0. An `ObjectRef` has 65 B, and `object_hash` and `object_tag(i)` are those of M5a §7.4. `anchors` is `count (1, 0..=3) ‖ (endpoint (18) ‖ node_key (32)) × count`, in the order in which they are to be tried.
@@ -162,7 +162,8 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 - `op_key_hash = DERIVE(GROUP_OP_KEY, key, 32)`, and `join_key_hash` the same of a join key.
 - 5 459 B without parents and body, about 5.6 KB for a usual one. The largest is a `SetPolicy` for 2 000 devices with 38 KB, so `GROUP_OP_MAX` is 40 960 B.
 - **Depth** is 1 for `Create`, else 1 more than the deepest parent. It isn't in the operation; each app works it out.
-- An operation dated more than `PREKEY_FUTURE_SKEW` ahead of the clock waits. No rule of §6.3 uses `at_ms`; it's for the app, for `until`, and for the door of links.
+- **`at_ms` is at least 1 more than the largest among the operations that it has seen.** The writer takes the larger of that and its clock *(Stand-in, 8219597625)*.
+- An operation dated more than `PREKEY_FUTURE_SKEW` ahead of the clock waits, **unless it's exactly 1 ms after the latest one that it has seen** *(orch, 8219626856)*. That one is here and doesn't wait, or this one would wait for it. *So nobody waits for having followed the first rule, and a cheat gains 10 min once and then 1 ms for each operation.* No rule of §6.3 uses `at_ms`; it's for the app, for `until`, and for the door of links.
 
 ### 4.2 Kinds and bodies
 
@@ -182,7 +183,7 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 | 12 | `Accept` | `op_hash (32)` of the offer |
 | 13 | `Devices` | `flags (1: bit 0 with the join key) ‖ manifest_hash (32) ‖ ObjectRef ‖ anchors ‖ keys ‖ m (1, 0..=32) ‖ device_id × m` revoked, ascending. `keys` names at least one device. No device is in both lists, none is all zeros. The manifest's version is the header's, and never 0 |
 | 14 | `RotateSecret` | `DERIVE(GROUP_SECRET_HASH, group_secret, 32) ‖ the same of door_key (32)`, zero if the door key stays |
-| 15, 16, 17 | `CreateLink`, `RevokeLink`, `OpenDoor` | M5b-2: `link_id (8)`, for 15 also `approval (1) ‖ max_uses (2) ‖ expiry_min (4) ‖ joins_per_hour (1)` |
+| 15, 16, 17 | `CreateLink`, `RevokeLink`, `OpenDoor` | M5b-2: `link_id (8)`, for 15 also `approval (1: 1 required, 2 none) ‖ max_uses (2, 0 = without limit) ‖ expiry_min (4, minutes after its at_ms, 0 = without end) ‖ joins_per_hour (1, at least 1)`. `came_by` in `Add` is the word's 4 plain bytes ^ `KEYED(DERIVE(GROUP_CAME, key secret, 32), account_id)[0..4]`. *Still to be laid out, with piece 11:* `0x0E`, how the link's seed, key secret and prekey reach the admins' devices, and the link itself |
 
 - **`keys` = `n (1, 0..=8) ‖ (device_id (16) ‖ op_key_hash (32)) × n`,** ascending by device, none twice. What they are for: §4.3. Only `SetRole` to member may have none.
 - `cutoffs` = `salt (8) ‖ count (1, 0..=40) ‖ (cut_id (8) ‖ seq (8)) × count`, ascending, none twice. **`cut_id = DERIVE(GROUP_CUT, salt ‖ account_id ‖ device_id, 8)`,** and `salt` is drawn anew for each operation (again if two were alike). *A device chooses its own id. With its first 8 bytes in this place, somebody could link a device that is like another member's there, and the group could never be made read-only again (orch).* Who may write or add: 1 all, 2 owner and admins.
@@ -208,6 +209,7 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 | none of these | **the first `Devices` that came** which is signed with the join key of a standing `Add` of X that the operation has seen, and has seen that `Add` itself. **The operation needn't have seen the `Devices`** *(added)*. A join key signs this one and no other. If there's none, the list is empty, and sessions alone say whose key it is |
 
 - **What was before X was last out counts no longer** *(orch)*: a reign or a `SetRole` of X that a remaining `Remove` or `Leave` of X has seen, if a standing `Add` of X has seen that one in turn. Then the join key of that `Add` counts. *Not simply "since the last `Add`":* a member may add somebody who is in already, and would replace an admin's keys with their own.
+- **While levels 1 and 2 are settled (spec §6.3), an `Add` of level 3 gives nobody a key.** A `Leave` whose key hangs on one alone isn't there for them. For level 3 and for the state it is *(found and cured by the helper on the log)*. *Otherwise a level needs a later one, and the same operations fit two states:* members M and N add B and C, who leave, are promoted by the owner beside that, and remove N and M. If M's `Add` stands, B has left and N stays, so C has left and M stays; if it doesn't, all goes the other way round. *Price:* whoever was added by a member, is made an admin and leaves at the same moment still counts as an admin for what others do at level 2. In the state they're out.
 - *Why it needn't have seen the `Devices`:* a stolen phone can date an operation back to between the `Add` and that `Devices`. It would have no list then, so nothing that revokes the phone could be told by one, while a session tells the phone's own key.
 
 **2. What follows from it.** Of X's `Devices` that the operation has seen, **each whose key counts by what that `Devices` itself has seen adds the devices that it lists** *(orch)*. By the order in which they came, as the third draft had it, honest apps fell apart where a list named one device only.
@@ -233,16 +235,17 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 **Changed: a reign's keys come from the first `Accept` that came, not from every start that is left** (8205264498, sentence 3). *Why:* O has given the group to D. Years later O offers it to "D" once more, dated back, lists keys of O's own, and accepts as D. That `Accept` is by D's account, so it would be a start as well, and O would act as today's owner. Now such an `Accept` is a start only if its key is one that counts for D already. Where it came first, the apps differ in `S` until there's a session with D.
 
 **Tried in a small model** (`key_lists.py`, on top of `reigns.py`)
-- 37 cases, among them each attack of orch's, the reference's and ours, and a group that changes hands six times: all as they should be.
+- 38 cases, among them each attack of orch's, the reference's and ours, and a group that changes hands six times: all as they should be.
 - 24 743 random honest histories, some with lists that name one device only, some with sessions: the same state as if every key were known. *But for 8, all alike:* somebody was added by one who had no right to it, and left. Such a `Leave` counts for nothing, as the `Add` did, and an `Add` by somebody else stays.
 - **20 706 of them with a stolen phone** *(new)*: the account's other phone links a third one, which revokes it, and the thief writes up to three operations with the true key, dated back. Nothing changed. Without either of our two sentences this search finds acts that count.
 - 10 731 with up to six operations by a cheat who has no rights today, and signs for the owner, admins and members with made-up keys, lists, devices and join keys, dated back or not: nothing changed.
 - 6 019 in which every set of standing operations was tried: exactly one agrees with itself.
 - With sessions to everybody, no made-up key was left for a device that the account has (10 731).
 - Six of seven sentences, each left out, are found by a case. The seventh, rule 2 by what a `Devices` has seen, makes no difference in this model; the reference's short lists show it (6 of 6 706).
+- *With the sentence on levels 1 and 2:* 13 640 honest histories more, 11 309 with the thief and 5 782 with the cheat, and 9 300 small ones made of members' `Add`s, promotions and `Leave`s: nothing found, and always one solution where all sets were tried. *The circle itself is shown by its case alone:* without the sentence these small ones find nothing either. The helper's own search met it once in 11 484.
 - *Not in it:* a cheat who is an admin or owner today, but for the cases; a thief who offers or accepts the group, or links and revokes devices (the first is in spec §6.6); the limit of 250.
 
-**The reference,** from the text alone, with a list for each of these readings: 10 327 forged histories and 6 823 honest ones, nothing found with its six sentences (8218446351). *It hasn't tried our two.* It then tried cheats from inside, members and admins of today: 9 693 histories, nothing found (8219490082).
+**The reference,** from the text alone, with a list for each of these readings: 10 327 forged histories and 6 823 honest ones, nothing found with its six sentences (8218446351). *It hasn't tried the three that we added.* It then tried cheats from inside, members and admins of today: 9 693 histories, nothing found (8219490082).
 
 **What is left**
 - **A lying adder** can be a plain member in the newcomer's name, until a session shows it. They could as well have added an account of their own. The device list must be the one of the manifest, which has the account key's signature, so no foreign device reads anything by it.
@@ -323,7 +326,12 @@ A device that isn't in the group answers nothing, as if the channel weren't ther
 
 ### 5.5 What M5b needs from "take it there"
 
-No net message of its own so far (`0x20` to `0x27` stay free). Three things from train 5's: **bring this to *all* relays that announce the tag,** and not only the first; **fetch this piece** from a named anchor; and an answer that tells "brought", "nobody there" and "not now" apart.
+No net message of its own so far (`0x21` to `0x27` stay free, `0x20` see below). Three things from train 5's: **bring this to *all* relays that announce the tag,** and not only the first; **fetch this piece** from a named anchor; and an answer that tells "brought", "nobody there" and "not now" apart. *The last two are built* (`claude/m5b-there` 68330726, M4 §5): bit 0 of `TakeThere` asks for word, `There` (`0x18`) brings it, and `FetchThere` (`0x17`) fetches a piece.
+
+**Room for known anchors** (spec §1.7), *kept free and not built:*
+- `Hello` with flag bit 1 has `anchors (1 + 50 × 1..=2)` at its end: 128 or 178 B, one part also in a small group. Until then bit 1 is refused like every unknown one, so it takes a version of the groups that both sides have.
+- `GroupObject` kind 8, `GroupAnchors`: `state (8) ‖ day (4) ‖ count (2) ‖ (place (2) ‖ anchors) × count`. `place` is the device's number among all devices of the group in that `state` (§4.4), by account and device id. 103 B for a device with 2 anchors, 52 KB for 500.
+- Net message `0x20`, `BringThere`: `relay (18) ‖ node_key (32) ‖ n (1) ‖ flags (1) ‖ tag (8) × n`, client → its anchor: as `TakeThere`, but to this relay and without a lookup. Answered by `There`.
 
 ---
 

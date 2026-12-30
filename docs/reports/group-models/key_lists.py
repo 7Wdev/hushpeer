@@ -1,11 +1,13 @@
 """Whose key counts for an operation, ninth draft (docs/spec/M5b-layouts.md 4.3), on top of the rules of reigns.py.
    python key_lists.py              the cases
    python key_lists.py N [first]    and N random histories, with honest keys and with a cheat's
+   python key_lists.py loops N [first]    N small ones in which members add people who leave and become admins
 An operation carries the key it is signed with, by name: 'X1' is the true key of X's device 1, 'X1~' one of a cheat's. Promotions and offers list
 the target's keys, `Devices` the own ones. The owner can list them again when taking the role away. A session tells the true key, always. A manifest is only the set of devices that it names. Not in it: cryptography, time."""
 import random, sys
 import reigns as R
-from reigns import ADMIN, MEMBER, OWNER, beside
+from reigns import ADMIN, MEMBER, OUT, OWNER, beside
+LOOP = True                                                              # False: a member's Add gives a key at level 2, too, as the ninth draft had it (found by the log's helper)
 ORCH = False                                                             # True: a reign's keys from all its starts, as in issue #1, 8205264498
 def op(by, dev, kind, t=None, v=None, parents=(), k=None, names=None, join=None):
     o = R.Op(by, dev, kind, t, v, parents); o.k = k or f"{by}{dev}"; o.join = join
@@ -66,7 +68,7 @@ class Log(R.Log):
         return [d for d in s.devs.get(x, ()) if d.k in s.closure(x, base, d.anc).get(d.dev, ())]
     def gone(s, x, V, k, lv):
         """x's last times out, seen again by a standing Add: what was before them counts no longer"""
-        adds = [a for a in s.by_t.get(x, ()) if a.kind == "add" and a in V]
+        adds = [a for a in s.by_t.get(x, ()) if a.kind == "add" and a in V and not (s.low and lv(a) == 3)]
         if not adds: return [], adds
         outs = [e for e in s.about(x, V, k, lv)[1] if e.kind in ("remove", "leave") and any(e in a.anc for a in adds)]
         return outs, adds
@@ -88,6 +90,20 @@ class Log(R.Log):
     def shows(s, d):
         """a join key signs one Devices, the first that came"""
         return next(q for q in s.devs[d.by] if q.join is d.join and d.join in q.anc) is d
+    # while levels 1 and 2 are settled an Add of level 3 gives nobody a key, or a level would need a later one. The walk does it by its order
+    low = False
+    def mode(s, low, f):
+        old, s.low = s.low, low
+        try: return f()
+        finally: s.low = old
+    def lv_of(s, st):
+        memo = {}
+        def lv(o):
+            if o not in memo:
+                who = lambda: s.people(st & o.anc, s.reign[o], lv).get(o.by, (OUT,))[0]
+                memo[o] = 1 if s.as_owner(o) else 2 if s.mode(LOOP, who) == ADMIN else 3 if s.mode(False, who) == MEMBER else None
+            return memo[o]
+        return lv
     def known(s, o, st, lv): return o.k in s.closure(o.by, s.base_of(o, st, lv), o.anc).get(o.dev, ())
     def about(s, x, st, k, lv):
         start, ops = super().about(x, st, k, lv)
@@ -95,8 +111,8 @@ class Log(R.Log):
         return start, [o for o in ops if o.kind != "leave" or all(o.k in s.closure(x, s.lists([p]), o.anc).get(o.dev, ()) for p in pro if beside(p, o))]
     def stands(s, o, st, lv):
         if o.kind in R.FREE: return True
-        L = lv(o)
-        if L is None: return False
+        L = lv(o); return L is not None and s.mode(LOOP and L < 3, lambda: s.stands_(o, st, lv, L))
+    def stands_(s, o, st, lv, L):
         base = s.base_of(o, st, lv)
         if o.k not in s.closure(o.by, base, o.anc).get(o.dev, ()): return False
         s.dev = s.against(o.by, base)                                     # Devices of the same account: by the list that counts for o, each by what it has seen
@@ -179,6 +195,11 @@ def cases():
     T("a phone linked later revokes the stolen one, whose acts are dated back to before that", ops | {p, n3, rv, x}, lambda r, L: "M" in r, man={"V": (1, 2, 3)})
     ops, h, j = start("M"); a = op("O", 1, "add", "V", parents=[h]); fv = op("V", 1, "devices", parents=[a], join=a, names={1: "V1", 2: "V2"}); o1 = op("O", 1, "open", v=True, parents=[h]); n3 = op("V", 1, "devices", parents=[fv], names={3: "V3"}); rv = op("V", 3, "devices", v=2, parents=[n3]); x = op("V", 2, "add", "Z", parents=[a, o1])
     T("the thief's act hasn't even seen the account's first Devices, and there's a session with the phone", ops | {a, fv, o1, n3, rv, x}, lambda r, L: "Z" not in r, said=[("V", 2)], man={"V": (1, 2, 3)})
+    # found by the log's helper: a Leave whose key hangs on a member's Add
+    def half(m, x, h, victim):
+        a = op(m, 1, "add", x, parents=[h]); d = op(x, 1, "devices", parents=[a], join=a, names={1: x + "1", 2: x + "2"}); l = op(x, 1, "leave", parents=[d]); p = op("O", 1, "role", x, ADMIN, [d]); return {a, d, l, p, op(x, 1, "remove", victim, parents=[l, p])}
+    ops, h, j = start("M", "N"); o = op("O", 1, "open", v=True, parents=[h, *(q for q in ops if q.kind == "devices")])
+    T("two people whom members added leave, are promoted beside that, and remove each other's adder", ops | {o} | half("M", "B", o, "N") | half("N", "C", o, "M"), lambda r, L: not {"M", "N"} & set(r))
     # an admin names keys of their own for somebody else
     ops, h, j = start("B", "X", "M", admins="B"); f = op("B", 1, "role", "X", ADMIN, [h], names={1: "X1~"}); p = op("O", 1, "role", "X", ADMIN, [h]); x = fake("X", 1, "remove", "M", parents=[f]); arr = [*sorted(ops, key=lambda o: o.id)]
     T("an admin promotes X with a key of their own and acts as X (they could have added somebody)", ops | {f, x}, lambda r, L: "M" not in r, arr + [f, x])
@@ -277,7 +298,27 @@ def props(runs, first=0, n=8, many=10):
         if H.reigns == Log(ops, [o for o in a1 if o in ops], everybody).reigns and H.state() != Log(ops, [o for o in a1 if o in ops], everybody).state(): hit("with sessions to everybody a false key still counts", s)
         if any(q.endswith("~") for v in H.keys().values() for d, ks in v.items() if d < 3 for q in ks): hit("with sessions to everybody a false key is still known", s)
     print(f"seeds {first} to {first + runs - 1}, {stat}"); print("  FOUND:" if bad else "  nothing found", {k: (len(v), v[:4]) for k, v in bad.items()})
+def loops(runs, first=0):
+    """members' Adds, promotions, Leaves and what these admins do: is there one state that agrees with itself, and is it the walk's?"""
+    bad = {}; n_ = 0
+    for s in range(first, first + runs):
+        g = random.Random(s); ops, h, _ = start("M", "N"); o = op("O", 1, "open", v=True, parents=[h, *(q for q in ops if q.kind == "devices")]); ops.add(o); pool = [o]; joined = {}
+        for _ in range(g.randint(5, 8)):
+            k = g.choice(["join", "join", "leave", "role", "act", "act"]); pre = g.sample(pool, min(len(pool), g.choice([1, 1, 2]))); new = []
+            if k == "join":
+                m = g.choice("MNBC"); x = g.choice([p for p in "BCMN" if p != m]); a = op(m, 1, "add", x, parents=pre); d = op(x, 1, "devices", parents=[a], join=a, names={1: x + "1", 2: x + "2"}); joined.setdefault(x, []).append(d); new = [a, d]
+            elif k == "role": new = [op("O", 1, "role", g.choice("BCMN"), ADMIN, pre)]
+            elif k == "leave":
+                x = g.choice("BC"); new = [op(x, 1, "leave", parents=[g.choice(joined[x])])] if x in joined else []
+            else:
+                x = g.choice("MNBC"); new = [op(x, 1, g.choice(["remove", "add", "remove"]), g.choice([p for p in "MNBC" if p != x]), parents=pre)]
+            ops |= set(new); pool += new
+        if sum(q.kind not in R.FREE for q in ops) > 11: continue
+        L = Log(ops); w = L.walk(); sol = L.solutions(); n_ += 1
+        if len(sol) != 1 or sol[0] != w: bad.setdefault(len(sol), []).append(s)
+    print(f"loops, seeds {first} to {first + runs - 1}, {n_} tried;", "FOUND:" if bad else "nothing found", {k: (len(v), v[:3]) for k, v in bad.items()})
 if __name__ == "__main__":
     a = sys.argv[1:]
+    if a[:1] == ["loops"]: loops(*map(int, a[1:])); sys.exit()
     if len(a) < 2: cases()
     if a: props(int(a[0]), int(a[1]) if len(a) > 1 else 0)

@@ -1,8 +1,16 @@
 # M5b spec: groups (`hp-group`)
 
-**Status: ninth draft, 2026-12-30.** Orch has approved the seventh and its layouts (8205259894) and the key rule of the eighth (8217466793). The reference has tried that one, and it holds with six sentences more (8218446351). Round 1 of §12 stands on orch's yes (8205272847), and its pieces 1, 2 and 3 are accepted (8217531303, 8217539445). **The Stand-in's yes is still to come: before it nothing goes to `main`, and no later round begins.** Drafted by a Cloud helper from `docs/briefs/M5b-groups.md` (orch), on `main` a9c430e2.
+**Status: tenth draft, 2026-12-30. Approved by both: orch (8205259894, the ninth in 8219585102) and the Stand-in (8219597625, the ninth, with two sentences that are in §9 now).** So rounds 2 and later may begin, in the order of §12. It goes to `main` piece by piece, each reviewed, once train 5 has landed (8219626856). *Still open:* the reference's word on three sentences of the key rule (layouts §4.3); until then the last part of piece 2 waits. Drafted by a Cloud helper from `docs/briefs/M5b-groups.md` (orch), on `main` a9c430e2.
 
-**What is new since the eighth draft (92972568)**
+**What is new since the ninth draft (5c7961f)**
+- **The targets for 250 members are drawn anew** (§1.2, G1), since the old ones came from a mistake in the measure: the writer was always the member with the most contacts. The old ones stay as what we want to reach.
+- **Two caps** on what a device does for others, with numbers that cost honest groups nothing, and what they need beside them (§1.5, rule 2). A second look after 1 s (rule 7).
+- **How members could know each other's anchors,** which would make groups faster and hide them from the DHT: a sketch with its price, nothing to build (§1.7).
+- **The key rule closed a circle in one place,** found and cured by the helper on the log: a level needed a later one, and the same operations fitted two states (§6.3, layouts §4.3).
+- **Links:** an operation is dated after all that it has seen (§9.2), and whoever V knows already needs no way (§9.3).
+- **Who builds what,** and who is in `engine.rs` (§12.1).
+
+**Since the eighth draft (92972568)**
 - **An operation's hash holds the key that signed it** (layouts §4.1, §6.4 H11). Before, any member could have sent a worthless copy of an operation ahead of the real one, which then counted as here already (orch, 8217531303). The same thought for messages: a forged envelope uses no key up (layouts §2.2).
 - **Whose key counts (layouts §4.3)** has the reference's six sentences, all of which fit our model, and two of ours. The model was run with a stolen phone, too, and that got through in two ways: by dating an act back to before the phone was linked that revokes it, and to before the account's first `Devices`. §6.3 rules 1 and 5(a), (b) and (f) say now by what each key is judged, and `SetRole` to member can list keys.
 - **Passing on (§1.5)** has what pieces S and 3 found and orch picked (8217466793): what happens when few are believed on, "served" for each part, a cap on what one device does for others, 5 min for an arc, a third answer to an arc.
@@ -148,7 +156,17 @@ Unchanged: the roles and the table of §10.4, 250 members, no history for newcom
 
 **Piece S has run it in `hp-sim`,** with a program that shares no code with `speed.py`. 250 members, S24 / slow end of 2018, 1 in 10 wrongly believed on, 3 of 40 lookups missing: 4.7 / 8.0 s with 4 contacts and 7.8 / 11.5 with 2; with "served" as it is now and a second look after 1 s, 4.6 / 7.5 and 7.0 / 10.9. So the two agree to within about a second.
 
-**A quiet group is slower.** After an hour without messages a writer believes 3 or 4 of 499 to be on. As the eighth draft had it that's 9.2 / 32.8 s with 2 contacts and 5.3 / 13.2 with 4, and as it is now (§1.5, rule 2) 10.8 / 20.1 and 6.0 / 10.6. After 40 messages in the hour it's as in the table.
+**All of these times are too good for 250 members** *(piece S, d488112d)*. In both programs the group's first member wrote. Whoever joins is the contact of somebody who is in, so the first one has the most contacts and links. If anybody who is on writes, `hp-sim` has, S24 / slow end of 2018:
+
+| 250 members | 2 contacts | 4 contacts |
+|---|---|---|
+| 1 in 10 wrongly believed on | **9.4 / 14.1 s** | **6.2 / 9.4 s** |
+| After an hour without a message | 18.0 / 30.3 s | 8.5 / 15.2 s |
+| 1 in 20 takes arcs and does nothing | 10.3 / 15.9 s | 6.9 / 10.3 s |
+| With a look after 1 s and nearly all anchors known (§1.7) | 7.9 / 12.5 s | 5.2 / 8.4 s |
+
+- Groups of 5 hold all targets that were set before, and groups of 30 all but one (2 contacts, slow end: 8.7 s in place of 7).
+- *A quiet group is slower,* since a writer then believes only 1 or 2 of 499 to be on.
 
 **Tried and left out**
 - *A relay that says "my client is away":* it would save another 2 to 3 s in a quiet group. But a relay can't tell a group's tag from any other, so whoever knows somebody's tag could test at any moment whether they're on.
@@ -178,9 +196,13 @@ HLD §10.2's one bundle is right there, above all over Bluetooth. A shared tag f
    - A linked device answers that it took the arc. If it doesn't within 1 s, the arc is shared out again without it. A paused device (HLD §7.4) says that it has the message and serves nobody; one that can't open it says that.
    - **And it says "served" for each part as soon as that is done,** with the number of acks, also for what those have done that it shared with. *Done* is a part once those believed to be on are through, not after the second round (rule 3). If that doesn't come within `GROUP_SERVED_WAIT` (15 s), the giver shares the arc out again among the others. *It can lie about the number.* Then §5.5 finds what is missing.
    - **What is left goes by way of relays:** the arc is cut into `GROUP_PARTS` arcs, each with the same number of the devices that are believed to be on, and each goes to one of them, which does the same. `GROUP_PARTS` is 24 for a device that makes a stamp in less than 0.1 s, else 8. With that many devices or fewer left, each gets its own copy with an empty arc.
-   - **If fewer than `GROUP_PARTS` are believed to be on,** the arc is cut by *all* the devices in it, and each part goes to one drawn from it.
+   - **If fewer than `GROUP_PARTS` are believed to be on in the whole group,** the arc is cut by *all* the devices in it with whom there is a session, and each part goes to one drawn from it. *In the whole group, not in the arc:* helpers with small arcs would nearly always come out below it, and a busy group would pay 8 to 20 % more stamps. *Only with a session,* since nobody else can ack.
+   - **No arc that goes by way of relays has more than `GROUP_ARC_DEVICES` (24) devices in it.** A helper that has sessions with the few writers alone serves its arc by itself, and with 62 devices in it, as a slow phone cut them, the cap below left 14 % out *(piece 3)*.
    - **Nobody ever gives away the whole ring as one arc.** That would be `from` = `to`, the empty one, and nobody would get the message. *With one device believed to be on, piece S's own first version did it.*
-   - **A device does only so much for others.** Nobody signs an arc, so a member with a changed app could send anybody's message to all, each time with nearly the whole ring: 19 to 109 stamps for everybody in place of 1. So a device stops after `GROUP_HELP_COPIES` (48) copies for one message that isn't its own, and says nothing; that leaves 16. And it makes at most `GROUP_HELP_RATE` stamps a minute for others in one group. *That number is open: piece 3 looks for one that costs honest groups nothing.*
+   - **A device does only so much for others.** Nobody signs an arc, so a member with a changed app could send anybody's message to all, each time with nearly the whole ring: 19 to 109 stamps for everybody in place of 1. So there are two caps, on what isn't a device's own message *(orch, 8219585102)*:
+     - *For one message* `GROUP_HELP_COPIES` (48). After these it stops and says nothing. *Without the limit of 24 devices for an arc, 48 left up to 0.6 % of a quiet group out, and 96 nobody. Piece S tries 48 with that limit; if it still costs something, it's 96.*
+     - *For one minute and group* `GROUP_HELP_RATE`: **96 stamps, and 8 more for each message that came in that minute.** What is above it waits, as long as the arc is good. *A fixed number doesn't do it:* with 60 messages a minute 240 slows an honest group, and with 5 it's no limit.
+     - **Of others' messages, the one with the fewest copies made comes first.** Otherwise an attack on every second message made the honest ones take 120 s in place of 20 at the slow end of 2018. Now it's 22 *(piece 3)*.
    - An arc and not a list, so two devices whose view of the members differs still leave nobody out that either of them knows.
    - *Believed to be on:* it acknowledged something in the last hour.
 3. **Those who seem to be off** come in a second round, after everybody else, with their mailboxes' tags in the slots (§3.3). So does whoever was believed to be on and hasn't acked within `GROUP_HAND_WAIT`.
@@ -189,8 +211,8 @@ HLD §10.2's one bundle is right there, above all over Bluetooth. A shared tag f
 6. **What is still missing** (a helper went off, or a changed app took an arc and did nothing): §5.5. Whom a helper serves is drawn anew by each message's hash. So a bad member, also one with a link to the writer, can hold up a part of one message, never the same people again and again.
 7. **A device never goes anywhere itself for a group,** and never to a member who isn't a contact.
    - *Why:* every member can work out everybody's inbox tags. So Mallory could announce herself under all of them, and each writer and helper would come to her with its address. An operation or a manifest with her relay in it would bring all devices of the group (orch, 8198191634, point 1).
-   - **It hands each bundle to its own anchor, and that one looks for the tag and goes there.** If it finds nobody, it looks again after `GROUP_LOOK_AGAIN` (5 s), up to 3 times in all. The same for all that it fetches: operations, manifests, `ObjectRef`s. That is train 5's common piece for 1:1 chats, *"take it there"* (8199698247, 8199861527), and groups wait for it. A relay that has shown a valid `RelayHello` counts against none of its limits, or a chat would stop.
-   - The anchor hands a bundle to all of the receiver's relays that answer, 2 or 3, and not only to the first. So somebody who takes it and says nothing stops nobody, and the relay with the shortest hold decides the time.
+   - **It hands each bundle to its own anchor, and that one looks for the tag and goes there.** If it finds nobody, it looks again after `GROUP_LOOK_AGAIN`: once after 1 s, then after 5 and 15 s *(orch, 8219585102)*. *The look after 1 s brings 0.3 to 0.8 s and costs no more lookups in the model. What it's worth hangs on whether a lookup that missed finds something a second later; the Stand-in measures that.* The same for all that it fetches: operations, manifests, `ObjectRef`s. That is train 5's common piece for 1:1 chats, *"take it there"* (8199698247, 8199861527), and groups wait for it. A relay that has shown a valid `RelayHello` counts against none of its limits, or a chat would stop.
+   - The anchor hands a bundle to all of the receiver's relays that answer, 2 or 3, and not only to the first. So somebody who takes it and says nothing stops nobody, and the relay with the shortest hold decides the time. For the same reason the anchor's word "brought" (layouts §5.5) is no ack.
    - **Without an anchor just now it waits for one.** It doesn't go itself, however long that takes.
    - **One anchor for each group.** The device picks one of its 2 or 3 anchors for it and changes only when that one goes. Otherwise all of them would get the list of the group's tags.
    - It collects from its own anchors and mailboxes alone (M4 §6.1, `claude/review-collect`). No presence, knock or punch. A test lists every place that opens a link.
@@ -209,9 +231,33 @@ The tags differ, but the bundles of one message come within seconds of each othe
 
 - With 2 000 relays and 250 members, 46 % of a member's places at relays have another device of the group beside them. With fewer relays it's more.
 - **The DHT shows it, too** *(piece S; the drafts before said that it doesn't)*. An anchor looks up many tags of a group within a second or two, message after message, and each lookup asks some 150 nodes. Whoever runs 1 in 100 of the DHT's nodes has 75 to 94 % of a group's tags in one heap after 5 messages, and nearly all after 20. With 1 in 1 000 it's 3 to 16 %. It shows that these tags are a group, and roughly its size: *no member's address, name or account.* The tags are new each day.
-  - *What would close it:* anchors that are known without a lookup. It takes 9 in 10 of all members, readers too (then 2 to 13 %); with half of them it hardly helps. **Not decided** *(orch)*. Two numbers come first: how often anchors change, and the same run with an anchor that remembers for a day where a tag led.
+  - *What would close it:* anchors that are known without a lookup. It takes 9 in 10 of all members, readers too (then 2 to 13 %); with half of them it hardly helps. §1.7 says how it could be done. **An anchor that remembers for a day where a tag led doesn't close it** *(piece S)*: each helper has another anchor, and each of them asks for the first time, so in groups of 30 and more it's all in one heap as before.
 - *It stays better than (a) to (d):* no single party has the list, and it takes watching instead of one look.
 - **Hiding the time is the mixnet's work (M8).** Holding each bundle back by minutes would do it now, and nobody wants to chat like that. This draft leaves it as a stated limit, and question 1 to the owner said it.
+
+### 1.7 Anchors that members know of each other: a sketch
+
+*Asked for by orch (8219585102), so that the layouts have room for it. Nothing to build before it's known how often anchors change.*
+
+**What it's for:** a helper's anchor goes to the receiver's relay straight away, without a lookup. The DHT then sees far less of the group (2 to 13 % of its tags in one heap, §1.6), and a message is 0.5 to 0.7 s faster.
+
+**The trouble is those who only read.** Whoever writes could tell its anchors in each message. A reader would need a chain for that, and a chain costs a key for each device: 498 stamps for each reader, 250 000 in the group, and once more after somebody is removed. So readers don't tell all, but the writers, and these tell all.
+
+1. **`Hello` names the device's anchors,** 1 or 2. Everybody has a session with those who write (§5.3), so each writer hears them all. When one changes, a new `Hello` goes to those who wrote in the last week, at a drawn moment within the hour.
+2. **Once a day one of the writers puts all that it knows into one object** (`GroupAnchors`, sealed as every group object) and tells all by a notice, as for an operation. Who does it is drawn from those who wrote the day before, by the day's hash; if it hasn't come after 2 h, the next one does it.
+3. **A helper names the relay to its own anchor.** If no ack has come in `GROUP_HAND_WAIT`, the anchor looks the tag up as today. An entry that brought no ack isn't used again that day. So a wrong list, by mistake or by a cheat, costs each device some seconds once for each helper, and no signature is needed.
+
+| 250 members, 2 anchors for each device | Price |
+|---|---|
+| Each day | 1 stamp and 52 KB for each device, and 26 MB for the anchors where the object lies |
+| Each change of an anchor | 1 stamp for each member device that wrote in the last week |
+
+*All of that is calculated and nothing is run.*
+
+- **How often anchors change decides it.** The list is half a day old on average. If an anchor stays for 5 days, 9 in 10 entries are right. If it's enough that one of two is, 1.6 days do *(taken as if they change by chance, each for itself)*. Below that it doesn't hide the group, and more than one list a day would be needed.
+- **What members learn:** at which relays each other one is, for more than a day at a time. By the tags they can find that out today, one lookup for each.
+- *A group in which nobody writes for a week has no list,* and is looked up as today.
+- **Room in the layouts:** `Hello`, an object of kind 8, and `BringThere` as a net message of M5b's own (layouts §5.5).
 
 ---
 
@@ -391,7 +437,7 @@ It takes orch's text (`docs/reports/M5b-levels.md` §3 on `orch/ref-sessions` 92
 - An *act against* X: `Remove(X)`, `Mute(X)`, `SetRole(X, member)`. A *promotion* of X: `SetRole(X, admin)`. An operation *gives* if it's an `Add` or a promotion.
 - The *last* ones of some operations: those that none of the others has seen.
 
-An operation waits until all its parents are here. One whose signature doesn't hold is dropped. **One whose key isn't among those that count for it (layouts §4.3) is in the log and has no effect:** for the rules below it isn't there, but what it has seen counts as seen by those after it. *Which keys count for an operation hangs only on promotions and reigns that it has seen, so on what is settled before it.*
+An operation waits until all its parents are here. One whose signature doesn't hold is dropped. **One whose key isn't among those that count for it (layouts §4.3) is in the log and has no effect:** for the rules below it isn't there, but what it has seen counts as seen by those after it. *Which keys count for an operation hangs only on what is settled before it:* on promotions and reigns that it has seen and, for plain members, on `Add`s. **So while levels 1 and 2 are settled, an `Add` of level 3 gives nobody a key** (layouts §4.3).
 
 **1. Reigns.** The first reign starts with `Create`, and its owner is the author of that.
 - An `Accept` is *good* for a reign if its offer (`TransferOwner`) is by the reign's owner, has seen a start of the reign, and names the author of the `Accept`, which has seen the offer. Its key is one that the offer lists, or follows from that. **An offer or `Accept` that has seen a `Devices` revoking its own device has no effect.**
@@ -489,7 +535,7 @@ In (a) and (b) only a `Devices` or `Leave` counts whose key follows from the lis
 - **9 000 honest groups that changed hands 1 to 9 times,** with things done too late by the owner's other device: owner, roles and mutes as they must be. *With the pruning the other way round, 236 of 900 were wrong. The models of all drafts before had it so, and the reference's as well.*
 - **1 140 times** two owners of before slipped in a second offer, dated back, with an operation before it: nothing changed. With offers to oneself: one solution in each of 1 177 histories, and an offer accepted after its withdrawal changed nothing (20 times).
 - Four deliberate mistakes in the new rules are each found by a case.
-- **With keys** (`key_lists.py`, layouts §4.3): 37 cases, 24 743 honest histories, 10 731 with a cheat who signs for others, 20 706 with a thief who has a true key and dates acts back. In 6 019 every set was tried: one solution each.
+- **With keys** (`key_lists.py`, layouts §4.3): 38 cases, 24 743 honest histories, 10 731 with a cheat who signs for others, 20 706 with a thief who has a true key and dates acts back. In 6 019 every set was tried: one solution each.
 - **The order of pruning** in rule 1 was confirmed by the reference (8218274392): 187 774 honest histories with one to nine transfers, none wrong. The other way round, 45 % were wrong at nine.
 - **The reference** built the second draft's §6.3 from the text alone: one state in each of 82 527 histories, and the same as this model but for one point where the text was silent (now 6(g)). It then built the fifth draft's as well: one state in each of 118 046, 5 850 of them with three or more reigns and 5 503 with two accepted offers, and no difference from this model (8205002938). *Not with the time limits of §6.6, which are no rules of the log.*
 - **Beside the reference's older model,** with the second draft: 4 500 histories without transfers and revocations. The two differ in about 1 of 60. With three changes taken back (rule 6(e) "have seen every", 5's *settled*, and a promotion that has itself lost), 4 498 are the same. In the other two an admin's role hangs on a member's `Add`, which is what 6(e) cures as well.
@@ -614,7 +660,7 @@ As M5c §3.1, with the same code (`invitekey.rs`, `door.rs`), as the Stand-in as
 
 - **A `Remove` closes the copy by which that account came,** and every one if there are several. A `Leave` closes nothing. An admin reads the line of M5c §3.4 if others have come by it: "The link that *Ann* shared on *3 January* stops working. Send a new one?"
 - **A public copy** isn't closed by a `Remove` alone. "Does this one keep coming back?" is a bit in the `Remove`, and from then on public copies lead through the door of M5c §3.4: 2 hours, a day, 12 days, 60 days.
-- **It's worked out from the log, so all admins have the same door:** who came are the `Add`s by the link, the words are the standing `Remove`s, and "Open now" is an operation of its own (`OpenDoor`, owner and admins). The times are the operations' `at_ms`. An `Add` by hand lets somebody in again, and doesn't open their old copy.
+- **It's worked out from the log, so all admins have the same door:** who came are the `Add`s by the link, the words are the standing `Remove`s, and "Open now" is an operation of its own (`OpenDoor`, owner and admins). The times are the operations' `at_ms`. **An operation is dated at least 1 ms after the latest one that it has seen** (layouts §4.1): the writer takes the larger of its clock and that *(Stand-in, 8219597625)*. *Otherwise an admin whose clock runs ahead dates a `Remove` some minutes ahead, and an honest `OpenDoor` after it counts for nothing.* So an admin can push the group's clock ahead by `PREKEY_FUTURE_SKEW` (10 min) and no further. An `Add` by hand lets somebody in again, and doesn't open their old copy.
 - **The whole link closes when an admin is demoted, removed or leaves, or a device of an admin is revoked** (question 8). They know the seed and the key secret, could make copies, and could answer in the group's name with a false group. New prekeys don't help (M5a V5). The app offers to share a new one.
 - With *approval required* (HLD's default) an admin sees each request that comes with an open copy, and the door isn't asked.
 
@@ -628,7 +674,7 @@ M5c has "a common group" as a way to reach somebody, and needs to know **that a 
 
 - A member session (§5.1) takes one thing more: **a contact request that names the group** (`group_ref`), as M1a §6 has it otherwise. It opens nothing else: no message, call or key set before V has answered, and all of M5c §3.7 holds.
 - **V's device doesn't take their word for it.** The session is with a device of that account by its manifest, and account and V are both in that group by V's own log. Else the request ends as every claim does.
-- For M5c's door the way is `Way::Group(group_id)`. **Counted are all groups that both are in at that moment,** not only the one that is named, or somebody could name one after another. The request is let in if one of them isn't closed. V reads the named one: "*Tom*, from *Climbing*".
+- For M5c's door the way is `Way::Group(group_id)`. **Counted are all groups that both are in at that moment,** not only the one that is named, or somebody could name one after another. The request is let in if one of them isn't closed. **It takes this way only if V has never written to that account** *(Stand-in)*: whoever V knows already needs no way. V reads the named one: "*Tom*, from *Climbing*".
 - **"This is Tom" works on a member as on a contact.** The account is blocked and told, and its messages in the group are folded in V's app (HLD §5.6). Nobody loses their place in the group by it.
 - *Price:* one word of V's closes every group that V shares with that account, for all who are strangers to V there, until V writes to them or says "Let members write to me again".
 
@@ -640,7 +686,7 @@ M5c has "a common group" as a way to reach somebody, and needs to know **that a 
 - **`hp-group`:** pure, `step(state, input) -> (state, outputs)`: the log, the rules of §6.3, the arcs of §1.5, chains, cut-offs. No clock, network or files.
 - **Main database, migration 10** (layouts §6; 9 is M5c's): groups, operations, members and their devices, own and others' chains (sealed), who has which chain, secrets and door keys (sealed), kept envelopes, cut-offs, who took each reign first. `conversation.kind = 2`; reading, the graph, edits and reactions use the tables of 1:1 chats.
 - **Wire: `docs/spec/M5b-layouts.md`,** with the numbers from orch's table (`docs/wire-numbers.md`): envelope `0x17`, cover kinds 6 and 7, `dtype 0x06`, content types `0x0D`, `0x0E` and `0x28` to `0x2F`, 17 kinds of operations, objects, channel `0x06` between linked members, sync ops, records for a device link, one backup section. Each with golden vectors, a fuzz target and the Python reference.
-- **New constants, none in HLD §17 but the first two, if the owner wants them there:** `GROUPS_MAX` 20, and 50 once it's shown that relays carry it (§3.2), `GROUP_PAIRWISE_MAX` 24 (back at 16), `GROUP_PARTS` 24 or 8, `GROUP_HAND_WAIT` 4.5 s, `GROUP_SHARE_WAIT` 1 s, `GROUP_SERVED_WAIT` 15 s, `GROUP_LOOK_AGAIN` 5 s and 3 times (1 s once a lookup's price is measured), `GROUP_HELP_COPIES` 48, `GROUP_HELP_RATE` open, `GROUP_ARC_FOR` 5 min, `GROUP_SETUP_WAIT` 10 min, `GROUP_SETUPS_DAY` 30, `GROUP_RATE` 60 in 10 min and 1 000 a day, `GROUP_BLIND` 10 in 10 min, `GROUP_KEEP` 30 days and 16 MiB, `GROUP_DOORS` 3 and 90 days, `GROUP_OFFER_FOR` 5 days and `GROUP_OFFER_BACK` 7 days, `GROUP_PARTS_MAX` 8, `GROUP_SKIP_MAX` 1 000, `GROUP_OP_MAX` 40 KB, `GROUP_OBJECT_HOLD` 3 days, `ANCHOR_CLIENT_TAGS_MAX` 128 (was 64).
+- **New constants, none in HLD §17 but the first two, if the owner wants them there:** `GROUPS_MAX` 20, and 50 once it's shown that relays carry it (§3.2), `GROUP_PAIRWISE_MAX` 24 (back at 16), `GROUP_PARTS` 24 or 8, `GROUP_HAND_WAIT` 4.5 s, `GROUP_SHARE_WAIT` 1 s, `GROUP_SERVED_WAIT` 15 s, `GROUP_LOOK_AGAIN` 1, 5 and 15 s, `GROUP_ARC_DEVICES` 24, `GROUP_HELP_COPIES` 48 (or 96, §1.5), `GROUP_HELP_RATE` 96 a minute and 8 more for each message in it, `GROUP_ARC_FOR` 5 min, `GROUP_SETUP_WAIT` 10 min, `GROUP_SETUPS_DAY` 30, `GROUP_RATE` 60 in 10 min and 1 000 a day, `GROUP_BLIND` 10 in 10 min, `GROUP_KEEP` 30 days and 16 MiB, `GROUP_DOORS` 3 and 90 days, `GROUP_OFFER_FOR` 5 days and `GROUP_OFFER_BACK` 7 days, `GROUP_PARTS_MAX` 8, `GROUP_SKIP_MAX` 1 000, `GROUP_OP_MAX` 40 KB, `GROUP_OBJECT_HOLD` 3 days, `ANCHOR_CLIENT_TAGS_MAX` 128 (was 64).
 - **Crypto:** no new primitive and none left out. Every setup is the one of 1:1 chats, with HQC.
 
 **Ways to save time that were left out, because they lower security**
@@ -657,10 +703,10 @@ All with 2 devices for each member, except where it says 250 members with 1 to 3
 | # | Test | Goal |
 |---|---|---|
 | **Delivery** | | |
-| G1 | 5, 30 and 250 members in `hp-sim` with anchors, a third on, by way of the own anchor, both holds in it, 2 and 4 contacts for each member | with 4 contacts and 1 in 10 wrongly believed to be on: in the median run 95 % of those who are on have a message within 1 / 4 / 5 s ⚑ at the S24's rates and 1 / 5 / 8 s ⚑ at the slow end of 2018. With 2 contacts: 3 / 5 / 8 s ⚑ and 4 / 7 / 12 s ⚑. **And after an hour without a message:** the report gives the times |
+| G1 | 5, 30 and 250 members in `hp-sim` with anchors, a third on, by way of the own anchor, both holds in it, 2 and 4 contacts for each member | anybody who is on writes, 1 in 10 wrongly believed to be on. In the median run 95 % of those who are on have a message, with 4 contacts, within 1 / 4 / **7 s** at the S24's rates and 1 / 5 / **10 s** at the slow end of 2018; with 2 contacts 3 / 5 / **10 s** and 4 / 7 / **15 s**. *The numbers for 250 are drawn anew (orch, 8219585102; the Stand-in agrees). Before they were 5 / 8 and 8 / 12 s, from runs in which the member with the most contacts wrote (§1.2). **These stay as what we want to reach:** a look after 1 s and known anchors come close (§1.7).* **And after an hour without a message:** the report gives the times |
 | G2 | The same; a tap at every relay, mailbox and DHT node | by the tags alone none can tie two to one group, and no tag has more announcers than an ordinary one. *By the time:* the report says how many pairs stand out after a day, with 5, 20 and 200 messages (§1.6) |
 | G3 | A fifth of the members take arcs and serve nobody. One contact of the writer takes every arc and serves nobody, 250 members | nobody lacks a message for more than 6 h ⚑ after coming on. In the second case 95 % have it within 30 s ⚑ |
-| G3b | A member sends somebody's message to all, each time with nearly the whole ring, and does it for every message of a lively group | with both caps nobody makes more than 48 stamps for one message that isn't theirs, and honest groups lose nothing by the caps |
+| G3b | A member sends somebody's message to all, each time with nearly the whole ring, and does it for every message of a lively group | with both caps nobody makes more than `GROUP_HELP_COPIES` stamps for one message that isn't theirs, nor more than `GROUP_HELP_RATE` in a minute, and honest groups lose nothing by the caps, at 5, 20 and 60 messages a minute. Every second message attacked: the others come within 22 s at the slow end of 2018 |
 | G4 | A day with 249 strangers, one of whom announces a relay of theirs under everybody's tags, and writes operations and manifests that name it: no address of the user's reaches one of them; a list of every place that opens a link | none |
 | G5 | One member writes 10 000 messages in an hour | the 1:1 messages in the others' mailboxes are all there |
 | **The log** | | |
@@ -696,7 +742,7 @@ M5b-2 has HLD §16's tests of group links beside these, and:
 
 ## 12. Building it, by several helpers at once
 
-**The owner leaves the approval to orch and the Stand-in (2026-12-30),** and lets orch say whether its yes alone is enough while the Stand-in is away. **Orch: for round 1, yes** (8205272847), since it's new files and a new crate that nothing calls. Nothing goes to `main` and rounds 2 and later don't begin before the Stand-in has said yes, too. Until then piece 1 leaves out §9's rows. *What waited for the key rule* (`SetRole`, `TransferOwner`, `S`, and in piece 2 the function that says whose key it is) begins once the reference has tried this draft.
+**The owner left the approval to orch and the Stand-in (2026-12-30), and both have said yes** (8205259894, 8219585102; 8219597625). All rounds may be built, in this order. **What still waits:** the last part of piece 2 (5(f), 6(c), the lists), for the reference's word on three sentences of layouts §4.3, marked there; whatever raises `SYNC_VERSION`, `DEVLINK_VERSION` or the backup's version, for M5c's piece 2, which goes first; and `main`, for train 5. Piece 1 has `S` (2712cc09) and takes up §9's rows now.
 
 | | Piece | Where | Needs first | Reviewed by |
 |---|---|---|---|---|
@@ -720,8 +766,8 @@ M5b-2 has HLD §16's tests of group links beside these, and:
 
 | Round | At once | Helpers |
 |---|---|---|
-| 1, now | S, R, 1, 2, 3 | 4, and orch's implementor |
-| 2 | 4, 5, 6, 7 | 4 |
+| 1, nearly through | S, R, 1, 2, 3 | 4, and orch's implementor |
+| 2, now | 4, 5, 6, 7 | 4 |
 | 3 | 8 | 2: one for the engine, one for `hp-api` and `hp-cli` |
 | 4 | 9, 10, 11, 12 | 4 |
 | 5 | 13 | 1 |
@@ -731,6 +777,29 @@ M5b-2 has HLD §16's tests of group links beside these, and:
 - **Piece 8 comes before 9 on purpose:** most groups are small, and it uses what M5a has built. After it, groups of up to 12 people work, and can be tried by people.
 - **What can hold it up:** "take it there" of train 5 (pieces 7 and 8), and M5c's piece 2, whose store and versions come first (5 and 10). If M5c is late, M5b takes the lower numbers and M5c moves up.
 - Every piece brings its own tests from §11 and says what it didn't run. `tools/privacy-check.py` runs before each push.
+
+### 12.1 Who builds what, and who is in `engine.rs`
+
+*Asked for by orch (8219626856): `engine.rs` is where everything meets, and most clashes of three trains were there.*
+
+| Piece | Who | Works in | Begins |
+|---|---|---|---|
+| 1, the rest: §9's rows (`S` is there) | wire helper | `hp-wire` `group*.rs` | now |
+| 2, the rest: 5(f), 6(c), lists | log helper | `hp-group` `log/` | with the reference's word |
+| 3, the caps, its two holes | passing-on helper | `hp-group` `pass/` | now |
+| S, again with both caps | simulator helper | `hp-sim` | now |
+| 4, chains | passing-on helper, after 3 | `hp-group` `chain/` | after 3 |
+| 5, the store | log helper, after 2 | `hp-store`, a new file | after 2. Its migration is written as 10 and joined after M5c's 9 |
+| 6, sessions with members | wire helper, after 1 | `hp-session`, `hp-identity`, new files | after 1. It raises no version; what needs one is piece 10 |
+| 7, the way | announcing helper or lead | `hp-net` `node/`, `hp-route` | once train 5's join is green |
+| 8 to 13 | as §12 says, named when round 2 is through | `engine/group/` | after 5, 6 and 7 |
+
+**The rules for `engine.rs`**
+1. **One at a time, for the whole project and not only for groups.** Whoever has it says so on issue #1, and whoever is done names the commit. The next one starts from that commit.
+2. **Until train 5 is on `main` it's the lead's,** with the join and the cures that still go into it.
+3. **No piece of round 2 touches it.** What 5, 6 and 7 need from the engine is a function, a command or an event that a test calls until piece 8.
+4. **In groups piece 8 goes first and alone.** It puts in all hooks that 9 to 11 need as calls into `engine/group/`, empty ones where there's nothing yet. So these three can work beside each other without touching the file.
+5. **In between are M5c's pieces that need it** (the Stand-in's 4, with faults 8 and 15, and piece 6 of the first contact helper). *They're ready sooner than piece 8, so they go before it.*
 
 ---
 
@@ -778,6 +847,10 @@ M5b-2 has HLD §16's tests of group links beside these, and:
 
 *Answered in 8218274392, 8218446351 and 8219490082:* the order of pruning, §4.3 with its six sentences, a demotion with keys in 5(f), and what "the first" means, all in.
 
-**Open:** our two sentences in §4.3 (marked *added* in rule 1, last row, and in rule 4) in the reference's model, which lets the stolen phone's act through as it stands; its vectors with the new hash; `GROUP_HELP_RATE`; how often anchors change, and a run with an anchor that remembers (§1.6); G1 and G3 once more with this draft's §1.5.
+*Answered in 8219585102 and 8219626856:* the targets, both caps, change 3, the look after 1 s; rounds 2 and later; the Stand-in's two sentences, with a limit on the first.
 
-**For the Stand-in:** is §9.3 what the blocking design needs from groups? The price is in its last line.
+**Two holes in §1.5 that piece 3 found, being measured:** a device that takes an arc by way of relays and does nothing is only acked, so without contacts 5 % go without until §5.5 finds it, and a phone that the system stops right after its ack does the same. *If that takes more than 10 min in the median, the ack has to say more (orch).* And where only 10 devices write, they carry everything, since the readers have sessions with them alone. *Being tried: each device keeps sessions with 8 members drawn at random, too, set up at leisure (orch).*
+
+**Open:** three sentences in §4.3 (marked in rule 1, two at the last row, and in rule 4) in the reference's model, which lets the stolen phone's act through as it stands; its vectors with the new hash; 48 or 96 copies; how often anchors change (one line in the log of the friend test).
+
+**For the Stand-in:** §9.3 is as you said. The 200 lookups, with a second try after 1 and 10 s, decide what the look after 1 s is worth.
