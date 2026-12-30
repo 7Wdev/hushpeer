@@ -11,6 +11,7 @@ use hp_crypto::test_rng::TestRng;
 use hp_node::api::{Command, ConvId, Event};
 use hp_node::power::{Clock, SimulatedPower, SystemClock};
 use hp_node::{start, CommandSender, Config, EventReceiver, InternetConfig, Platform, SimCpu};
+use hp_netsim::dht::{DhtTiming, OpTime};
 use hp_netsim::{Access, Filtering, HostId, Mapping, NatCfg, PathModel, SimDht, SimDhtStore, SimNetFactory, SimNode, World};
 use hp_platform::{DefaultLanInterfaces, InMemoryVault, NoAuth};
 use hp_identity::backup::RecoveryKeys;
@@ -284,9 +285,16 @@ fn invite_and_chat_over_the_simulated_internet() {
 /// anchor of B; M4 latency pass, stand-in 2026-12-03, provisional for orch: before the pass, A
 /// never noticed the first contact's link going down, so it never re-dialed B and the directory
 /// was its only way).
-fn offline_delivery(seek: bool, tag: &str) {
+///
+/// `dht`: the DHT's times once A sends; before, the answers come at once. Returns how long it took from
+/// sending until A knew B's anchor (`seek`).
+fn offline_delivery(seek: bool, tag: &str, dht: Option<DhtTiming>) -> Option<Duration> {
     let world = World::new();
     let store = SimDhtStore::new(&world);
+    if let Some(t) = dht {
+        store.timed(t);
+        store.at_once(true);
+    }
     let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 200), None);
     let ha = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 11));
     let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 12));
@@ -318,26 +326,42 @@ fn offline_delivery(seek: bool, tag: &str) {
         a = App::reopen(sa);
         a.wait(60, "A's account after the restart", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
     }
+    store.at_once(false);
+    let sent = Instant::now();
     a.tx.send(Command::SendText { conv: ca, text: "while you were away".into(), reply_to: None, preview: None });
-    if seek {
+    let found = seek.then(|| {
         a.wait(90, "A found B's anchor in the tag directory", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("TagPeers { found: 1") || stage.starts_with("TagPeers { found: 2")).then_some(()));
-    }
+        sent.elapsed()
+    });
+    eprintln!("[{tag}] A knew B's anchor {found:?} after it sent");
     std::thread::sleep(Duration::from_secs(8));
     let mut b = App::reopen(saved);
     let t = Instant::now();
     b.wait(150, "the held message", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == "while you were away").then_some(()));
     eprintln!("[{tag}] the held message reached B {:?} after it came back", t.elapsed());
     b.keep = false;
+    found
 }
 
 #[test]
 fn an_anchor_holds_a_message_for_an_offline_client() {
-    offline_delivery(false, "direct");
+    offline_delivery(false, "direct", None);
 }
 
 #[test]
 fn a_sender_finds_the_anchor_through_the_tag_directory() {
-    offline_delivery(true, "seek");
+    offline_delivery(true, "seek", None);
+}
+
+/// As above on a DHT whose lookups end late (always as late as 5 % of the real ones do). The anchor is dialed at
+/// the lookup's first answer: within 5 s of sending, of which up to 2 s are the engine's round of questions. Until
+/// 2026-12-30 it was dialed only when both lookups had ended, here 18.5 s later at the earliest.
+#[test]
+fn a_sender_dials_the_anchor_at_the_first_answer() {
+    let end = |ms| OpTime { median_ms: ms, p95_ms: ms, tail_pct: 0.0, tail_ms: 0.0 };
+    let slow = DhtTiming { end_found: end(DhtTiming::REAL.end_found.p95_ms), end_empty: end(DhtTiming::REAL.end_empty.p95_ms), miss_pct: 0.0, ..DhtTiming::REAL };
+    let took = offline_delivery(true, "seekslow", Some(slow)).expect("sought");
+    assert!(took <= Duration::from_secs(5), "after {took:?}");
 }
 
 /// Three engines: a relay R, and A and B behind port-restricted NATs, all started with accounts.
@@ -1382,16 +1406,34 @@ fn held_backup(s: &mut Store, keys: &RecoveryKeys, week: u32, now_ms: u64) -> Op
 /// it searches it links no device.
 #[test]
 fn a_restored_device_is_given_the_backup_by_a_mailbox() {
+    backup_from_a_mailbox("mb", None);
+}
+
+/// As above, with the real DHT's times for A2. It asks for 56 infohashes (14 weeks, two tags each, two
+/// infohashes each) and one of them names R: R is dialed when it is found, not when all 56 are through (217 s at the
+/// median, one after another, as until 2026-12-30).
+#[test]
+fn a_restored_device_has_the_backup_soon_on_a_real_dht() {
+    let took = backup_from_a_mailbox("mbr", Some(DhtTiming::REAL));
+    assert!(took <= Duration::from_secs(30), "the backup after {took:?}");
+}
+
+/// `dht`: the DHT's times once A2 starts; the setup has its answers at once. Returns how long A2 took.
+fn backup_from_a_mailbox(tag: &str, dht: Option<DhtTiming>) -> Duration {
     let world = World::new();
     let store = SimDhtStore::new(&world);
+    if let Some(t) = dht {
+        store.timed(t);
+        store.at_once(true);
+    }
     let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 220), None);
     let nat = |last: u8| behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, last));
     let (ha, hx, ha2) = (nat(61), nat(62), nat(63));
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _g = rt.enter();
-    let mut r = App::start("mb-r", &world, &store, hr, true, 9);
-    let mut a = App::start("mb-a", &world, &store, ha, false, 1);
-    let mut x = App::start("mb-x", &world, &store, hx, false, 2);
+    let mut r = App::start(&format!("{tag}-r"), &world, &store, hr, true, 9);
+    let mut a = App::start(&format!("{tag}-a"), &world, &store, ha, false, 1);
+    let mut x = App::start(&format!("{tag}-x"), &world, &store, hx, false, 2);
     for (n, name) in [(&mut r, "R"), (&mut a, "A"), (&mut x, "X")] {
         n.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
         n.tx.send(Command::CreateAccount { display_name: name.into() });
@@ -1432,13 +1474,18 @@ fn a_restored_device_is_given_the_backup_by_a_mailbox() {
     let _ = std::fs::remove_dir_all(&saved.dir);
     drop(saved);
 
-    let mut a2 = App::start("mb-a2", &world, &store, ha2, false, 4);
+    store.at_once(false);
+    // R is the one relay here, so it would be A2's anchor and be asked as such: with `dht`, A2 has none and
+    // finds R by the tag alone, as in a world with many relays
+    let start = if dht.is_some() { App::start_unanchored } else { |n: &str, w: &World, s: &SimDhtStore, h, seed| App::start(n, w, s, h, false, seed) };
+    let mut a2 = start(&format!("{tag}-a2"), &world, &store, ha2, 4);
     a2.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
     let t = Instant::now();
     a2.tx.send(Command::RestoreAccount { words, display_name: "A".into() });
     a2.wait(60, "account restored", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
-    let got = a2.wait(180, "the backup from the mailbox", |e| if let Event::RestoreApplied { contacts, left_out, newer } = e { Some((*contacts, *left_out, *newer)) } else { None });
-    eprintln!("[backup] {pieces} pieces from the mailbox, restored after {:?}", t.elapsed());
+    let got = a2.wait(400, "the backup from the mailbox", |e| if let Event::RestoreApplied { contacts, left_out, newer } = e { Some((*contacts, *left_out, *newer)) } else { None });
+    let took = t.elapsed();
+    eprintln!("[backup] {pieces} pieces from the mailbox, restored after {took:?}");
     assert_eq!(got, (1, 0, false));
     let blocked = a2.wait(10, "the block", |e| if let Event::BackupRestored { blocked } = e { Some(*blocked) } else { None });
     assert_eq!(blocked, 1);
@@ -1450,6 +1497,7 @@ fn a_restored_device_is_given_the_backup_by_a_mailbox() {
     assert_eq!((contacts, receipts), (r_id.to_vec(), vec![0]));
     a2.tx.send(Command::LinkDevice);
     a2.wait(10, "no link while it searches", |e| matches!(e, Event::Error { kind: hp_node::api::ErrorKind::Restoring, .. }).then_some(()));
+    took
 }
 
 /// HLD §16 M5 / M5a §9.2 **M6**: A has 3 mailboxes and posts its backup; every anchor restarts

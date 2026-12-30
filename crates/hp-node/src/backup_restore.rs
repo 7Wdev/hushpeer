@@ -210,13 +210,16 @@ impl Search {
     }
 
     /// The tags whose holders are sought: every week's version 1 copy and piece 0. When the week
-    /// turns during the search the new one's come in: another own device's retag moves the blob.
+    /// turns during the search the new one's come in: another own device's retag moves the blob. The
+    /// newest week comes first, and in it the blob: most accounts were in use until the restore.
     pub fn tags(&mut self, keys: &RecoveryKeys, now: u64) -> Vec<Tag> {
         if week_of(now) == self.week.saturating_add(1) {
             self.week = week_of(now);
             self.look_in(keys, self.week);
         }
-        self.v1.keys().chain(self.v2.keys()).copied().collect()
+        let mut v: Vec<(std::cmp::Reverse<u32>, bool, Tag)> = self.v2.iter().map(|(t, w)| (std::cmp::Reverse(*w), false, *t)).chain(self.v1.iter().map(|(t, w)| (std::cmp::Reverse(*w), true, *t))).collect();
+        v.sort_unstable();
+        v.into_iter().map(|(_, _, t)| t).collect()
     }
 
     /// The first pieces' among them.
