@@ -8,10 +8,10 @@
 //! Python ones; the rules and the shape of each run are the same. Seeds are few in a debug build;
 //! `HP_SYNC_FUZZ_SEEDS` raises the count.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hp_identity::syncsm::{Item, SyncDevice, Val};
-use hp_wire::sync::DIGEST_KINDS;
+use hp_wire::sync::{OpId, DIGEST_KINDS};
 
 type Dev = [u8; 16];
 
@@ -88,6 +88,8 @@ fn run(seed: u64, steps: usize, o: &Opts) -> Vec<String> {
         }
     };
 
+    // the newest Block that the user made of each account
+    let mut newest: BTreeMap<Vec<u8>, OpId> = BTreeMap::new();
     for _ in 0..steps {
         now += r.pick(o.gaps);
         let di = r.below(3);
@@ -100,7 +102,11 @@ fn run(seed: u64, steps: usize, o: &Opts) -> Vec<String> {
             1 if !have && !d.blocked(&a) => drop(d.make(1, &a, v, now).unwrap()),
             3 if have => drop(d.make(3, &a, v, now).unwrap()),
             4 if have => drop(d.make(4, &a, v, now).unwrap()),
-            5 if !d.blocked(&a) => drop(d.make(5, &a, v, now).unwrap()),
+            5 if !d.blocked(&a) => {
+                let id = d.make(5, &a, v, now).unwrap().id;
+                let e = newest.entry(a.clone()).or_insert(id);
+                *e = (*e).max(id);
+            }
             6 if d.blocked(&a) => {
                 drop(d.unblock(&a, now).unwrap());
             }
@@ -182,6 +188,21 @@ fn run(seed: u64, steps: usize, o: &Opts) -> Vec<String> {
     let contacts: BTreeSet<Vec<bool>> = ds.iter().map(|d| acc().iter().map(|a| d.lww.contains_key(&(1, a.clone()))).collect()).collect();
     if contacts.len() > 1 {
         bad.push("contacts differ".to_string());
+    }
+    for d in &ds {
+        for a in acc() {
+            // a contact is who has a row and isn't blocked: equal digests are equal contacts
+            let row = d.lww.get(&(1, a.clone()));
+            if d.contacts.contains(&a) != (row.is_some() && !d.blocked(&a)) {
+                bad.push("a contact without its row, or a row without its contact".to_string());
+            }
+            // and the user added them after the last block, also once that is undone
+            if let (true, Some(row), Some(b)) = (d.contacts.contains(&a), row, newest.get(&a))
+                && row.id < *b
+            {
+                bad.push("a contact from before a block".to_string());
+            }
+        }
     }
     bad
 }
