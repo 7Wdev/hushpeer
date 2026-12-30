@@ -76,7 +76,7 @@ RULES = {r.name: r for r in (
     Rule("R12C", rule2=True, came_after="counter"),
     Rule("OLD_HA_C", now="max", clamp=False, ha=True, cb=True, came_after="counter"),
     Rule("RVC", vc=True),
-    Rule("RIDC", open_by="id", came_after="counter"),
+    Rule("RIDC", open_by="id", came_after="counter_any"),
     Rule("RVC2", vc=True, concurrent="both"),
 )}
 

@@ -252,6 +252,8 @@ def answer(ops, now, cfg=TEXT, knew=None):
             after = c is not None and (c >= tj if cfg.came_tie == "ge" else c > tj)
             if cfg.came_after == "counter" and c is not None and not after:
                 after = cid[0] >= wjid[0]
+            if cfg.came_after == "counter_any" and c is not None and not after:
+                after = max(i[0] for ct, k, i in came_ids[acc] if k[0] == "public" and ct <= t) >= wjid[0]
             times = DOOR_FACTOR if after else 1
             if knew is not None and c is not None:
                 cid_ = max(i for ct, k, i in came_ids[acc] if k[0] == "public" and ct == c)
