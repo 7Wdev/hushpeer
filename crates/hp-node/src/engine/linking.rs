@@ -1145,6 +1145,39 @@ mod lan_hold_tests {
         assert!(changes(&mut e.eng, &a, e.now), "both are over");
     }
 
+    /// M5a V9, §2.9: a new device that isn't on the LAN says hello with the code.
+    #[test]
+    #[ignore = "an open fault: docs/reports/spec-audit.md, 4"]
+    fn the_old_device_takes_a_hello_on_the_lan_only() {
+        let rt = runtime();
+        for kind in [hp_link::LinkKind::Lan, hp_link::LinkKind::Internet, hp_link::LinkKind::PeerRelay] {
+            let mut e = e_at(Stage::Code, &rt, NEVER);
+            let mut text = None;
+            while let Ok(ev) = e.rx.try_recv() {
+                if let Event::LinkCode { code } = ev {
+                    text = Some(code.with_secret(|t| t.to_string()));
+                }
+            }
+            let dir = std::env::temp_dir().join(format!("hp-node-hello-n-{}", std::process::id()));
+            let mut rng = hp_crypto::test_rng::TestRng::seeded(77);
+            let (mut n, outs) = crate::devlink::NLink::with_txn(&dir, &text.expect("a code"), e.now, HISTORY_TXN_RECORDS);
+            drop(outs);
+            // a changed client takes any link for one of the LAN's; the code names E's node key
+            let mut hello = Vec::new();
+            for o in n.on_link_up(501, &[0xE0; 32], true, true, e.now, &mut rng) {
+                if let DlOut::Frame { body, .. } = o {
+                    hello.push(body);
+                }
+            }
+            e.eng.input(EngineInput::Link(LinkEvent::Up { id: 900, peer: [0x55; 32], link_secret: [3; 32], rtt_ms: 40, metered: false, kind, dialed: false, whose: Vec::new() }));
+            for b in &hello {
+                e.eng.input(EngineInput::Link(LinkEvent::Frame { id: 900, plain: Frame::Control(b.clone()).encode(FrameSize::M).unwrap().into_boxed_slice().try_into().unwrap() }));
+            }
+            assert!(!hello.is_empty(), "control");
+            assert_eq!(e.eng.linking.e.in_session(), kind == hp_link::LinkKind::Lan, "{kind:?}: whether the old device answers");
+        }
+    }
+
     /// The stand-in, 8116574800: what comes on the link of a copy waits while the storage is blocked,
     /// whatever a stranger sends meanwhile, and the copy ends as it would have. So does what comes to
     /// a device that is being linked. A frame of any other link is not kept.

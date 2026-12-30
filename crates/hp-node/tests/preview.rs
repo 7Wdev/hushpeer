@@ -125,3 +125,21 @@ fn real_https_fetch() {
     eprintln!("example.com: {r:?}");
     assert!(r.is_ok_and(|(t, _)| t.contains("Example Domain")));
 }
+
+/// A page whose chunk size wraps round.
+#[test]
+#[ignore = "an open fault: docs/reports/spec-audit.md, 3"]
+fn a_made_up_chunk_size_is_no_panic() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            let mut c = c;
+            let mut b = [0u8; 4096];
+            let _ = c.read(&mut b);
+            let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n<title>x</title>\r\n0\r\n\r\n");
+        }
+    });
+    let r = std::panic::catch_unwind(|| fetch_blocking("https://pub.test/x", &net(port)));
+    assert!(r.is_ok(), "the preview's reader panicked");
+}
