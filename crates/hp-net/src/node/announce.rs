@@ -8,9 +8,12 @@
 //!   tags. While a repeat is due too, one in [`REPEAT_EVERY`] is one all the same: a client that
 //!   changes its tags all the time could otherwise keep the others' from being announced again, until
 //!   the DHT forgets them.
-//! - **The repeats of a round are spread over [`SPREAD`].** Nobody waits for them, and each writes to
-//!   some 150 addresses, for each of which a home router keeps an entry for a while
-//!   (`docs/spikes/dht-load.md`).
+//! - **The repeats of a round start one each [`REPEAT_GAP`],** a large round's in [`SPREAD_MAX`] all the
+//!   same. Nobody waits for them, and each writes to some 150 addresses, for each of which a home router
+//!   keeps an entry for a while (`docs/spikes/dht-load.md`).
+//! - **Those announced longest ago go first,** so that none waits much longer than `RELAY_ANNOUNCE`: the
+//!   DHT forgets an address after some 30 min. Those of the same [`MIXED`] go by infohash, or each round
+//!   would tell anew which tags came together, and so are one client's.
 //! - **A round begins once the one before is through.** What is new later isn't part of it, so nobody
 //!   can put the next round off with it.
 //! - What is given up before its turn isn't announced.
@@ -23,10 +26,13 @@ use std::sync::{Mutex, MutexGuard};
 pub(super) const AT_ONCE: usize = 16;
 /// While new ones and repeats wait, every so many of those that start is a repeat.
 const REPEAT_EVERY: u8 = 4;
-/// A round's repeats start one by one over this time, less than `RELAY_ANNOUNCE`; so many of them at
-/// once at its beginning, so that a small round needs no spreading.
-const SPREAD: Duration = Duration::from_secs(15 * 60);
+/// From one repeat's start to the next one's, and how long a round's may take in all, less than
+/// `RELAY_ANNOUNCE`; so many start at once at its beginning.
+const REPEAT_GAP: Duration = Duration::from_secs(2);
+const SPREAD_MAX: Duration = Duration::from_secs(15 * 60);
 const SPREAD_FIRST: usize = 4;
+/// Repeats whose last announcements lie in the same stretch of this length are mixed.
+const MIXED: Duration = Duration::from_secs(3 * 60);
 /// Longer than any announcement took (15.7 s): one that never ends would keep its place, and the next
 /// round from beginning.
 const GIVEN_UP: Duration = Duration::from_secs(60);
@@ -45,6 +51,8 @@ struct Queue {
     /// All that this round has not announced yet: the repeats, and what was new when it began.
     round: BTreeSet<Ih>,
     under_way: Vec<Ih>,
+    /// When each was announced last (`now_ms`).
+    last: BTreeMap<Ih, u64>,
     /// The tasks that announce, `AT_ONCE` at most.
     tasks: usize,
     /// How many new ones started since the last repeat, while one was due.
@@ -56,8 +64,9 @@ struct Queue {
 impl Queue {
     /// How many repeats may start now.
     fn due(&self) -> usize {
-        let passed = now_ms().saturating_sub(self.began_ms).min(SPREAD.as_millis() as u64) as usize;
-        let by_now = SPREAD_FIRST + self.began_with * passed / SPREAD.as_millis() as usize;
+        let spread = (REPEAT_GAP.as_millis() as usize * self.began_with).clamp(1, SPREAD_MAX.as_millis() as usize);
+        let passed = (now_ms().saturating_sub(self.began_ms) as usize).min(spread);
+        let by_now = SPREAD_FIRST + self.began_with * passed / spread;
         self.repeats.len().saturating_sub(self.began_with.saturating_sub(by_now))
     }
 
@@ -81,6 +90,7 @@ impl Queue {
         self.since_repeat = if repeat || !due { 0 } else { self.since_repeat + 1 };
         let ih = if repeat { self.repeats.pop_front() } else { self.next_new() }?;
         self.under_way.push(ih);
+        self.last.insert(ih, now_ms());
         Some(ih)
     }
 }
@@ -110,6 +120,7 @@ impl Announcer {
         let mut q = lock(&self.0);
         q.repeats.retain(&f);
         q.round.retain(&f);
+        q.last.retain(|ih, _| f(ih));
         q.new.iter_mut().for_each(|(_, v)| v.retain(&f));
         q.new.retain(|(_, v)| !v.is_empty());
     }
@@ -130,7 +141,10 @@ impl Announcer {
         let mut q = lock(&self.0);
         let anyway: BTreeSet<Ih> = q.new.iter().flat_map(|(_, v)| v).chain(&q.under_way).copied().collect();
         q.round = all.collect();
-        q.repeats = q.round.difference(&anyway).copied().collect();
+        let mut repeats: Vec<Ih> = q.round.difference(&anyway).copied().collect();
+        // stable: by infohash within a stretch
+        repeats.sort_by_key(|ih| q.last.get(ih).map_or(0, |at| at / MIXED.as_millis() as u64));
+        q.repeats = repeats.into();
         (q.began_ms, q.began_with) = (now_ms(), q.repeats.len());
     }
 

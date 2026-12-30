@@ -1,5 +1,6 @@
 use super::super::register_again_tests::{actor, Keep};
 use super::super::*;
+use super::MIXED;
 use std::sync::Mutex;
 use tokio::time::Instant;
 
@@ -243,4 +244,56 @@ async fn one_that_never_ends_holds_nothing_up() {
     let round = Instant::now();
     run(&mut a, 16 * 60).await;
     assert!(dht.all_found(&v, round).is_some());
+}
+
+/// The longest time between two announcements of one of `tags`, the time since the last included.
+fn longest_gap(dht: &Slow, tags: &[[u8; 8]]) -> Duration {
+    let s = dht.seen.lock().unwrap();
+    let mut longest = Duration::ZERO;
+    for ih in tags.iter().map(tagdir::tag_infohash) {
+        let at: Vec<Instant> = s.done.iter().filter(|(x, _)| *x == ih).map(|(_, at)| *at).chain([Instant::now()]).collect();
+        longest = at.windows(2).map(|w| w[1] - w[0]).chain([longest]).max().unwrap();
+    }
+    longest
+}
+
+/// The DHT forgets an address after some 30 min. Tags that come right after a round began are announced
+/// again soon after the next one began, at an anchor with few tags and at a full one (orch, issue #1,
+/// 8217466412).
+#[tokio::test(start_paused = true)]
+async fn nobody_waits_much_longer_than_a_round_to_be_announced_again() {
+    for others in [0, 64, 1_936] {
+        let (mut a, dht, _keep) = anchor(3);
+        let many = serve(&mut a, others.max(1));
+        run(&mut a, RELAY_ANNOUNCE.as_secs() + 5).await;
+        let new = tags(2, 64);
+        register(&mut a, 2, &new);
+        run(&mut a, 3 * 3600).await;
+        let (new, many) = (longest_gap(&dht, &new), longest_gap(&dht, &many));
+        eprintln!("{others} tags and 64 new ones: announced again after {new:?} at the latest, the others after {many:?}");
+        assert!(new <= Duration::from_secs(25 * 60), "{new:?}");
+        // once, after 2 000 came at the same moment: they are through in 6 min, and the next round takes 15
+        assert!(many < Duration::from_secs(30 * 60), "{many:?}");
+    }
+}
+
+/// Clients that come after one another aren't told apart by the order of the next round.
+#[tokio::test(start_paused = true)]
+async fn a_round_mixes_the_clients() {
+    let (mut a, dht, _keep) = anchor(3);
+    // a stretch of `MIXED` begins
+    let ms = MIXED.as_millis() as u64;
+    tokio::time::sleep(Duration::from_millis(ms - now_ms() % ms)).await;
+    let (one, two) = (tags(1, 64), tags(2, 64));
+    register(&mut a, 1, &one);
+    run(&mut a, 60).await;
+    register(&mut a, 2, &two);
+    run(&mut a, 60).await;
+    let first = dht.seen.lock().unwrap().done.len();
+    assert_eq!(first, 128);
+    run(&mut a, 1500).await;
+    let ones: BTreeSet<[u8; 20]> = one.iter().map(tagdir::tag_infohash).collect();
+    let n = dht.seen.lock().unwrap().done[first..first + 64].iter().filter(|(ih, _)| ones.contains(ih)).count();
+    eprintln!("of the first 64 repeats {n} are the first client's");
+    assert!((16..=48).contains(&n), "{n}");
 }
