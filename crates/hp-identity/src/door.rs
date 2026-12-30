@@ -11,9 +11,11 @@
 //! **A clock may be wrong,** so the time in an op isn't all that counts (orch and the reference, 8231174653):
 //! 1. A time that lies ahead of this device's clock counts as now, until the clock gets there.
 //! 2. "Open now" ends exactly the words whose op id is below its own, whatever the times are.
-//! 3. An account came after an earlier word if one of its ways in, at or before the time of its own
-//!    word, has a time at or after that word's, **or a counter that isn't below that word's**: whoever
-//!    had heard of the word writes a higher one.
+//! 3. An account came after an earlier word if one of its ways in has a time at or after that word's,
+//!    **or a counter that isn't below that word's**: whoever had heard of the word writes a higher one.
+//! 4. While a word about an account stands, **every way in that is known of it counts, whenever that was**
+//!    (orch, 8237161753). By a device that is ahead he came "tomorrow", and one that hadn't heard of the
+//!    word may have let him in after it.
 //!
 //! So nothing has to find out which clock is right. A device that is ahead shuts for as much longer, and
 //! one tap of the user's ends that.
@@ -154,7 +156,7 @@ struct Entry {
     counter: u64,
 }
 
-/// One word about an account: when, and how it had come in by then.
+/// One word about an account: when, and every time that it came in.
 struct Word {
     at: u64,
     counter: u64,
@@ -199,7 +201,7 @@ impl Door {
             // whoever is blocked introduces nobody, by whatever way they came
             closed.insert(Way::Friend(*who));
             let Some(entries) = by.get(who) else { continue };
-            let word = |by_this: &dyn Fn(&Way) -> bool| Word { at, counter: id.counter, open: false, came: entries.iter().filter(|(w, e)| by_this(w) && e.at <= at).map(|(_, e)| *e).collect() };
+            let word = |by_this: &dyn Fn(&Way) -> bool| Word { at, counter: id.counter, open: false, came: entries.iter().filter(|(w, _)| by_this(w)).map(|(_, e)| *e).collect() };
             // every way this account has ever come by, not only the last one
             for way in entries.iter().map(|(w, _)| *w).collect::<BTreeSet<_>>() {
                 match way {

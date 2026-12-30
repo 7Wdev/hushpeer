@@ -553,6 +553,42 @@ fn a_block_of_an_unproven_account_kills_the_key_too() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// orch's hole (issue #1, 8236584877, point 2): he comes in on a device that is a day ahead, and is blocked
+/// on another one before it has heard of that. The word shuts the door all the same, on both; and so it
+/// does when he comes on the one that hasn't heard of the block yet.
+#[test]
+fn a_way_in_that_is_dated_after_the_block_shuts_the_door() {
+    for late in [false, true] {
+        let mut o = Own::new("bl-ahead", 3_400, 2, 1);
+        let (_, way) = o.shares(0, InviteKeyKind::Public);
+        let Way::Public { number } = way else { panic!("public") };
+        o.all_hear();
+        let now = o.now;
+        o.now += DAY;
+        if late {
+            // the block goes first, and the device that lets him in doesn't know it
+            let real = std::mem::replace(&mut o.now, now);
+            o.blocks(1, 0, true);
+            o.now = real;
+            o.comes(0, 0, Some(way));
+        } else {
+            o.comes(0, 0, Some(way));
+            o.now = now;
+            o.blocks(1, 0, true);
+        }
+        o.now = now + HOUR;
+        o.all_hear();
+        o.repairs();
+        for (n, d) in o.d.iter().enumerate() {
+            let door = blockstore::door(&d.store, o.now).unwrap();
+            assert_eq!(door.answer(DoorWay::Public(number & ((1 << 30) - 1))), Answer::Wait, "late: {late}, device {n}");
+            // `blocks` lets a second pass first
+            assert_eq!(door.opens_at(), Some(now + 1_000 + 2 * HOUR));
+        }
+        assert!(o.same());
+    }
+}
+
 /// One device removes him while another blocks him, and they hear of each other in either order: the
 /// removal takes nothing out of the block.
 #[test]
