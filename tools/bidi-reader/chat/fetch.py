@@ -3,10 +3,12 @@
     python fetch.py TEXTS [FILES]
 
 Writes TEXTS/chats/<source>.txt, one message a line, without user names, links, addresses and phone
-numbers, and TEXTS/chats/answered.*.tsv: questions to a chatbot with the direction it answered in. A file is deleted as soon as it is read. FILES limits how many files of each collection
-are read (all: about 60 GB pass through). README.md names the collections and their licences.
+numbers, and TEXTS/chats/answered.*.tsv: questions to a chatbot with the direction it answered in.
+A file is deleted as soon as it is read. FILES limits how many files of each collection are read
+(all: about 60 GB pass through). README.md names the collections and their licences.
 """
 
+import csv
 import json
 import os
 import re
@@ -25,6 +27,8 @@ SOURCES = {
     "bluesky": [("alpindale/two-million-bluesky-posts", "text")],
     "hebrew comments": [("HebArabNlpProject/HebrewSentiment", "text")],
     "persian reviews": [("aictsharif/persian-sentiment-comments", "Text")],
+    "algerian comments": [("Abdou/dz-sentiment-yt-comments", "text")],
+    "delivery tweets": [("Musaed1/hungerstation_tweets_2025_q3", "Text")],
 }
 # What is asked about a language says nothing about the language of the answer.
 ABOUT = re.compile(
@@ -40,7 +44,7 @@ web.headers["User-Agent"] = "dataset-fetch/1.0"
 def files(repository):
     found = web.get(f"{HUB}/api/datasets/{repository}/tree/main?recursive=true", timeout=60)
     found.raise_for_status()
-    return sorted(f["path"] for f in found.json() if f["path"].endswith((".parquet", ".jsonl")))
+    return sorted(f["path"] for f in found.json() if f["path"].endswith((".parquet", ".jsonl", ".csv")))
 
 
 def rows(path, column):
@@ -48,6 +52,9 @@ def rows(path, column):
     in its answer."""
     if path.endswith(".jsonl"):
         yield from ((json.loads(line).get(column), None) for line in open(path, encoding="utf8"))
+        return
+    if path.endswith(".csv"):
+        yield from ((row.get(column), None) for row in csv.DictReader(open(path, encoding="utf-8-sig")))
         return
     table = parquet.ParquetFile(path)
     for g in range(table.num_row_groups):

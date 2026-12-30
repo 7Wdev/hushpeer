@@ -403,5 +403,62 @@
       "بیا اینجا", "فردا حرف میزنیم", "مجھے نہیں پتا", "تم کہاں ہو", "میں تھک گیا ہوں", "کیا ہوا",
       "کل بات کرتے ہیں"
     ]
+  },
+  "structures": {
+    "code": {
+      "ltr": [
+        "const title = \"%\";", "let name = '%';", "var text = '%'", "msg.reply('%');",
+        "await message.channel.send('%');", "print(\"%\")", "print('%')", "console.log('%');", "return \"%\"",
+        "return \"%\";", ".setTitle('%')", ".setDescription(\"%\")", "<button>%</button>", "<h1>%</h1>",
+        "<p>%</p>", "<a href=\"#\">%</a>", "<option value=\"#\">%</option>", "title: \"%\",", "label: '%',",
+        "\"name\": \"%\",", "\"text\": \"%\"", "{ \"message\": \"%\" }", "echo \"%\"",
+        "echo \"%\" >> notes.txt", "x = a + b  # %", "count += 1 // %", "return total; // %", "// %",
+        "/* % */", "if name == \"%\":", "UPDATE users SET name = '%' WHERE id = #;",
+        "INSERT INTO items VALUES (#, '%');", "grep \"%\" *.txt", "git commit -m \"%\"", "input('%: ')",
+        "alert(\"%\");", "String s = \"%\";", "placeholder=\"%\"", "throw new Error(\"%\");", "toast(\"%\")",
+        "textView.setText(\"%\");"
+      ],
+      "rtl": []
+    },
+    "labels": {
+      "ltr": [
+        "Hebrew: %", "Arabic: %", "Persian: %", "- Arabic: %", "- Hebrew: %", "- Urdu: %", "Name: %",
+        "name: %", "Username: %", "Title: %", "Song: %", "Artist: %", "Location: %", "Address: %", "Server: %",
+        "Channel: %", "Group name: %", "Subject: %", "Re: %", "Fwd: %", "IGN: %", "Word of the day: %",
+        "King = %", "peace = %", "book = %", "thank you = %", "love means %", "hello -> %",
+        "good morning => %", "my name in arabic: %", "Team A: %", "Player #: %", "Category: %", "Playlist: %",
+        "Status: %"
+      ],
+      "rtl": [
+        "بالانجليزي: %", "بالفرنسي: %", "بالانجليزية = %", "الاسم: %", "اسم المستخدم: %", "اسم السيرفر: %",
+        "العنوان: %", "الاغنية: %", "اسم الاغنية: %", "الفنان: %", "الموقع: %", "القناة: %", "اسم القروب: %",
+        "الموضوع: %", "اللاعب #: %", "المدينة: %", "الشركة: %", "النوع: %", "البرنامج: %", "سلام = %",
+        "كتاب = %", "شكرا = %", "معناها %", "يعني %", "באנגלית: %", "השם: %", "כתובת: %", "שיר: %", "אמן: %",
+        "קבוצה: %", "שלום = %", "نام: %", "نام کاربری: %", "آهنگ: %", "به انگلیسی: %", "گروه: %", "نام: % ہے",
+        "انگریزی میں: %"
+      ]
+    },
+    "announced": {
+      "ltr": [
+        "Added % to the queue", "🎶 Added **%** (`#:#`) to begin playing",
+        "🎶 Added **%** to the queue at position #", "Now playing: %", "🎶 Now playing **%**", "🎵 Skipped **%**",
+        "Started playing **%**", "Removed % from the queue", "% joined the server", "% has joined the group",
+        "% left the chat", "% is typing...", "Welcome % to the server!", "% has been added",
+        "% was kicked by the admin", "Goodbye %, see you soon", "% is now level #!",
+        "GG %, you just advanced to level #!", "Uploaded %", "Deleted %", "Renamed the group to \"%\"",
+        "You changed the group name to \"%\"", "% pinned a message", "Missed call from %", "Forwarded from %",
+        "Reply to %", "% reacted with ❤️", "Uploading %.pdf", "File %.pdf sent"
+      ],
+      "rtl": [
+        "تمت اضافة % الى القائمة", "🎶 تمت اضافة **%** الى قائمة التشغيل", "يتم الان تشغيل %",
+        "🎵 تم تخطي **%**", "جاري تشغيل %", "تم حذف %", "انضم % الى المجموعة", "غادر % المجموعة",
+        "مرحبا بك يا % في السيرفر", "اهلا وسهلا % نورت السيرفر", "تم طرد % من قبل المشرف",
+        "تم تغيير اسم المجموعة الى \"%\"", "% يكتب الان...", "وصل % الى المستوى #",
+        "مبروك % وصلت الى المستوى #", "مكالمة فائتة من %", "تم تحميل %", "تم ارسال %.pdf", "اضيف % بنجاح",
+        "رد على %", "הוסף % לתור", "מתנגן עכשיו: %", "% הצטרף לקבוצה", "% עזב את הקבוצה", "ברוך הבא % לשרת",
+        "שם הקבוצה שונה ל\"%\"", "שיחה שלא נענתה מ-%", "% به گروه پیوست", "در حال پخش: %", "% از گروه خارج شد",
+        "نام گروه به \"%\" تغییر کرد", "% نے گروپ جوائن کیا", "تماس از دست رفته از %"
+      ]
+    }
   }
 }

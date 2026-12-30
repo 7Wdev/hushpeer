@@ -23,7 +23,7 @@ BUCKETS, TABLE, WIDTH, WORDS, PIECES, FACTS = 16384, 16, 40, 28, 7, 32
 STEPS, BATCH, RATE, DECAY, DROP, SEED = 4000, 512, 3e-3, 1e-3, 0.15, 18
 # How much of a batch each kind of text is, before they are scaled to one.
 SHARES = dict(mix=0.32, np=0.07, two=0.1, tag=0.08, slots=0.15, real=0.2, gen=0.08, hand=0.6)
-SHARES |= dict(talk=1.5, frames=0.3, closers=0.1, judged=0.12, greetings=0.03, combined=0.8)
+SHARES |= dict(talk=1.5, frames=0.3, closers=0.1, judged=0.12, greetings=0.03, structures=0.06, combined=0.8)
 
 WORD = np.dtype([("facts", "<u4"), ("p", "<u2", PIECES), ("rtl", "<u2")])
 RECORD = np.dtype(
