@@ -150,6 +150,15 @@ impl BlockState {
     pub fn blocked(&self) -> bool {
         self.live().next().is_some()
     }
+
+    /// The newest `Block` of the account that is known here, standing or undone, itself or only by
+    /// the `Unblock` that names it: what the user made of the contact before it counts no more
+    /// (§4.3, "A block closes what was before it"). An `Unblock` comes after its `Block`, so one
+    /// that names an id above its own says nothing here.
+    pub fn cut(&self) -> Option<OpId> {
+        let named = self.unblocks.iter().filter(|(b, u)| b < u).map(|(b, _)| *b).next_back();
+        self.blocks.last().copied().max(named)
+    }
 }
 
 /// How a new own address key set compares with the stored one before their bytes are looked at

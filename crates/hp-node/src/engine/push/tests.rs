@@ -341,9 +341,16 @@ fn false_claims_cost_little_and_keep_nobody_out() {
         }
         w.r.e.commit_and_release();
     };
-    // R's own beacon is not due while this runs
-    w.later(4 * 60_000);
-    w.net.step(R, &mut w.r, w.t);
+    // R reads M by itself too, since it was not found: after the last of these the next is an hour off.
+    // And R's own beacon is not due while this runs
+    for wait in [restore::RESTORE_SEARCH_MS, 5 * 60_000, 15 * 60_000] {
+        w.later(wait);
+        w.net.reads.clear();
+        w.net.step(R, &mut w.r, w.t);
+        assert_eq!(w.net.reads.get(&R), Some(&2), "control: M's turn, {wait} ms on");
+    }
+    // a claim that comes in the same instant as that read ends is taken to be answered by it
+    w.later(1_000);
     let mut reads = Vec::new();
     for n in 0..9u8 {
         claim(&mut w, if n == 0 { mk.1 } else { [n; 16] }, 100 + n);

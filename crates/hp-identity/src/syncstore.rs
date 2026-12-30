@@ -444,12 +444,17 @@ pub fn aks_waits(conn: &Connection, own: &[u8; ACCOUNT_ID_LEN]) -> Result<bool> 
 /// A guarding removal's id, and the `sync_gone` row's `(kind, id)` if that is it.
 type Guard = (Option<OpId>, Option<(u8, OpId)>);
 
-/// The newest removal guarding `(kind, key)`: its id, and the `sync_gone` row's id if that is it.
+/// The newest removal guarding `(kind, key)`, or for a contact's kinds the newest `Block`, if that
+/// is newer: its id, and the `sync_gone` row's id if that is it.
 fn removal_id(conn: &Connection, hk: Option<&SyncHashKey>, kind: u8, key: &[u8]) -> Result<Guard> {
     let (Some(rk), Some(ok)) = (guarded_by(kind), owner_key(kind, key)) else { return Ok((None, None)) };
     // a guarded kind is checked against `sync_gone`, whose rows are keyed by the hash key
     let hk = hk.ok_or(IdentityError::InvalidInput("sync hash key"))?;
     let mut best = lww_id(conn, rk, ok)?;
+    if rk == sync_kind::CONTACT_REMOVED {
+        // a block closes what was before it, also once it is undone (§4.3)
+        best = best.max(block_state(conn, ok)?.cut());
+    }
     let mut hit = None;
     let kh = hk.key_hash(rk, ok);
     let mut st = conn.prepare("SELECT counter, device_id FROM sync_gone WHERE kind = ?1 AND key_hash = ?2")?;
@@ -480,8 +485,9 @@ fn removal_body(removal: u8, owner: &[u8]) -> Option<SyncBody> {
 /// and the new set arrives by `AksUpdate`). With every `Block` undone the row goes. An account
 /// with no `Block` row at all (blocked before sync ops were made) keeps its row. While a `Block`
 /// stands, a blocked owner's mailbox duty ends here (§5.6; `news.duties_changed` when one did);
-/// [`receive`] deletes its bucket after the commit.
-fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], news: &mut MailboxNews) -> Result<Option<Effect>> {
+/// [`receive`] deletes its bucket after the commit. `first_word`: the op told of a newer `Block` of
+/// the account than any known here ([`BlockState::cut`] rose).
+fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], first_word: bool, news: &mut MailboxNews) -> Result<Option<Effect>> {
     let st = block_state(tx, account)?;
     let was = tx.query_row("SELECT 1 FROM blocklist WHERE account_id = ?1", [&account[..]], |_| Ok(())).optional()?.is_some();
     match st.newest_live() {
@@ -496,36 +502,44 @@ fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], news: &mu
             if was {
                 return Ok(None);
             }
-            // every session, and a join under way with all it has: nothing is taken from a blocked
-            // account and nothing goes to it
-            tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account[..]])?;
-            tx.execute("DELETE FROM session_number WHERE account_id = ?1", [&account[..]])?;
-            drop_contact_state(tx, account)?;
-            crate::account::end_join(tx, account)?;
-            crate::account::drop_claims(tx, account)?;
+            cut_off(tx, account)?;
             Ok(Some(Effect::Blocked(*account)))
         }
         None if was && !st.blocks.is_empty() => {
             tx.execute("DELETE FROM blocklist WHERE account_id = ?1", [&account[..]])?;
-            forget_blocked_contact(tx, account)?;
+            // a `ContactAdded` that came during the block has a row and no effect: the row goes, so
+            // that the repair brings it once more, now with its effect
+            if !is_contact(tx, account)? {
+                tx.execute(
+                    "DELETE FROM sync_lww WHERE kind IN (?1, ?2, ?3) AND substr(key, 1, 32) = ?4",
+                    params![sync_kind::CONTACT_ADDED, sync_kind::CONTACT_PREKEY, sync_kind::CONTACT_UPDATE, &account[..]],
+                )?;
+            }
             Ok(Some(Effect::Unblocked(*account)))
+        }
+        // the first word here of a block that is over already (its `Unblock` came before it, or
+        // alone): the contact from before it goes, as if both had come in their order
+        None if first_word && lww_id(tx, sync_kind::CONTACT_ADDED, account)?.is_none() && is_contact(tx, account)? => {
+            news.duties_changed |= mailbox_store::end_duty(tx, account)?;
+            cut_off(tx, account)?;
+            Ok(Some(Effect::ContactRemoved(*account)))
         }
         None => Ok(None),
     }
 }
 
-/// The ops of a contact that a block deleted go with the block's end: they stand for nothing any
-/// more. Else the account's next `ContactAdded` would never be made, since there is one already
-/// ([`contact_changed_in`]), and one that came here during the block, which kept its row without its
-/// effect, would look applied to the repair. Every own device does the same at the same op.
-fn forget_blocked_contact(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result<()> {
-    if tx.query_row("SELECT 1 FROM contact WHERE account_id = ?1", [&account[..]], |_| Ok(())).optional()?.is_none() {
-        tx.execute(
-            "DELETE FROM sync_lww WHERE kind IN (?1, ?2, ?3) AND substr(key, 1, 32) = ?4",
-            params![sync_kind::CONTACT_ADDED, sync_kind::CONTACT_PREKEY, sync_kind::CONTACT_UPDATE, &account[..]],
-        )?;
-    }
-    Ok(())
+fn is_contact(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result<bool> {
+    Ok(tx.query_row("SELECT 1 FROM contact WHERE account_id = ?1", [&account[..]], |_| Ok(())).optional()?.is_some())
+}
+
+/// What a block takes from an account at once: every session, and a join under way with all it has.
+/// Nothing is taken from a blocked account and nothing goes to it.
+fn cut_off(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result<()> {
+    tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account[..]])?;
+    tx.execute("DELETE FROM session_number WHERE account_id = ?1", [&account[..]])?;
+    drop_contact_state(tx, account)?;
+    crate::account::end_join(tx, account)?;
+    crate::account::drop_claims(tx, account)
 }
 
 /// The rows `account::block` deletes but the sessions and their numbers, which the caller does (its
@@ -692,9 +706,10 @@ fn aks_wins_here(tx: &Transaction<'_>, sealer: &ColumnSealer, own: &OwnDevices, 
 }
 
 /// The body's effect on the tables, once its `sync_lww` row is stored. `sealing` seals the key
-/// that a `MailboxChoice` or a `MailboxDuty` carries; `by_peer`: another own device made the op.
+/// that a `MailboxChoice` or a `MailboxDuty` carries; `by_peer`: another own device made the op;
+/// `cut_rose`: [`put_row`]'s answer.
 #[allow(clippy::too_many_arguments)]
-fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, by_peer: bool, sealing: &mut Sealing<'_>, news: &mut MailboxNews, contact: &mut Option<ContactNews>, now_ms: u64) -> Result<Option<Effect>> {
+fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, by_peer: bool, cut_rose: bool, sealing: &mut Sealing<'_>, news: &mut MailboxNews, contact: &mut Option<ContactNews>, now_ms: u64) -> Result<Option<Effect>> {
     Ok(match body {
         SyncBody::ContactUpdate { account_id, nickname, verified } => {
             let nick = (!nickname.0.is_empty()).then(|| normalize_name(&nickname.0));
@@ -750,7 +765,7 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, by_peer: 
                 _ => None,
             }
         }
-        SyncBody::Block { account_id, .. } | SyncBody::Unblock { account_id, .. } => refresh_block(tx, account_id, news)?,
+        SyncBody::Block { account_id, .. } | SyncBody::Unblock { account_id, .. } => refresh_block(tx, account_id, cut_rose, news)?,
         SyncBody::MailboxExclude { account_id, excluded } => {
             if *excluded {
                 tx.execute("INSERT OR IGNORE INTO mailbox_exclude (account_id) VALUES (?1)", [&account_id[..]])?;
@@ -1082,12 +1097,12 @@ fn apply_op_in(
     if lww_id(tx, kind, &key)?.is_some_and(|s| s >= op.id) {
         return Ok(out);
     }
-    put_row(tx, own, kind, &key, op, now_ms)?;
+    let cut_rose = put_row(tx, own, kind, &key, op, now_ms)?;
     out.stored = true;
     // §6.1: only a reusable invite is in the backup, and not that it was used
     let theirs = session.is_some() && op.id.device_id != own.device && crate::posting::changes_backup(kind);
     let invite = if theirs { crate::posting::invite_decided(tx, &op.body)? } else { None };
-    out.effect = apply_body(tx, own, &op.body, op.id.device_id != own.device, &mut Sealing { sealer, rng }, &mut out.mailbox, &mut out.contact, now_ms)?;
+    out.effect = apply_body(tx, own, &op.body, op.id.device_id != own.device, cut_rose, &mut Sealing { sealer, rng }, &mut out.mailbox, &mut out.contact, now_ms)?;
     for slot in std::mem::take(&mut out.mailbox.reassert) {
         remake(tx, own, sync_kind::MAILBOX_CHOICE, &[slot])?;
     }
@@ -1099,9 +1114,16 @@ fn apply_op_in(
 }
 
 /// Stores `op` as the newest at `(kind, key)` (its `sync_lww` row, a removal's tombstone and the
-/// `undoes` of an `Unblock`), then a removal's deletions and the orphan rule (§4.4).
-fn put_row(tx: &Transaction<'_>, own: &OwnDevices, kind: u8, key: &[u8], op: &SyncOp, now_ms: u64) -> Result<()> {
+/// `undoes` of an `Unblock`), then a removal's deletions and the orphan rule (§4.4). A `Block`, or
+/// the `Unblock` that names one, deletes what was before the newest `Block` as a `ContactRemoved`
+/// of that id would; the answer is whether it told of a newer one than was known ([`BlockState::cut`]).
+fn put_row(tx: &Transaction<'_>, own: &OwnDevices, kind: u8, key: &[u8], op: &SyncOp, now_ms: u64) -> Result<bool> {
     let cov = covered(kind);
+    let blocked = split_block_key(key).map(|(a, _)| a).filter(|_| matches!(kind, sync_kind::BLOCK | sync_kind::UNBLOCK));
+    let cut_was = match &blocked {
+        Some(a) => block_state(tx, &a[..])?.cut(),
+        None => None,
+    };
     // a removal's tombstone, and an `Unblock`'s (Q-S19); a `RequestDone` is kept as long as a
     // link is (opkinds), so a request sent again is not stored again ([`request_done`]), and then
     // deleted ([`shrink`])
@@ -1130,9 +1152,18 @@ fn put_row(tx: &Transaction<'_>, own: &OwnDevices, kind: u8, key: &[u8], op: &Sy
             tx.execute("INSERT OR IGNORE INTO sync_mark (to_device, key) VALUES (?1, ?2)", params![&d[..], key])?;
         }
     }
-    if let Some(ok) = owner_key(kind, key).filter(|_| !cov.is_empty()) {
+    let mut cut_rose = false;
+    let removal = match &blocked {
+        Some(a) => {
+            let cut = block_state(tx, &a[..])?.cut();
+            cut_rose = cut > cut_was;
+            cut.filter(|_| cut_rose).map(|c| (sync_kind::CONTACT_REMOVED, c, &a[..]))
+        }
+        None => owner_key(kind, key).filter(|_| !cov.is_empty()).map(|ok| (kind, op.id, ok)),
+    };
+    if let Some((kind, id, ok)) = removal {
         let mut rows: Vec<(u8, Vec<u8>, OpId)> = Vec::new();
-        for k in cov {
+        for k in covered(kind) {
             let mut st = tx.prepare("SELECT key, counter, device_id FROM sync_lww WHERE kind = ?1")?;
             let it: Vec<(Vec<u8>, i64, Vec<u8>)> = st.query_map([k], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<core::result::Result<_, _>>()?;
             for (rk, c, d) in it {
@@ -1142,13 +1173,13 @@ fn put_row(tx: &Transaction<'_>, own: &OwnDevices, kind: u8, key: &[u8], op: &Sy
             }
         }
         let refs: Vec<(u8, &[u8], OpId)> = rows.iter().map(|(k, key, id)| (*k, &key[..], *id)).collect();
-        for i in removal_deletes(kind, op.id, &refs) {
+        for i in removal_deletes(kind, id, &refs) {
             if let Some((k, key, _)) = rows.get(i) {
                 tx.execute("DELETE FROM sync_lww WHERE kind = ?1 AND key = ?2", params![k, key])?;
             }
         }
     }
-    Ok(())
+    Ok(cut_rose)
 }
 
 /// Makes the op stored at `(kind, key)` again here with a new id from the clock, waiting for every

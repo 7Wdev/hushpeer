@@ -88,6 +88,9 @@ pub struct SyncDevice {
     pub manifest: BTreeSet<Dev>,
     pub revoked: BTreeSet<Dev>,
     pub lww: BTreeMap<(u8, Vec<u8>), Row>,
+    /// The accounts that are contacts here: the effect of kinds 1, 4, 5 and 6, which the rows alone
+    /// don't show (a `ContactAdded` that comes during a block has a row and no effect).
+    pub contacts: BTreeSet<Vec<u8>>,
     /// `sync_gone`: `(kind, key_hash, id)`.
     pub gone: BTreeSet<(u8, [u8; SYNC_KEY_HASH_LEN], OpId)>,
     pub pending: BTreeMap<Dev, BTreeSet<(u8, Vec<u8>)>>,
@@ -126,6 +129,7 @@ impl SyncDevice {
             manifest: manifest.iter().copied().collect(),
             revoked: revoked.iter().copied().collect(),
             lww: BTreeMap::new(),
+            contacts: BTreeSet::new(),
             gone: BTreeSet::new(),
             pending: BTreeMap::new(),
             marks: BTreeMap::new(),
@@ -219,6 +223,8 @@ impl SyncDevice {
             }
             self.lww.insert((kind, key), row);
         }
+        let added: Vec<Vec<u8>> = self.lww.keys().filter(|(k, _)| *k == sync_kind::CONTACT_ADDED).map(|(_, key)| key.clone()).collect();
+        self.contacts = added.into_iter().filter(|a| !self.blocked(a)).collect();
         self.clock = SyncClock::new(top)?;
         self.gone.extend(gone);
         Ok(())
@@ -236,10 +242,14 @@ impl SyncDevice {
 
     // --------------------------------------------------------------------------- applying ops
 
-    /// The newest removal guarding `(kind, key)`: its id, and the `sync_gone` row if that is it.
+    /// The newest removal guarding `(kind, key)`, or for a contact's kinds the newest `Block`, if
+    /// that is newer (§4.3): its id, and the `sync_gone` row if that is it.
     fn removal_id(&self, kind: u8, key: &[u8]) -> (Option<OpId>, Option<(u8, OpId)>) {
         let (Some(rk), Some(ok)) = (guarded_by(kind), owner_key(kind, key)) else { return (None, None) };
         let mut best = self.lww.get(&(rk, ok.to_vec())).map(|r| r.id);
+        if rk == sync_kind::CONTACT_REMOVED {
+            best = best.max(self.block_state(ok).cut());
+        }
         let mut hit = None;
         let kh = self.hk.key_hash(rk, ok);
         for &(gk, gh, gid) in &self.gone {
@@ -314,6 +324,8 @@ impl SyncDevice {
             return out;
         }
         let cov = crate::syncrepair::covered(kind);
+        let account = split_block_key(&op.key).map(|(a, _)| a.to_vec()).filter(|_| matches!(kind, sync_kind::BLOCK | sync_kind::UNBLOCK));
+        let before = account.as_ref().map(|a| self.block_state(a));
         let until = (!cov.is_empty() || kind == sync_kind::UNBLOCK).then(|| now.saturating_add(tombstone_ms()));
         self.lww.insert((kind, op.key.clone()), Row { id: op.id, val: op.val.clone(), until });
         if kind == sync_kind::UNBLOCK {
@@ -324,17 +336,36 @@ impl SyncDevice {
                 }
             }
         }
-        if let Some(ok) = owner_key(kind, &op.key).filter(|_| !cov.is_empty()) {
-            let ok = ok.to_vec();
+        // a removal deletes what was before it, and so does the first word of a newer Block (§4.3)
+        let after = account.as_ref().map(|a| self.block_state(a));
+        let (was, is) = (before.as_ref().is_some_and(BlockState::blocked), after.as_ref().is_some_and(BlockState::blocked));
+        let cut = after.and_then(|s| s.cut()).filter(|c| Some(*c) > before.and_then(|s| s.cut()));
+        let removal = match &account {
+            Some(a) => cut.map(|c| (sync_kind::CONTACT_REMOVED, c, a.clone())),
+            None => owner_key(kind, &op.key).filter(|_| !cov.is_empty()).map(|ok| (kind, op.id, ok.to_vec())),
+        };
+        if let Some((kind, id, ok)) = removal {
+            let cov = crate::syncrepair::covered(kind);
             let keys: Vec<(u8, Vec<u8>, OpId)> =
                 self.lww.iter().filter(|((k, key), _)| cov.contains(k) && owner_key(*k, key) == Some(&ok[..])).map(|((k, key), r)| (*k, key.clone(), r.id)).collect();
             let rows: Vec<(u8, &[u8], OpId)> = keys.iter().map(|(k, key, id)| (*k, &key[..], *id)).collect();
-            let del = removal_deletes(kind, op.id, &rows);
+            let del = removal_deletes(kind, id, &rows);
             for i in del {
                 if let Some((k, key, _)) = keys.get(i) {
                     self.lww.remove(&(*k, key.clone()));
                 }
             }
+            if kind == sync_kind::CONTACT_REMOVED && !self.lww.contains_key(&(sync_kind::CONTACT_ADDED, ok.clone())) {
+                self.contacts.remove(&ok);
+            }
+        }
+        match &account {
+            Some(a) if is => drop(self.contacts.remove(a)),
+            // the block is over: what came during it had no effect, so its rows go, and the repair
+            // brings it once more
+            Some(a) if was => self.lww.retain(|(k, key), _| !crate::syncrepair::covered(sync_kind::CONTACT_REMOVED).contains(k) || owner_key(*k, key) != Some(&a[..])),
+            None if kind == sync_kind::CONTACT_ADDED && !self.blocked(&op.key) => drop(self.contacts.insert(op.key.clone())),
+            _ => {}
         }
         out
     }
