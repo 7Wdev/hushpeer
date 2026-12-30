@@ -12,7 +12,7 @@ is_("0x17: type, arc, hint, sealed", 1 + 4 + 8 + 387, 400)
 is_("content bytes in one 0x17", big, 283); is_("  text with one parent", big - co(1, 0), 262)
 is_("content bytes in one 0x06", small, 233); is_("  text with one parent", small - co(1, 0), 212)
 is_("  in an answer to a gap request", small - 16, 217)
-is_("the longest content in parts, 0x17 (8)", 8 * big, 2264); is_("the longest content in parts, 0x06 (8)", 8 * small, 1864)
+is_("the longest content in parts, 0x17 (8)", 8 * big, 2264); is_("the longest content in parts, 0x06 (8), cut at 217", 8 * (small - 16), 1736); is_("pieces of the largest object on a link", -(-98304 // 7197), 14)
 # --- control objects: each in one part, also in a small group
 ctl = {"OpNotice": 32 + REF + anchors(2), "SenderKey": 4 + 4 + 32 * 3 + 8, "Hello": 32 + 32 + 8 + 4 + 1, "Ask, 24 ids of 8 B": 2 + 24 * 8,
        "Ask, 6 ids of 32 B": 2 + 6 * 32, "Heads, 4 and 8": 8 + 8 + 1 + 1 + 4 * 32 + 1 + 8 * 8, "Secret": 32 + 32 + 32, "Welcome": 32 + REF + anchors(2), "MailboxGroupKey": 1 + 1 + 1 + 32 + 32}

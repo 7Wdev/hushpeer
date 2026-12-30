@@ -319,7 +319,7 @@ A device needs a session with everybody it writes to. For 498 devices, all stran
 
 ### 5.4 Who counts
 
-A message is taken if its device belonged to a member in the receiver's state, wasn't muted (§6.5), and `seq` is new. A second message with the same device and `seq` is a changed app: the first one stays, and the member is marked in the app.
+A message is taken if its device belonged to a member in the receiver's state, wasn't muted (§6.5), and `seq` is new. A second message with the same device (account and id) and `seq` is a changed app: the first one stays, and the member is marked in the app.
 
 - **Delete by an admin:** the deleter must be an admin now and in the state that the message names. It can't be taken back, so a removed admin's late delete does nothing.
 - **Disappearing messages** are set by an operation (`SetTimer`), not by a message, so all have the same timer.

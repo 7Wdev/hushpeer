@@ -1,13 +1,15 @@
 # M5b layouts: groups on the wire and in the stores
 
-**Status: third draft, 2026-12-30. Orch has approved the second (8205259894) with one change, whose key an admin or owner has. That is in now (§4.3), with the reference's 24 open spots (8205331934). The Stand-in's yes is still to come.** It belongs to `docs/spec/M5b-groups.md` (below: "the spec"). Every size here is worked out by `docs/reports/group-models/layouts.py`.
+**Status: third draft, 2026-12-30. Orch has approved the second (8205259894) with one change, whose key an admin or owner has. That is in now (§4.3), with the reference's 24 open spots (8205331934), and 13 that the helper on the wire found. The Stand-in's yes is still to come.** It belongs to `docs/spec/M5b-groups.md` (below: "the spec"). Every size here is worked out by `docs/reports/group-models/layouts.py`.
 
 **Conventions,** as everywhere in `hp-wire`:
 - Numbers are big-endian. `(n)` is a length in bytes, `×` repeats. Bits are counted from 0. An `ObjectRef` has 65 B, and `object_hash` and `object_tag(i)` are those of M5a §7.4. `anchors` is `count (1, 0..=3) ‖ (endpoint (18) ‖ node_key (32)) × count`, in the order in which they are to be tried.
 - `DERIVE(label, input, n)` is BLAKE3's `derive_key` with that label, `n` bytes. `KEYED(key, input)` is BLAKE3 keyed.
-- **Signatures and key pairs are M0's.** `SIG_…` below is the `label` of M0's `sign(label, msg)`, with the label's length before it, and `msg` is what follows. A pair from a seed is `DERIVE(its label, seed, 64)` as M0's `ed_seed ‖ ξ`.
+- **Signatures and key pairs are M0's.** `SIG_…` below is the `label` of M0's `sign(label, msg)`, with the label's length before it, and `msg` is what follows. *Ed25519 alone does the same:* over `u8(len(label)) ‖ label ‖ sign_pub ‖ msg`. A pair from a seed is `DERIVE(its label, seed, 64)` as M0's `ed_seed ‖ ξ`.
 - A decoder refuses an unknown kind, a flag that isn't named here, a list that isn't in the order said, and trailing bytes. An encoder never writes what its own decoder refuses.
 - **Numbers** come from orch's table, `docs/wire-numbers.md`: M5b's own ranges. Cover kinds 6 and 7 and AD type `0x12` are in it.
+- **A device is always named by account and `device_id`,** in every key of a table, a map or a hash. A device chooses its own id, so somebody can link one with the id of another member's.
+- **Sizes:** `GROUP_OP_MAX` is 40 960 B for a whole operation. An object has at most 98 304 B sealed, as `MANIFEST_OBJECT_MAX`.
 - **Where the code goes:** new files, so that M5c's piece 2 isn't in the way. `hp-wire`: `group.rs`, `group_op.rs`, `group_records.rs`. The enums in `session.rs`, `sync.rs`, `devlink.rs` and `backup.rs` get their new values and nothing else.
 
 ---
@@ -49,7 +51,8 @@ merged secret       = DERIVE(GROUP_MERGE, smaller ‖ larger, 32)               
 `seq (8) ‖ part (1, from 0) ‖ parts (1, 1..=8) ‖ state_tag (8) ‖ secret_id (4) ‖ data`
 
 - `seq` ≥ 1 is the device's counter for this group (spec §6.5). All parts of one message have the same. **`seq` 0 is a control object** (§3): never in the graph, no parents.
-- `data` of all parts in order is one content object (M1b §9.1). Every part but the last is full. Parts are kept as chunks are (M1b §6.6), for one `(device, seq)` at most once.
+- `data` of all parts in order is one content object (M1b §9.1). Every part but the last is full. Parts are kept as chunks are (M1b §6.6), for one `(account, device, seq, parts)` at most once.
+- **In `0x06` a content of more than one part is always cut at 217 B,** the room beside an `orig_device`, so that another own device can send it again as it was. One of up to 233 B goes as one part, and if another own device sends it again and it's over 217, as two: that's why `parts` is in the key above.
 - `message_id = DERIVE(GROUP_MESSAGE_ID, group_id ‖ account_id ‖ device_id ‖ content object, 8)`.
 - `state_tag`: §4.4.
 
@@ -59,9 +62,9 @@ merged secret       = DERIVE(GROUP_MERGE, smaller ‖ larger, 32)               
 |---|---|---|
 | In | a device message (M1b §7.1), one for each receiver | an envelope `0x17`, one for all |
 | Layout | `dtype (1) = 0x06 ‖ flags (1) ‖ orig_device (16, only with flag bit 1) ‖ group_ref (8) ‖ GroupPart` | §2.2 |
-| `data` in one part | 233 B (217 with `orig_device`) | 283 B |
+| `data` in one part | 233 B; 217 with `orig_device`, or if there are more parts | 283 B |
 | Text in one part, with one parent | 212 B | 262 B |
-| Longest content in 8 parts | 1 864 B | 2 264 B |
+| Longest content in 8 parts | 1 736 B | 2 264 B |
 
 - **`0x06`:** flag bit 1 (the value `0x02`) is `resend`, an answer to a gap request, with the device of the same account that wrote it. All other bits are zero. `self_sync` isn't used: own devices are members.
 - It's valid only if sender and receiver are both in the group by the receiver's log. **In a member session it's the only device message that carries content;** `Ack` and `Setup` stay as they are, and `Setup` has no content there.
@@ -81,17 +84,17 @@ mk ‖ nonce   = DERIVE(GROUP_MESSAGE, ck_n, 32 + 24)
 ck_(n+1)     = DERIVE(GROUP_CHAIN, ck_n, 32)
 hint         = DERIVE(GROUP_HINT, hint_key ‖ u32(n), 8)
 ad           = 0x17 ‖ hint ‖ group_id ‖ account_id ‖ device_id ‖ u32(gen) ‖ u32(n)
-signature    = Ed25519(sign_key, SIG_GROUP_MESSAGE ‖ ad ‖ plain[64..])
+signature    = Ed25519 as above, label SIG_GROUP_MESSAGE, msg = ad ‖ plain[64..]
 E            = BLAKE3(0x17 ‖ envelope[5..400])[0..16]
 ```
 
 - `ck_n` and `mk` are wiped once used. Kept are the keys of at most `GROUP_SKIP_MAX` (1 000) numbers that were passed over, for 30 days. A chain ends after 1 000 messages or 7 days, so `n` < 1 000.
-- **`E` names the envelope without its arc,** the same at everybody. A device's place on the ring is `u16(BLAKE3(E ‖ device_id)[0..2])`. So a helper that hasn't the writer's chain yet can pass it on as well. **At most `GROUP_BLIND` (10) of these in 10 min for each group,** and none that came under a secret that has been replaced. *Nobody can say who wrote one that doesn't open, so `GROUP_RATE` doesn't hold it, and one stamp of rubbish with a large arc would cost the others up to 500 (orch).*
+- **`E` names the envelope without its arc,** the same at everybody. A device's place on the ring is `u16(BLAKE3(E ‖ account_id ‖ device_id)[0..2])`. So a helper that hasn't the writer's chain yet can pass it on as well. **At most `GROUP_BLIND` (10) of these in 10 min for each group,** and none that came under a secret that has been replaced. *Nobody can say who wrote one that doesn't open, so `GROUP_RATE` doesn't hold it, and one stamp of rubbish with a large arc would cost the others up to 500 (orch).*
 - **An arc** is all places from `from` up to but without `to`, across 65 535 to 0 if `to` < `from`. `from = to` is the empty arc. Nobody ever gives away the whole ring as one arc: whoever has it cuts it.
 - `seen_envelope` has `E`, not the hash of the 400 B, or each arc would be another message.
 - As a `Flow` frame it's taken only if a chain opens it at once (M3 §6.7). Otherwise the answer is "not taken", §5.
 
-**Its ack.** `ack_secret = KEYED(ack_key, E)[0..16]`, then M1b §6.7 as always (`ack_t`, slot 4). `ack_key` is the one that the *receiver* has told the *sender of this copy* (§3, `Hello`): `ack_key(H) = DERIVE(GROUP_ACK, own ack root (32) ‖ group_id ‖ device_id of H, 32)`. A receiver finds the sender by trying: 498 hashes, about 0.1 ms. A copy that fits none is taken without an ack.
+**Its ack.** `ack_secret = KEYED(ack_key, E)[0..16]`, then M1b §6.7 as always (`ack_t`, slot 4). `ack_key` is the one that the *receiver* has told the *sender of this copy* (§3, `Hello`): `ack_key(H) = DERIVE(GROUP_ACK, own ack root (32) ‖ group_id ‖ account_id ‖ device_id of H, 32)`. A receiver finds the sender by trying: 498 hashes, about 0.1 ms. A copy that fits none is taken without an ack.
 
 ### 2.3 Which content
 
@@ -126,6 +129,7 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 
 - **`Hello`** is the first thing that each side says in a member session, and again when one of its fields changes. Flags: bit 0 "please send me your chain". `op_key_hash` is that of §4.1. If it differs from what the log says of that device, the app says so (spec §6.1).
 - **`Ask`:** `what` is 1 the present secret, `count` 0; 2 messages, up to 24 `message_id`s; 3 operations, up to 6 `op_hash`es; 4 the keys and signatures of operations, up to 6; 5 a new welcome, `count` 0. The answers are the objects themselves: `Secret`, the `0x17` as it came with an empty arc, an `OpNotice`, a new object of kind 6 in an `OpNotice` with that `op_hash`, a `Welcome`. At most one answer for each kind, asker and minute, and 40 envelopes at a time.
+- **Ids in `Ask` and `Heads`** are ascending, none twice.
 - **`Heads`** names the 4 operations with the largest `(depth, hash)` if there are more, and `log` covers all of them (§4.4). `unknown` is how many operations in it have a key that the sender doesn't know, 255 at most.
 - **M1b §9.2's three questions,** for all eight: none can create a session; the last column says to whom; one that comes before its operation or its session waits with what is held (M1a §6.9's limits), and nothing of it is shown.
 
@@ -138,18 +142,18 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 | Field | Len | Rules |
 |---|---|---|
 | `suite`, `fmt` | 1, 1 | `0x02`, `0x01` |
-| `group_id` | 32 | zero in `Create` |
+| `group_id` | 32 | zero in `Create` and in no other |
 | `account`, `device` | 32, 16 | the author |
 | `manifest_version` | 8 | of the author's manifest |
 | `at_ms` | 8 | the author's clock |
-| `n`, parents | 1, 32 × n | 0 to 8 `op_hash`es, ascending, none twice. `n` = 0 only in `Create` |
+| `n`, parents | 1, 32 × n | 0 to 8 `op_hash`es, ascending, none twice. `Create` has `n` = 0 and no other |
 | `kind`, `len`, body | 1, 2, len | §4.2 |
 | `key` | 1 984 | Ed25519 ‖ ML-DSA-65 |
 | `signature` | 3 373 | M0's hybrid `sign(SIG_GROUP_OP, op_hash)` |
 | *join key and signature* | 1 984, 3 373 | only in `Devices` with flag bit 0: `sign(SIG_GROUP_JOIN, op_hash)` |
 
 - `op_hash = DERIVE(GROUP_OP, all fields before key, 32)`. `group_id` is the `op_hash` of `Create`. `op_key_hash = DERIVE(GROUP_OP_KEY, key, 32)`, and `join_key_hash` the same of a join key.
-- 5 459 B without parents and body, about 5.6 KB for a usual one. The largest is a `SetPolicy` for 2 000 devices with 38 KB, so `GROUP_OP_MAX` is 40 KB.
+- 5 459 B without parents and body, about 5.6 KB for a usual one. The largest is a `SetPolicy` for 2 000 devices with 38 KB, so `GROUP_OP_MAX` is 40 960 B.
 - **Depth** is 1 for `Create`, else 1 more than the deepest parent. It isn't in the operation; each app works it out.
 - An operation dated more than `PREKEY_FUTURE_SKEW` ahead of the clock waits. No rule of §6.3 uses `at_ms`; it's for the app, for `until`, and for the door of links.
 
@@ -164,12 +168,12 @@ Content types `0x28` to `0x2F`. Each is one part, also in a small group (the lar
 | 5 | `SetRole` | `account (32) ‖ role (1: 1 member, 2 admin) ‖ keys`. For 2 `keys` names at least one device, for 1 none |
 | 6 | `Mute` | `account (32) ‖ until_ms (8, 0 = without end) ‖ cutoffs` |
 | 7 | `Unmute` | `account (32) ‖ cutoffs`: from which counter each device is heard again |
-| 8 | `SetPolicy` | `fields (1: bit 0 write, bit 1 add; at least one) ‖ who_may_write (1) ‖ who_may_add (1) ‖ salt (8) ‖ count (2) ‖ (cut_id (8) ‖ seq (8)) × count`, ascending. A field that isn't named is 0 |
+| 8 | `SetPolicy` | `fields (1: bit 0 write, bit 1 add; at least one) ‖ who_may_write (1) ‖ who_may_add (1) ‖ salt (8) ‖ count (2) ‖ (cut_id (8) ‖ seq (8)) × count`, ascending, at most 2 000. A field that isn't named is 0. The list is there only if `who_may_write` is named and is 2; else `salt` and `count` are 0 |
 | 9 | `SetProfile` | `fields (1: bit 0 name, 1 description, 2 picture; at least one) ‖` the named ones, as in `Create`; the picture with its `has_picture`, so that it can be taken away |
-| 10 | `SetTimer` | `timer_s (4, 0 = off)` |
+| 10 | `SetTimer` | `timer_s (4)`: 0 for off, or 3 600 to 2 419 200, as in M1b's `0x08`. The same in `Create` |
 | 11 | `TransferOwner` | `to (32) ‖ good_until_ms (8) ‖ keys`, at least one device |
 | 12 | `Accept` | `op_hash (32)` of the offer |
-| 13 | `Devices` | `flags (1: bit 0 with the join key) ‖ manifest_hash (32) ‖ ObjectRef ‖ anchors ‖ keys ‖ m (1, 0..=32) ‖ device_id × m` revoked, ascending. `keys` names at least one device. The manifest's version is the header's |
+| 13 | `Devices` | `flags (1: bit 0 with the join key) ‖ manifest_hash (32) ‖ ObjectRef ‖ anchors ‖ keys ‖ m (1, 0..=32) ‖ device_id × m` revoked, ascending. `keys` names at least one device. No device is in both lists, none is all zeros. The manifest's version is the header's, and never 0 |
 | 14 | `RotateSecret` | `DERIVE(GROUP_SECRET_HASH, group_secret, 32) ‖ the same of door_key (32)`, zero if the door key stays |
 | 15, 16, 17 | `CreateLink`, `RevokeLink`, `OpenDoor` | M5b-2: `link_id (8)`, for 15 also `approval (1) ‖ max_uses (2) ‖ expiry_min (4) ‖ joins_per_hour (1)` |
 
@@ -253,12 +257,13 @@ S         = group_id ‖ reigns (2) ‖ owner (32) × reigns ‖ people (2)
 
 ### 5.1 `GroupObject`
 
-`nonce (24) ‖ XChaCha20-Poly1305(object_key, kind (1) ‖ bytes)`, AD `0x02 ‖ 0x12 ‖ group_id (32)`. At most 96 KB, in pieces under `object_tag(i)` like a manifest object (M5a §7.4). `object_key` is random.
+`nonce (24) ‖ XChaCha20-Poly1305(object_key, kind (1) ‖ bytes)`, AD `0x02 ‖ 0x12 ‖ group_id (32)`. At most 98 304 B, in pieces under `object_tag(i)` like a manifest object (M5a §7.4). `object_key` is random.
 
 | Kind | Bytes |
 |---|---|
 | 1 | one operation as in §4.1 |
 | 2 | the state, §5.2 |
+| 7 | more people of a state: `people (2) ‖ person × people`, §5.2 |
 | 3 | operations without keys and signatures: `(len (2) ‖ op_key_hash (32) ‖ join_key_hash (32, only for Devices with flag bit 0) ‖ fields before key) ×`, **in the order in which they came** to the one who writes it, so parents first |
 | 4 | the payload of long content, §2.3 |
 | 5 | a picture (M7) |
@@ -274,7 +279,7 @@ The object of a `Welcome`, kind 2:
 
 `person = account (32) ‖ role (1) ‖ muted (1) ‖ manifest_version (8) ‖ manifest_hash (32) ‖ ObjectRef ‖ anchors (at most 2) ‖ n (1) ‖ (device_id (16) ‖ op_key_hash (32)) × n`
 
-- 337 B for a person with 2 devices, so 250 are 84 KB in one object. More than 96 KB go on in objects of kind 2 that hold `people` alone (`what` 7).
+- 337 B for a person with 2 devices, so 250 are 84 KB in one object. What doesn't fit goes on in objects of kind 7 (`what` 7), and `people` in each counts its own.
 - A usual operation in the log object has about 270 B, so 250 `Add`s are 69 KB. *Its key's hash is new in this draft:* without it the newcomer couldn't say which operations have an effect. The order says which `Devices` came first.
 - The newcomer works the state out from the log by itself and compares it with `state`.
 
@@ -284,14 +289,14 @@ A `ReintroNotice` fragment (`0x16`) with `ver = 0x03`: `0x02 ‖ 0x03 ‖ nonce 
 
 ### 5.4 Between two linked members, channel `0x06`
 
-Only on a link that is bound to a device of the group. Each message is `ver (1) = 1 ‖ type (1) ‖ group_ref (8) ‖` fields. No stamp, no session: the link's encryption and its proof are enough, and nothing here is believed further than §1.5 says.
+Only on a link that is bound to a device of the group. The part header is the net channel's (M4 §2.2), and the type stands there and not in the body. The body is `ver (1) = 1 ‖ group_ref (8) ‖` fields. No stamp, no session: the link's encryption and its proof are enough, and nothing here is believed further than §1.5 says.
 
 | Type | Name | Fields |
 |---|---|---|
 | 1 | `Took` | `E (16) ‖ from (2) ‖ to (2) ‖ yes (1)` |
 | 2 | `Served` | `E (16) ‖ from (2) ‖ to (2) ‖ acks (2)` |
 | 3 | `AskObject` | `count (1, 1..=8) ‖ object_hash (32) × count` |
-| 4 | `Object` | `object_hash (32) ‖` a sealed `GroupObject` |
+| 4 | `Object` | `object_hash (32) ‖` one piece of the sealed `GroupObject`, in the form of M5a's `BackupPiece` (§7.4). One message for each piece, 14 at most |
 
 A device that isn't in the group answers nothing, as if the channel weren't there.
 
@@ -317,9 +322,11 @@ No net message of its own so far (`0x20` to `0x27` stay free). Three things from
 
 `Block` and `Unblock` don't change. A block by "This is Tom" is M5c's.
 
-**Device link, state records** (`DEVLINK_VERSION` 4), after `MailboxDuty`: 32 `Group` (`group_id ‖ secret ‖ the one before ‖ door_key ‖ the one before ‖ next_seq (8) ‖ joined_ms (8) ‖ flags (1)`), 33 `GroupOp` (as in §4.1, in the order in which they came), 34 `GroupReign` (`group_id ‖ number (2) ‖ op_hash` of the first `Accept`), 38 `GroupSaid` (`group_id ‖ account ‖ device ‖ op_key_hash`): what a device has said of itself in a session, 35 `GroupChain` (`group_id ‖ account ‖ device ‖ SenderKey payload`), 36 `GroupCutoff` (`group_id ‖ device ‖ highest seq (8)`), 37 `GroupMailbox` (the owner's `account_id (32) ‖` a `MailboxGroupKey` payload). *History:* 1 `Conversation` gets kind 2 with `peer` = `group_id`; 6 `GroupEnvelope` (`group_id ‖ received_ms (8) ‖ 400 B`).
+**Device link, state records** (`DEVLINK_VERSION` 4), after `MailboxDuty`: 32 `Group` (`group_id ‖ secret ‖ the one before ‖ door_key ‖ the one before ‖ next_seq (8) ‖ joined_ms (8) ‖ flags (1)`), 33 `GroupOp` (as in §4.1, in the order in which they came), 34 `GroupReign` (`group_id ‖ number (2) ‖ op_hash` of the first `Accept`), 38 `GroupSaid` (`group_id ‖ account ‖ device ‖ op_key_hash`): what a device has said of itself in a session, 35 `GroupChain` (`group_id ‖ account ‖ device ‖ SenderKey payload`), 36 `GroupCutoff` (`group_id ‖ account ‖ device ‖ highest seq (8)`), 37 `GroupMailbox` (the owner's `account_id (32) ‖` a `MailboxGroupKey` payload with `op` 1). *History:* 1 `Conversation` gets kind 2 with `peer` = `group_id`; 6 `GroupEnvelope` (`group_id ‖ received_ms (8) ‖ 400 B`).
 
 **Backup section 10** (`BACKUP_V2_VERSION` 4): `group_id (32) ‖ group_secret (32) ‖ door_key (32) ‖ name (1 + 64, zeros after it) ‖ joined_ms (8) ‖ flags (1)`, 170 B for each group.
+
+**The `flags` of 32, 46 and the backup** have no bit yet: always zero, and all others are refused.
 
 **Main store, migration 10**
 
@@ -331,8 +338,8 @@ No net message of its own so far (`0x20` to `0x27` stay free). Three things from
 | `grp_waiting` | `op_hash` | operations whose parents aren't here, at most 256 for each group and 1 MB |
 | `grp_said` | group, account, device | the key that the device has named for itself in a session |
 | `grp_person`, `grp_device` | group, account / device | the state as worked out. *Can be made anew from `grp_op`, `grp_reign` and `grp_said` at any time,* and a test does so |
-| `grp_chain` | group, device, gen | own and others' chains (sealed), skipped keys (sealed), who has which own one |
-| `grp_cutoff` | group, device | highest `seq` seen, and the cut-off if there is one |
+| `grp_chain` | group, account, device, gen | own and others' chains (sealed), skipped keys (sealed), who has which own one |
+| `grp_cutoff` | group, account, device | highest `seq` seen, and the cut-off if there is one |
 | `grp_envelope` | `E` | envelopes kept for others, 30 days, 16 MiB for each group |
 | `grp_mailbox` | owner, slot, i | keys that this device serves |
 | `grp_offer` | group | the open offer and its withdrawal (sealed) |
