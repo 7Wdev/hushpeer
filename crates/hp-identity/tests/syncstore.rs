@@ -2718,12 +2718,23 @@ fn an_unblock_that_comes_first_takes_the_contact_from_before_its_block() {
     syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &did, T0 + 40, &mut rng()).unwrap();
     let ops: Vec<SyncOp> = syncstore::waiting(&p.e.store, &on.device).unwrap().into_iter().filter_map(|w| w.op).collect();
     let of = |k: u8| ops.iter().find(|o| o.body.kind() == k).expect("made").encode().unwrap();
-    let to_n = |p: &mut Pair, bytes: &[u8]| syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, bytes, None, T0 + 50, &mut rng()).unwrap().effects;
-    assert_eq!(to_n(&mut p, &of(sync_kind::UNBLOCK)), vec![syncstore::Effect::ContactRemoved(did)]);
+    let to_n = |p: &mut Pair, bytes: &[u8]| {
+        let a = syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, bytes, None, T0 + 50, &mut rng()).unwrap();
+        (a.effects, a.waiting)
+    };
+    // a message of N's to D waits, and one to somebody else (§5.3; orch, issue #1, 8219843462)
+    let row = put_waiting(&p.n_store, &did, Some([1; 16]));
+    put_waiting(&p.n_store, &[0xC; 32], Some([2; 16]));
+    let gone = Dropped { rows: vec![row], bundles: vec![[1; 16]] };
+    assert_eq!(to_n(&mut p, &of(sync_kind::UNBLOCK)), (vec![syncstore::Effect::ContactRemoved(did)], gone), "the node hears which");
+    assert_eq!(account::waiting_rows(p.n_store.conn(), &did).unwrap(), Dropped::default());
+    assert_eq!(account::waiting_rows(p.n_store.conn(), &[0xC; 32]).unwrap().rows.len(), 1, "no other's");
     assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), None);
     // N's user adds D again before the Block comes
     full_contact(&mut p.n_store, &d, T0 + 60, 2);
-    assert!(to_n(&mut p, &of(sync_kind::BLOCK)).is_empty(), "nothing new");
+    put_waiting(&p.n_store, &did, Some([3; 16]));
+    assert_eq!(to_n(&mut p, &of(sync_kind::BLOCK)), (vec![], Dropped::default()), "nothing new");
+    assert_eq!(account::waiting_rows(p.n_store.conn(), &did).unwrap().rows.len(), 1, "what was written since stays");
     assert!(!blocked(&p.n_store, &did));
     assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), Some(false), "added again since");
 }
