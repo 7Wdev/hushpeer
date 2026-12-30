@@ -1027,6 +1027,93 @@ const _: () = assert!(
         <= MANIFEST_OBJECT_MAX
 );
 
+// ---------------------------------------------------------------- groups (M5b)
+//
+// docs/spec/M5b-groups.md §10 and M5b-layouts.md. None is in HLD §17; the times and numbers of
+// passing on stay provisional until `hp-sim` has shown them (piece S).
+
+/// Groups of one account. 50 once it's shown that relays carry it (§3.2).
+pub const GROUPS_MAX: usize = 20;
+/// Up to this many devices a group uses the sessions of 1:1 chats; above it sender keys (§5).
+pub const GROUP_PAIRWISE_MAX: usize = 24;
+/// A group that has shrunk goes back to the sessions at this many devices (§5.2).
+pub const GROUP_PAIRWISE_BACK: usize = 16;
+/// Arcs that a device cuts its own into (§1.5, rule 2) if it makes a stamp in less than
+/// `GROUP_FAST_STAMP`, and otherwise.
+pub const GROUP_PARTS: usize = 24;
+pub const GROUP_PARTS_SLOW: usize = 8;
+pub const GROUP_FAST_STAMP: Duration = Duration::from_millis(100);
+/// An arc is good for this long after the message's `sent_ms` (§1.5, rule 5).
+pub const GROUP_ARC_LIFE: Duration = secs(MIN);
+/// No ack for this long, so the arc goes to another device in it (§1.5, rule 4).
+pub const GROUP_HAND_WAIT: Duration = Duration::from_millis(4_500);
+/// A linked device says within this time that it took an arc (§1.5, rule 2).
+pub const GROUP_SHARE_WAIT: Duration = secs(1);
+/// And within this one that it has served it.
+pub const GROUP_SERVED_WAIT: Duration = secs(15);
+/// The anchor looks for a tag again after this long, up to `GROUP_LOOK_TIMES` in all (§1.5, rule 7).
+pub const GROUP_LOOK_AGAIN: Duration = secs(5);
+pub const GROUP_LOOK_TIMES: u32 = 3;
+/// The writer sets up with those who haven't come after this long (§5.3).
+pub const GROUP_SETUP_WAIT: Duration = secs(10 * MIN);
+/// Notices of new writers that a device answers in a day, in all groups together (§5.3).
+pub const GROUP_SETUPS_DAY: u32 = 30;
+/// Messages of one device that others pass on in `GROUP_RATE_WINDOW`, and in a day (§3.3).
+pub const GROUP_RATE: u32 = 60;
+pub const GROUP_RATE_WINDOW: Duration = secs(10 * MIN);
+pub const GROUP_RATE_DAY: u32 = 1_000;
+/// Envelopes that don't open and are passed on all the same, for each group in `GROUP_RATE_WINDOW`
+/// (layouts §2.2).
+pub const GROUP_BLIND: u32 = 10;
+/// Envelopes kept for others: how long, and how much for each group (§5.5).
+pub const GROUP_KEEP: Duration = secs(30 * DAY);
+pub const GROUP_KEEP_BYTES: u64 = 16 * MIB;
+/// Doors of a group, and how long a door key is in use; the one before is kept as long again (§4).
+pub const GROUP_DOORS: usize = 3;
+pub const GROUP_DOOR_ROTATION: Duration = secs(90 * DAY);
+/// An offer of the group can be accepted for this long, and is taken back after `GROUP_OFFER_BACK`
+/// (§6.6).
+pub const GROUP_OFFER_FOR: Duration = secs(5 * DAY);
+pub const GROUP_OFFER_BACK: Duration = secs(7 * DAY);
+/// Message keys kept of one chain for numbers that were passed over (layouts §2.2).
+pub const GROUP_SKIP_MAX: u32 = 1_000;
+/// How long a group's object lies at its author's anchors (layouts §5.1).
+pub const GROUP_OBJECT_HOLD: Duration = secs(3 * DAY);
+/// Parts of one group message (layouts §2.1).
+pub const GROUP_PARTS_MAX: u8 = 8;
+/// `seq ‖ part ‖ parts ‖ state_tag ‖ secret_id`.
+pub const GROUP_PART_HEADER_LEN: usize = 8 + 1 + 1 + 8 + 4;
+/// The plaintext of an envelope `0x17`: `signature ‖ len ‖ GroupPart ‖ zeros`.
+pub const GROUP_PLAIN_LEN: usize = ENVELOPE_LEN - 1 - 4 - 8 - AEAD_TAG_LEN;
+/// Content bytes of a part in an envelope `0x17`.
+pub const GROUP_PART_DATA_BIG: usize = GROUP_PLAIN_LEN - 64 - 2 - GROUP_PART_HEADER_LEN;
+/// Content bytes of a part in a device message `0x06`, and in one that names the device that wrote it.
+/// A ratchet body has room for one braid piece beside it, as always.
+pub const GROUP_PART_DATA_SMALL: usize = RATCHET_BODY_LEN - PQ_PIECE_LEN - 2 - 2 - 8 - GROUP_PART_HEADER_LEN;
+pub const GROUP_PART_DATA_RESENT: usize = GROUP_PART_DATA_SMALL - DEVICE_ID_LEN;
+/// The largest operation, whole (layouts §4.1).
+pub const GROUP_OP_MAX: usize = 40 * KIB as usize;
+/// Parents of one operation.
+pub const GROUP_OP_PARENTS_MAX: usize = 8;
+/// Accounts of one `Add`.
+pub const GROUP_ADD_MAX: usize = 16;
+/// Devices in the cut-off of one account: those of its manifest and those revoked.
+pub const GROUP_CUT_MAX: usize = MANIFEST_MAX_DEVICES as usize + MANIFEST_MAX_REVOKED as usize;
+/// Devices in the cut-off of a whole group.
+pub const GROUP_CUT_ALL_MAX: usize = GROUP_MAX_MEMBERS as usize * MANIFEST_MAX_DEVICES as usize;
+/// The largest sealed `GroupObject` (layouts §5.1), as a manifest object.
+pub const GROUP_OBJECT_MAX: usize = MANIFEST_OBJECT_MAX;
+/// Ids in one `Ask`, for messages and for operations.
+pub const GROUP_ASK_MESSAGES: usize = 24;
+pub const GROUP_ASK_OPS: usize = 6;
+/// Heads of the log and of the message graph in one `Heads`.
+pub const GROUP_HEADS_OPS: usize = 4;
+pub const GROUP_HEADS_MESSAGES: usize = 8;
+/// Objects asked for in one message between two linked members.
+pub const GROUP_LINK_ASK_MAX: usize = 8;
+const _: () = assert!(GROUP_PLAIN_LEN == 371 && GROUP_PART_DATA_BIG == 283 && GROUP_PART_DATA_SMALL == 233 && GROUP_PART_DATA_RESENT == 217);
+const _: () = assert!(GROUP_CUT_MAX == 40);
+
 #[cfg(test)]
 mod tests {
     use super::*;

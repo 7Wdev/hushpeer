@@ -119,6 +119,25 @@ pub enum Field {
     PairMade,
     /// An all-zero pair key.
     PairKey,
+    // M5b (docs/spec/M5b-layouts.md)
+    /// `part` and `parts` of a `GroupPart`, or data that doesn't fill a part that isn't the last.
+    GroupPart,
+    /// An operation's kind, or one whose layout isn't settled yet.
+    GroupOp,
+    /// An operation about its own author that only another one may write.
+    GroupSelf,
+    /// A `group_id` where none may be, or none where one has to be.
+    GroupId,
+    /// Parents of an operation: their number.
+    GroupParent,
+    /// A cut-off's list: its number or its order.
+    GroupCut,
+    /// The accounts of an `Add`.
+    GroupAccount,
+    /// A length or a count of a group's object or list.
+    GroupLen,
+    /// A field of a group's message or record outside its range.
+    GroupValue,
 }
 
 /// What went wrong.
