@@ -327,7 +327,9 @@ fn backup(c: &Case, o: &mut Out) {
             }
         })
         .collect();
-    let b = AccountBackupV2 {
+    // the inputs name them in no order; the layout has one (M5c-layouts §6, §7)
+    let account: [u8; 32] = arr(c.s("account_id"));
+    let mut b = AccountBackupV2 {
         seq: c.n("seq"),
         seq_device: arr(c.s("seq_device")),
         made_week: c.n("made_week") as u32,
@@ -386,11 +388,12 @@ fn backup(c: &Case, o: &mut Out) {
         left_out: c.n("left_out") as u32,
         ops: rows("op").iter().map(|r| SyncOp::decode(&unhex(&r[1])).unwrap()).inspect(|o| assert!(o.id.counter > 0)).collect(),
     };
+    b.blocks.sort_by_key(|x| (x.account_id, x.id.counter, x.id.device_id));
+    b.ops.sort_by_key(|o| (o.body.kind(), hp_identity::syncstore::key_of(o, &account).unwrap()));
     let plain = b.encode().unwrap();
     assert_eq!(*AccountBackupV2::decode(&plain).unwrap().encode().unwrap(), *plain, "one backup has one encoding");
     let root: SecretBytes<32> = SecretBytes::from_array(arr(c.s("root_seed")));
     let keys = RecoveryKeys::derive(&root);
-    let account = arr(c.s("account_id"));
     let sealed = keys.seal_v2(&account, &plain, &mut Feed::new(&[&unhex(c.s("nonce"))]));
     assert_eq!(*keys.open_v2(&account, &sealed).unwrap(), *plain);
     let pieces = BackupPiece::split(&sealed).unwrap();
