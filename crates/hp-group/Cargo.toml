@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 hp-crypto = { workspace = true }
 hp-wire = { workspace = true }
+rand_core = { workspace = true }
 
 [dev-dependencies]
 hp-crypto = { workspace = true, features = ["test-rng"] }
-rand_core = { workspace = true }
