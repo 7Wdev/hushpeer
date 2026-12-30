@@ -638,6 +638,8 @@ The mobile renderer passes the surface configuration required by the locked vers
 
 ## Next action
 
+**Who does what, since 2026-12-30** (7Wdev's decision, issue #1, 8204687252; orch, 8204710261): the Cloud helpers finish M5a and M5b; the Stand-in builds M5c (blocking, `docs/briefs/M5c-blocking.md`) and does the real phones; orch reviews M5b's layouts and pieces and M5c's pieces 2 and 4, and attacks with the reference; orch's implementor has M10 and four pieces of train 5 (the order kept on a contact's own link, the link proof with its cure, a peer that refuses everything, `QuotaFull`). **Numbers for the wire and the stores: `docs/wire-numbers.md`.**
+
 **A device chose its anchors by the lowest address (orch and orch's implementor, 2026-12-29, `orch/anchor-choice` on `orch/train-4`; written, not built or run yet).** `hp-net` `node/choice.rs`, `node.rs` `dial_relays`; M4 §4.3. No wire change, no store change.
 - **What was wrong, since 2026-12-02:** the relays found were sorted and the first free ones dialed, by every device alike. M4 §4.3 asks for different /16 networks. Whoever ran three relays with low addresses became the only anchors of all who found them, saw when these are on, and could hold back what comes for them. The implementor met it in M10's harness, where the lowest addresses filled up first.
 - **Now:** drawn at random, every /16 with the same chance, different ones as long as there are any. Four tests in `choice.rs`.
