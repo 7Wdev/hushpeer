@@ -1,6 +1,6 @@
 # M6 spec: Bluetooth links (`hp-link-ble`, HLink)
 
-**Status: third draft, 2026-12-30, for an owner, with orch's first review (issue #1, 8205484202: §3, §7 and §13 read), by a Cloud helper from `docs/briefs/M6-bluetooth.md`. Not approved; no product code before an owner's yes.** Written against `main` e52497cb. orch and the Stand-in have answered the questions of §12; 2, 13 and the phones of 12 are the owners'. orch's answers to §13 stand there.
+**Status: third draft, 2026-12-30, with orch's first review (issue #1, 8205484202: §3, §7 and §13 read), by a Cloud helper from `docs/briefs/M6-bluetooth.md`. Not approved; the owner leaves the approval to orch and the Stand-in (2026-12-30), and no product code before both have given it.** Written against `main` e52497cb. orch and the Stand-in have answered the questions of §12, but for 13, which is new; the phones of 12 are the owners'. orch's answers to §13 stand there.
 
 *How sure a statement is:* **[sim]** ran in `hp-sim`; **[calc]** worked out from constants; **[read]** read in the code or in a system's documents, not tried; **[S2]** only a real radio can tell, and the number stays open until the Bluetooth test (§11) has it. Nothing here was tried on a radio.
 
@@ -411,7 +411,7 @@ In the order of what hangs on it. Phone models and Android versions beside every
 
 ## 12. Questions for an owner
 
-Each with what we'd pick and why. **The owner leaves them to orch and the Stand-in (2026-12-30).** 12 is about who has a phone to lend, so it stays with the owners. The approval of the whole spec stays with them, too.
+Each with what we'd pick and why. **The owner leaves them to orch and the Stand-in (2026-12-30).** 12 is about who has a phone to lend, so it stays with the owners. The approval of the whole spec is orch's and the Stand-in's as well; what they want to know from the owner they ask.
 
 **The answers** (orch, 8217466793 and 8219626856; the Stand-in, 8219597625):
 
@@ -422,8 +422,9 @@ Each with what we'd pick and why. **The owner leaves them to orch and the Stand-
 | 5, battery | our pick, both, as **targets** until a phone has shown them |
 | 7, Android 8 to 11 | our pick, both |
 | 11, `jni` | yes, both; it's in `Cargo.lock` through other packages. The owners see it with the whole spec |
-| **2, a contact nearby** | **changed: not for somebody who is blocked** (§7.4). Both forms are before the owners, with what the new one costs |
-| 12, the phones; 13, the link | the owners |
+| **2, a contact nearby** | **changed: not for somebody who is blocked** (§7.4). Form A, with what it costs; B is written down beside it |
+| 12, the phones | the owners |
+| 13, the link | open: orch and the Stand-in |
 
 1. **When two phones meet again within a day, may they take a shortcut?** The design has one. It would let any stranger's phone know yours again for 24 hours, and it leaves out the post-quantum step. **Our pick: no shortcut.** The full greeting takes about a tenth of a second at the speed the design counts with.
 2. **Every contact of yours can notice when you're within some 30 m of them, also of a small device that they've left somewhere.** It follows from how messages find their way. The other way is to have no Bluetooth. **For a contact, both agents and we would accept it, and say it in the app** where a contact is added. **For somebody you have blocked there are two ways:**

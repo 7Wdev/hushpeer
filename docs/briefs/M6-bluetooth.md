@@ -67,7 +67,7 @@ M5a and M5b go first for everybody (an owner, 2026-12-30), and M5c with the Stan
 
 ## New dependencies
 
-`windows` and `bluer` are named in HLD §7.1. `jni` isn't: it's in the tree through `vendor/gpui-mobile` (0.22), and piece 4 needs it. *An owner approves it with the spec.*
+`windows` and `bluer` are named in HLD §7.1. `jni` isn't: it's in the tree through `vendor/gpui-mobile` (0.22), and piece 4 needs it. *It's approved with the spec; orch and the Stand-in have said yes.*
 
 ## Acceptance
 
