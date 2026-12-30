@@ -163,6 +163,25 @@ fn a_writer_cuts_the_whole_ring_among_those_who_are_on() {
     assert_eq!(copies.len(), 24 + beside);
 }
 
+/// Piece S's trap: with one device believed to be on, "one part" of the ring would be `from == to`,
+/// the empty arc, and nobody would get the message.
+#[test]
+fn with_one_device_on_its_arc_is_all_the_rest() {
+    for only in [1, 7, 199] {
+        let off: Vec<usize> = (1..200).filter(|i| *i != only).collect();
+        let mut o = One::new(200, &[], &off);
+        let out = o.write();
+        let (copies, _) = o.copies(out);
+        let places = o.places();
+        assert_eq!((copies[0].0, copies.len()), (only, 1));
+        assert!((1..200).filter(|i| places[*i] != places[0]).all(|i| copies[0].1.contains(places[i])));
+    }
+    // and with none at all everybody gets a copy
+    let mut o = One::new(200, &[], &(1..200).collect::<Vec<_>>());
+    let out = o.write();
+    assert_eq!(o.copies(out).0.len(), 199);
+}
+
 #[test]
 fn a_slow_device_cuts_it_in_eight() {
     let mut o = One::new(500, &[], &[]);
