@@ -381,6 +381,15 @@ fn after_a_leave_alone_a_new_chain_comes_once_an_hour() {
     assert!(!turn(&mut net, true));
     net.now += 1;
     assert!(net.own.ready(1, net.now, &mut net.rng).unwrap(), "it was only put off");
+    // left, back within the hour, and removed before it asked for a key: it has the old one still
+    net.own.members(&devs(0..=3), &BTreeSet::new());
+    net.say(b"x");
+    net.own.members(&devs(0..=2), &devs([3]));
+    assert!(!net.own.due(1, net.now));
+    net.own.members(&devs(0..=3), &BTreeSet::new());
+    net.own.members(&devs(0..=2), &BTreeSet::new());
+    assert!(net.own.due(1, net.now));
+    net.say(b"x");
     // once somebody is out who had it, a leave after that changes nothing of it
     net.own.members(&devs(0..=3), &BTreeSet::new());
     net.say(b"x");
@@ -476,6 +485,18 @@ fn chains_that_nobody_comes_for_go() {
     net.now += 7 * DAY;
     net.own.tidy(net.now);
     assert!(net.own.owed().is_empty() && net.own.due(1, net.now));
+}
+
+/// Whoever joined after the last message of a chain has nothing to get from it.
+#[test]
+fn a_chain_goes_that_a_newcomer_would_read_nothing_with() {
+    let mut net = Net::new(1);
+    net.say(b"x");
+    net.own.members(&devs([0, 1, 2]), &BTreeSet::new());
+    net.own.members(&devs([0, 2]), &BTreeSet::new());
+    net.own.ready(1, net.now, &mut net.rng).unwrap();
+    assert!(net.own.over.is_empty());
+    assert_eq!(net.own.give(&dev(2)).len(), 1);
 }
 
 // ---------------------------------------------------------------------------------- what is told
@@ -726,4 +747,48 @@ fn cost() {
     r.open(&GroupEnvelope { arc: Arc::default(), hint: [1; 8], sealed: Box::new([0; GROUP_PLAIN_LEN + 16]) }, net.now);
     println!("rubbish: {:?}", t.elapsed());
     println!("rows: {} B with 399 kept keys, own {} B", r.save(&dev(0)).unwrap().len(), net.own.save().len());
+}
+
+/// The envelope that the reference made from the text of the layouts alone (`orch/ref-sessions`
+/// 5b174fbf, `m5b-layouts.txt`, row 2.2): ours is the same to the last byte, and opens.
+#[test]
+fn an_envelope_is_the_references() {
+    // its made-up inputs are ascending bytes
+    fn up<const N: usize>(first: u8) -> [u8; N] {
+        core::array::from_fn(|i| first.wrapping_add(i as u8))
+    }
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+    let (group, writer) = (up::<32>(0x70), MemberDevice { account: up(0xB0), device: up(0xD0) });
+    let mut own = Own::new(group, writer, 7);
+    own.members(&devs([1]), &BTreeSet::new());
+    let saved = own.save();
+    // the same state with the reference's chain in it, at generation 3 and number 5
+    let at = saved.len() - 5;
+    let mut v = saved[..at].to_vec();
+    let generation = 1 + 32 + 48 + 8;
+    v[generation..generation + 4].copy_from_slice(&3u32.to_be_bytes());
+    v.push(1);
+    v.extend_from_slice(&0u32.to_be_bytes());
+    v.extend_from_slice(&3u32.to_be_bytes());
+    v.extend_from_slice(&5u32.to_be_bytes());
+    v.extend_from_slice(&0u64.to_be_bytes());
+    v.extend_from_slice(&up::<32>(0x11));
+    v.extend_from_slice(&up::<32>(0x22));
+    v.push(1);
+    v.extend_from_slice(&up::<32>(0x33));
+    v.extend_from_slice(&0u32.to_be_bytes());
+    let mut own = Own::load(&v).unwrap();
+    let key = own.give(&dev(1)).remove(0);
+    assert_eq!(key.sign_pub[..], hex("4e30e537da0d74adc0642b2c330da7732994c460585e39a70a1dd511a608c47b"));
+    let e = own.write(&hex("0168656c6c6f2067726f7570"), up(5), hex("ac6e8181").try_into().unwrap(), 0, &mut TestRng::seeded(1)).unwrap().envelopes.remove(0);
+    assert_eq!(e.hint[..], hex("75ed0e2a6dd0ffd9"));
+    // `E` is a hash of all of it but the arc
+    assert_eq!(crypto::envelope_name(&e.without_arc())[..], hex("bc58d1899d1cc8bd1f687f8523c7f222"));
+    let next = own.give(&dev(1)).remove(0);
+    assert_eq!((next.n, &next.chain_key.expose_secret()[..]), (6, &hex("16e4e3c3d0f877f33d8958a71d1aa4089b3d54395f9d7ccbf39085f8b03a958d")[..]));
+    let mut t = Theirs::new(group);
+    assert_eq!(t.learn(writer, &key, 0), Learned::New);
+    assert_eq!(data(t.open(&e, 0)), hex("0168656c6c6f2067726f7570"));
 }

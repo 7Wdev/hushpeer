@@ -110,10 +110,8 @@ impl Own {
         if let Some(c) = &mut self.chain {
             c.mark(&new, next_seq);
         }
-        // it can have had this chain before it was out
-        for d in &new {
-            self.has.remove(d);
-        }
+        // Whoever left and is back within the hour has the old chain still, so `has` keeps them: if
+        // they are removed then, a new one has to come at once.
         self.members.clone_from(now);
         self.members.remove(&self.me);
         self.drop_over(None);
