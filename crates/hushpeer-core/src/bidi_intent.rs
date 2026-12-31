@@ -1092,10 +1092,10 @@ impl Model {
 /// phrases, log word ratio, run balance, quotation frame, RTL opening, LTR opening, clause
 /// words, log phrase ratio, governed switches, RTL and LTR first word of a quiet message, prior of a quiet message.
 pub const MODEL: Model = Model {
-    bias: 0.316,
+    bias: 0.347,
     weights: [
-        0.334, 0.099, 0.022, 0.332, 0.603, -0.212, 0.040, -0.158, 0.165, 0.148, 0.247, 0.199, 0.343, 0.154,
-        0.143, -0.611, 0.827, -0.538, 0.412, 0.465, 0.299, 0.003, -0.174, 3.584,
+        0.319, 0.174, -0.001, 0.321, 0.613, -0.108, 0.059, -0.098, -0.150, 0.153, -0.010, 0.221, 0.283, 0.274,
+        -0.214, -0.566, 0.664, -0.301, 0.563, 0.565, 0.167, -0.004, -0.224, 3.584,
     ],
 };
 
@@ -1104,10 +1104,10 @@ pub const MODEL: Model = Model {
 /// conversation counts as in [`MODEL`]. Printed by the same trainer.
 #[allow(clippy::approx_constant)] // -2.718 was learnt; it has nothing to do with e.
 pub const WRITING: Model = Model {
-    bias: 0.666,
+    bias: 0.998,
     weights: [
-        -0.789, 0.306, 0.337, 0.262, 1.705, 0.035, 0.767, -0.412, 0.391, 0.148, -0.616, 1.712, 0.232, 1.114,
-        1.677, -2.718, 2.387, -1.476, 1.073, 1.225, 1.087, 0.003, -0.735, 7.200,
+        -0.866, 0.446, 0.159, 0.215, 1.697, 0.272, 0.849, -0.162, -0.265, 0.153, -0.997, 1.954, 0.093, 1.335,
+        0.413, -2.926, 2.034, -0.887, 1.428, 1.392, 0.852, -0.004, -0.904, 7.200,
     ],
 };
 
