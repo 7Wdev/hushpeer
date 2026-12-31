@@ -22,25 +22,25 @@ const SEARCH_MS: u64 = 600_000;
 type Hint = [u8; 8];
 
 /// The key of a number that was passed over. The chain's own key is further on already.
-struct Skipped {
+pub(super) struct Skipped {
     key: Key,
     nonce: [u8; 24],
     since_ms: u64,
 }
 
-struct Chain {
+pub(super) struct Chain {
     from: MemberDevice,
     generation: u32,
     /// The number that we were told it from.
     first: u32,
     /// The number that `key` is for; `SENDER_KEY_ROTATION_MSGS` after the last one.
-    n: u32,
+    pub(super) n: u32,
     key: Key,
     hint_key: Key,
     sign_pub: [u8; 32],
     next_seq: u64,
     told_ms: u64,
-    skipped: BTreeMap<u32, Skipped>,
+    pub(super) skipped: BTreeMap<u32, Skipped>,
 }
 
 /// What a `SenderKey` was.
@@ -73,10 +73,10 @@ pub enum Opens {
 pub struct Theirs {
     group_id: [u8; 32],
     /// By a number of our own.
-    chains: BTreeMap<u32, Chain>,
+    pub(super) chains: BTreeMap<u32, Chain>,
     next_id: u32,
     /// Hint, chain, number: of everything passed over, and of the next `AHEAD` of each chain.
-    index: BTreeSet<(Hint, u32, u32)>,
+    pub(super) index: BTreeSet<(Hint, u32, u32)>,
     /// When a search found nothing.
     searched: VecDeque<u64>,
 }
@@ -258,7 +258,7 @@ impl Theirs {
         all.into_iter().map(|c| (c.from, SenderKey { generation: c.generation, n: c.n, chain_key: wire(&c.key), hint_key: wire(&c.hint_key), sign_pub: c.sign_pub, next_seq: c.next_seq })).collect()
     }
 
-    fn of<'a>(&'a self, from: &'a MemberDevice) -> impl Iterator<Item = (u32, &'a Chain)> + 'a {
+    pub(super) fn of<'a>(&'a self, from: &'a MemberDevice) -> impl Iterator<Item = (u32, &'a Chain)> + 'a {
         self.chains.iter().filter(move |(_, c)| c.from == *from).map(|(id, c)| (*id, c))
     }
 

@@ -40,10 +40,10 @@ struct Mark {
     whom: BTreeSet<MemberDevice>,
 }
 
-struct Chain {
+pub(super) struct Chain {
     generation: u32,
     /// The number of the next envelope, which `key` is for.
-    n: u32,
+    pub(super) n: u32,
     key: Key,
     hint_key: Key,
     /// The seed of the signing key. `None` once the chain is over: it's kept for its marks alone.
@@ -58,18 +58,18 @@ struct Chain {
 pub struct Own {
     group_id: [u8; 32],
     me: MemberDevice,
-    members: BTreeSet<MemberDevice>,
+    pub(super) members: BTreeSet<MemberDevice>,
     next_seq: u64,
     /// Of the last chain made.
-    generation: u32,
-    chain: Option<Chain>,
+    pub(super) generation: u32,
+    pub(super) chain: Option<Chain>,
     /// Who has the present chain.
     has: BTreeSet<MemberDevice>,
     stale: Option<Stale>,
     /// When a chain was made last because of a `Leave` alone.
     leave_ms: Option<u64>,
     /// Chains that are over while somebody hasn't asked for them yet, oldest first.
-    over: Vec<Chain>,
+    pub(super) over: Vec<Chain>,
 }
 
 /// One message, sealed.
@@ -158,6 +158,11 @@ impl Own {
         self.stale = None;
         self.drop_over(Some(now_ms));
         Ok(true)
+    }
+
+    /// Once an hour or so, for a group that nobody writes in here.
+    pub fn tidy(&mut self, now_ms: u64) {
+        self.drop_over(Some(now_ms));
     }
 
     /// Who hasn't the present chain, or one before it that they should have.
