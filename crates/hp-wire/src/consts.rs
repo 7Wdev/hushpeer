@@ -1058,6 +1058,8 @@ pub const GROUP_LOOK_TIMES: u32 = 3;
 pub const GROUP_SETUP_WAIT: Duration = secs(10 * MIN);
 /// Notices of new writers that a device answers in a day, in all groups together (§5.3).
 pub const GROUP_SETUPS_DAY: u32 = 30;
+/// Of those, notices of one account (§5.3).
+pub const GROUP_SETUPS_ACCOUNT_DAY: u32 = 2;
 /// Messages of one device that others pass on in `GROUP_RATE_WINDOW`, and in a day (§3.3).
 pub const GROUP_RATE: u32 = 60;
 pub const GROUP_RATE_WINDOW: Duration = secs(10 * MIN);

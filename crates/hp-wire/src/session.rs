@@ -765,6 +765,14 @@ impl ContentObject {
     }
 
     pub fn decode(input: &[u8]) -> Result<Self> {
+        let c = Self::decode_frame(input)?;
+        Content::parse(&c)?;
+        Ok(c)
+    }
+
+    /// The object without a look at its type or payload: for the control objects of groups, whose types
+    /// [`Content`] doesn't have (M5b layouts §3).
+    pub fn decode_frame(input: &[u8]) -> Result<Self> {
         let mut r = Reader::new(input);
         if r.u8()? != 0x01 {
             return Err(WireError::new(ErrorKind::UnknownVersion, 0));
@@ -786,9 +794,7 @@ impl ContentObject {
         let len = usize::from(r.u16()?);
         let payload = r.bytes(len)?.to_vec();
         r.finish()?;
-        let c = Self { ctype, sent_ms, parents, payload };
-        Content::parse(&c)?;
-        Ok(c)
+        Ok(Self { ctype, sent_ms, parents, payload })
     }
 }
 

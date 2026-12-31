@@ -13,6 +13,7 @@ use hp_wire::consts::{
     SESSIONS_HELD_MAX, SESSIONS_PER_PEER_DEVICE, SESSION_RETIRE_AFTER, SETUP_HOLD_MAX, SETUP_HOLD_PER_SENDER, SKIPPED_KEY_LIFETIME, SESSION_NUMBER_LIMIT,
     UNPROVEN_HELD_BYTES, UNPROVEN_HELD_MAX, UNPROVEN_HELD_TOTAL, UNPROVEN_HELD_TOTAL_BYTES,
 };
+use hp_wire::group::{GroupPart, DTYPE_GROUP};
 use hp_wire::session::{ctype, Content, ContentChunk, ContentObject, DeviceMessage, DmBody, Envelope, Fragment, SetupMode, ETYPE_INVITE_BUNDLE, ETYPE_REINTRO, ETYPE_REQUEST, ETYPE_SETUP};
 use hp_wire::{ContactRequest, InviteKind, SecretKey32};
 use rand_core::CryptoRng;
@@ -20,6 +21,8 @@ use rand_core::CryptoRng;
 use crate::ec::HkKind;
 use crate::error::{SessionError, Trace};
 use crate::graph::{message_id, Graph, Node};
+pub use crate::member::GroupSaid;
+use crate::member::Groups;
 pub use crate::pending::{fragment, Acked, Bringer, Under};
 use crate::pending::{object_id, Added, Arrived, Pending};
 use crate::session::{hint, Session, Status, DAY_MS};
@@ -109,6 +112,15 @@ pub enum Event {
     /// Contact `conv`'s own device `device` sent an object again that is in the graph already, in a
     /// new envelope. M1a §5.4: its sender may still wait for the receipt. Not a transcript record.
     Again { device: [u8; 16], conv: [u8; 32], ctype: u8, id: [u8; 8] },
+    /// A part of a message to group `group_id`, from a member's session (M5b layouts §2.1). `device`
+    /// wrote it; `direct`: it's the session's own peer device, and not another one of the same account
+    /// that sends it again. `former`: this device's log no longer has the account in the group; what it
+    /// wrote before may count (M5b spec §6.5). Whether the counter is new, whether somebody is muted and
+    /// what the content may do is for `hp-group`. Not a transcript record.
+    GroupPart { group_id: [u8; 32], account: [u8; 32], device: [u8; 16], direct: bool, former: bool, part: Box<GroupPart> },
+    /// A control object of a group (M5b layouts §3), from the session's own peer device, which is a
+    /// member's. Not a transcript record.
+    GroupControl { group_id: [u8; 32], account: [u8; 32], device: [u8; 16], state_tag: [u8; 8], sent_ms: u64, said: GroupSaid },
 }
 
 /// The payload of a control object: it may hold secrets (invite seeds, mailbox keys, the own
@@ -149,7 +161,7 @@ pub fn peer_may_send(ct: u8) -> bool {
     matches!(ct, ctype::TEXT | ctype::REPLY | ctype::REACTION | ctype::EDIT | ctype::DELETE | ctype::DISAPPEARING | ctype::TEXT_PREVIEW)
 }
 
-struct Rec<'a>(&'a mut Vec<Event>);
+pub(crate) struct Rec<'a>(pub(crate) &'a mut Vec<Event>);
 impl Trace for Rec<'_> {
     fn key(&mut self, name: &str, v: &[u8]) {
         self.0.push(Event::Key(name.to_string(), v.to_vec()));
@@ -388,6 +400,11 @@ pub struct Device {
     /// When a setup last claimed a device that its account's manifest does not list, for each account
     /// that setups are held for ([`Self::held_senders`]). In memory only.
     unlisted: BTreeMap<[u8; 32], u64>,
+    /// The groups of this device, their members' devices, and what each was told (M5b). Set by the
+    /// driver ([`Device::set_groups`], [`Device::set_member_devices`]) at a start before anything is
+    /// delivered, like the blocklist: a session with a member is otherwise like any other. Not
+    /// serialised.
+    pub(crate) groups: Groups,
     /// Messages dropped because of the blocklist.
     pub dropped_blocked: u64,
     /// Message rows whose content did not decode at the last `store::load`, loaded without
@@ -491,7 +508,7 @@ impl SetupKeysB for BKeys<'_> {
     }
     fn initiator_dik(&self, account: &[u8; 32], device: &[u8; 16]) -> Option<XWingPublicKey> {
         self.claim.set(Some((*account, *device)));
-        self.d.known.iter().find(|k| &k.account == account && &k.device_id == device).map(|k| k.dik_pub.clone())
+        self.d.known_device(account, device).map(|k| k.dik_pub.clone())
     }
     fn own_account(&self) -> [u8; 32] {
         self.d.account
@@ -571,6 +588,7 @@ impl Device {
             link_devices: BTreeSet::new(),
             no_manifest: BTreeSet::new(),
             unlisted: BTreeMap::new(),
+            groups: Groups::default(),
             dropped_blocked: 0,
             unreadable_rows: 0,
             #[cfg(feature = "testkit")]
@@ -739,7 +757,7 @@ impl Device {
     }
 
     /// Deletes a session, with what belongs to it alone.
-    fn remove_session(&mut self, id: &[u8; 16]) {
+    pub(crate) fn remove_session(&mut self, id: &[u8; 16]) {
         self.sessions.retain(|s| &s.id != id);
         self.quiet.remove(id);
         self.setups.remove(id);
@@ -867,6 +885,7 @@ impl Device {
         self.drop_contents(|p| &p.sender_account == account && &p.sender_device == device);
         self.drop_held_setups(|h| &h.account == account && &h.device == device);
         self.known.retain(|k| !(&k.account == account && &k.device_id == device));
+        self.groups.forget_device(account, device);
     }
 
     /// The highest number of any session with a peer device (M1b §3.7 rule 1); 0 for none. For
@@ -1090,7 +1109,7 @@ impl Device {
                 self.unsee(ETYPE_SETUP, &h.setup);
                 continue;
             }
-            if !self.known.iter().any(|k| k.account == h.account && k.device_id == h.device) {
+            if self.known_device(&h.account, &h.device).is_none() {
                 self.held_setups.push(h);
                 continue;
             }
@@ -1113,9 +1132,9 @@ impl Device {
 
     /// A setup claiming an unlisted device of `account` may be held: the account is known (a
     /// contact's or the own manifest, a contact without one here, a joiner's inviter, or what an
-    /// unproven session claims to be) and not blocked.
+    /// unproven session claims to be) and not blocked; or it's a member of a group.
     fn holds_for(&self, account: &[u8; 32]) -> bool {
-        !self.blocked.contains(account) && (self.known.iter().any(|k| &k.account == account) || self.no_manifest.contains(account) || self.unproven.values().any(|a| a == account))
+        self.groups.has(account) || !self.blocked.contains(account) && (self.known.iter().any(|k| &k.account == account) || self.no_manifest.contains(account) || self.unproven.values().any(|a| a == account))
     }
 
     /// Takes a place for a setup that opened and gave no session (`SetupPlace`; caps by orch, issue
@@ -1226,7 +1245,7 @@ impl Device {
         core::mem::take(&mut self.changed).into_iter().collect()
     }
 
-    fn reindex(&mut self, sid: [u8; 16]) {
+    pub(crate) fn reindex(&mut self, sid: [u8; 16]) {
         let mut old = BTreeSet::new();
         self.hints.retain(|h, v| {
             let of = *v == sid;
@@ -1335,7 +1354,7 @@ impl Device {
     }
 
     /// The session used to send to a peer device (§3.7 rule 1): the greatest that isn't retired.
-    fn active(&self, acc: &[u8; 32], dev: &[u8; 16]) -> Option<usize> {
+    pub(crate) fn active(&self, acc: &[u8; 32], dev: &[u8; 16]) -> Option<usize> {
         self.sessions_with(acc, dev).into_iter().filter(|&i| self.sessions[i].status != Status::Retired && self.sessions[i].ec.cks.is_some()).max_by_key(|&i| self.sessions[i].rank())
     }
 
@@ -1372,13 +1391,13 @@ impl Device {
         // the kept setup: its object type, then the message, whose prekey id is bytes 3..7 (§3.3)
         let Some((&ETYPE_SETUP, setup)) = self.setups.get(&s.id).and_then(|o| o.split_first()) else { return false };
         let Some(id) = setup.get(3..7).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(u32::from_be_bytes) else { return false };
-        self.known.iter().any(|k| k.account == s.peer_account && k.device_id == s.peer_device && k.spk_id > id)
+        self.known_device(&s.peer_account, &s.peer_device).is_some_and(|k| k.spk_id > id)
     }
 
     /// The session for the next envelope to a peer device, after a setup for a new one where that
     /// is due. The setup and the new session are in the same step, and so in the same commit, as
     /// the envelope. Where no setup can be made that the peer could open, the old session goes on.
-    fn session_for(&mut self, acc: &[u8; 32], dev: &[u8; 16], now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> Option<[u8; 16]> {
+    pub(crate) fn session_for(&mut self, acc: &[u8; 32], dev: &[u8; 16], now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> Option<[u8; 16]> {
         let i = self.active(acc, dev)?;
         let old = self.sessions[i].id;
         if !self.new_session_due(i) {
@@ -1390,7 +1409,7 @@ impl Device {
         }
         // no record yet (id 0), or a provisional contact, whose keys here are this device's own
         let own = self.dik.public_key();
-        let Some(to) = self.known.iter().find(|k| &k.account == acc && &k.device_id == dev && k.spk_id != 0 && k.dik_pub != own).cloned() else { return Some(old) };
+        let Some(to) = self.known_device(acc, dev).filter(|k| k.spk_id != 0 && k.dik_pub != own).cloned() else { return Some(old) };
         match self.start(&to, None, now_ms, rng) {
             Ok((id, e)) => {
                 ev.extend(e);
@@ -1404,7 +1423,7 @@ impl Device {
     /// goes again, by a count of its own, with the envelope that goes next in session `used`. Every
     /// one: the peer may use a greater session of its own by now, and what went in this one is lost
     /// if its setup never gets through.
-    fn send_copies(&mut self, acc: &[u8; 32], dev: &[u8; 16], used: &[u8; 16], now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> Result<(), SessionError> {
+    pub(crate) fn send_copies(&mut self, acc: &[u8; 32], dev: &[u8; 16], used: &[u8; 16], now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> Result<(), SessionError> {
         let mut all = self.sessions_with(acc, dev);
         all.sort_by_key(|&i| self.sessions[i].rank());
         for i in all {
@@ -1460,7 +1479,7 @@ impl Device {
     }
 
     /// `setup`, with the new session's id.
-    fn start(&mut self, to: &Known, invite: Option<(&SecretBytes<32>, &[u8; REQUEST_BODY_LEN])>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<([u8; 16], Vec<Event>), SessionError> {
+    pub(crate) fn start(&mut self, to: &Known, invite: Option<(&SecretBytes<32>, &[u8; REQUEST_BODY_LEN])>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<([u8; 16], Vec<Event>), SessionError> {
         let mut ev = Vec::new();
         let (number, known) = self.next_number(&to.account, &to.device_id, now_ms).ok_or(SessionError::CannotSend)?;
         let st = SetupTo {
@@ -1624,6 +1643,10 @@ impl Device {
         // M5a §4.5, §4.6: `HAVE_IDS` and `PAIR_KEY` go to one own device only (`send_offer_to`,
         // `send_pair_key_to`)
         if matches!(c.ctype, ctype::HAVE_IDS | ctype::PAIR_KEY) || if own_conv { !own_conv_type(c.ctype) } else { c.ctype == ctype::SYNC } {
+            return Err(SessionError::WrongConversation);
+        }
+        // M5b spec §5.1
+        if self.member_only(to_account) {
             return Err(SessionError::WrongConversation);
         }
         let control = is_control(c.ctype);
@@ -1816,6 +1839,10 @@ impl Device {
     /// touched. Refused (`WrongConversation`) for the own account or content whose message id is
     /// not this device's own message held in that conversation.
     pub fn resend_to(&mut self, to_account: &[u8; 32], content: &[u8], devices: &[[u8; 16]], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        // M5b spec §5.1
+        if self.member_only(to_account) {
+            return Err(SessionError::WrongConversation);
+        }
         let me = self.account;
         let id = message_id(&me, &self.device_id, content);
         let held = self.graphs.get(to_account).and_then(|g| g.nodes.get(&id)).is_some_and(|n| n.sender_account == me && n.sender_device == self.device_id && n.content == content);
@@ -1882,6 +1909,9 @@ impl Device {
             return Err(SessionError::TooLarge);
         }
         let (to_account, dev) = (self.sessions[i].peer_account, self.sessions[i].peer_device);
+        if self.member_only(&to_account) {
+            return Err(SessionError::WrongConversation);
+        }
         let mut ev = Vec::new();
         let id = message_id(&self.account, &self.device_id, &bytes);
         let node = Node { sent_ms: c.sent_ms, parents: c.parents.clone(), sender_account: self.account, sender_device: self.device_id, content: bytes.clone() };
@@ -1931,7 +1961,7 @@ impl Device {
     /// Whether [`Self::send_binding_to`] and [`Self::send_ephemeral_to`] have a session to send in:
     /// they start none.
     pub fn sends_on_link(&self, account: &[u8; 32], device: &[u8; 16]) -> bool {
-        *account != self.account && self.active(account, device).is_some_and(|i| !self.new_session_due(i) && self.sessions[i].status == Status::Established)
+        *account != self.account && !self.member_only(account) && self.active(account, device).is_some_and(|i| !self.new_session_due(i) && self.sessions[i].status == Status::Established)
     }
 
     /// Scripts only (`testkit`): `c`, whatever it is, inline in the own conversation, to every own
@@ -2051,6 +2081,10 @@ impl Device {
     /// before may find some now ([`Self::room_for`]).
     pub fn take_made_room(&mut self) -> bool {
         core::mem::take(&mut self.made_room)
+    }
+
+    pub(crate) fn made_room(&mut self) {
+        self.made_room = true;
     }
 
     /// Whether an envelope that found no room (`HoldFull`) is worth another try now (M1b §6.3): a
@@ -2476,6 +2510,8 @@ impl Device {
             if self.own_only && acc != self.account {
                 return Err(SessionError::NotTaken);
             }
+            // M5b: what has to wait for the log, and what a member's session doesn't take
+            self.takes(&acc, &dm)?;
             ev.extend(rec);
             ev.push(Event::Ack { tag: Some(tag), ack, slot0 });
             self.acks_of.push((tag, envelope_hash(env)));
@@ -2492,12 +2528,23 @@ impl Device {
 
     /// `setup`: the message is a setup's `F`, the only place for a `Setup` (§7.1).
     fn on_dm(&mut self, dm: &[u8], setup: bool, acc: &[u8; 32], dev: &[u8; 16], now_ms: u64, ev: &mut Vec<Event>) {
+        // M5b: a group's part, from a contact, an own device or a member, a blocked one too (spec §5.1)
+        if dm.first() == Some(&DTYPE_GROUP) {
+            if !setup {
+                self.on_group(dm, acc, dev, ev);
+            }
+            return;
+        }
         if self.blocked.contains(acc) {
             // after decryption, before anything is stored or shown (M1a §8.5)
             self.dropped_blocked += 1;
             return;
         }
         let Ok(m) = DeviceMessage::decode(dm) else { return };
+        // a setup's content too: nothing in a member's session is a conversation
+        if self.member_only(acc) && !matches!(m.body, DmBody::Ack) {
+            return;
+        }
         let own = *acc == self.account;
         // M5a §3.2: content from an own device only from a device of the own manifest (`known`), a
         // second lock after `process_request`'s refusal of a request claiming the own account

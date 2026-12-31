@@ -323,6 +323,8 @@ fn listens(inviters: &BTreeSet<String>, askers: &BTreeSet<String>, d: &str, kind
         CoverKind::Invite => inviters.contains(d),
         CoverKind::Reply => askers.contains(d),
         CoverKind::Lan => !inviters.contains(d),
+        // no script has a group
+        CoverKind::Group | CoverKind::Door => false,
     }
 }
 
@@ -384,7 +386,7 @@ pub fn run_devices(script: &Script) -> Result<(String, Vec<Run>), String> {
                         let _ = writeln!(out, "{line} {name} NOSESSION {}", name_of(&to.device));
                     }
                     // routing acks (M2) are not transcript records
-                    Event::Ack { .. } | Event::FragmentAck { .. } | Event::ContactRequest { .. } | Event::InviteBundle { .. } | Event::ReintroNotice { .. } | Event::PeerAck { .. } | Event::Ephemeral { .. } | Event::Control { .. } | Event::OwnRead { .. } | Event::Offer { .. } | Event::Again { .. } => {}
+                    Event::Ack { .. } | Event::FragmentAck { .. } | Event::ContactRequest { .. } | Event::InviteBundle { .. } | Event::ReintroNotice { .. } | Event::PeerAck { .. } | Event::Ephemeral { .. } | Event::Control { .. } | Event::OwnRead { .. } | Event::Offer { .. } | Event::Again { .. } | Event::GroupPart { .. } | Event::GroupControl { .. } => {}
                 }
             }
         };
