@@ -5,13 +5,14 @@
 //! ```
 //!
 //! Each line of TEXTS is a kind, 1 for right to left, and a message; those with letters of one
-//! direction only are left out. For a chat in the message's own language, in none and in the other
-//! one it prints how many messages there are, how many end in the right direction, how many are
-//! right when read as a whole, the needless turns, the messages with one, and the share of the
-//! letters shown while the line stood the wrong way.
+//! direction only are left out. It prints how many messages there are, how many end in the right
+//! direction, how many are right when read as a whole, the needless turns, the messages with one,
+//! and the share of the letters shown while the line stood the wrong way, for five chats: all in
+//! the message's own language, all in it but the writer has not written there yet, none, and the
+//! same two in the other language.
 
 use hushpeer_core::bidi_intent::{
-    MODEL, message_intents, mixed_features, settled_directions, strong_direction,
+    MODEL, message_intents, mixed_features, prior_of_messages, settled_directions, strong_direction,
 };
 
 /// One message, typed: ends right, reads right, needless turns, any, share shown the wrong way.
@@ -64,10 +65,17 @@ fn main() {
         }
     }
     println!(
-        "{:<8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>9}",
+        "{:<12}{:>8}{:>8}{:>8}{:>8}{:>8}{:>9}",
         "chat", "texts", "end ok", "read ok", "turns", "in", "wrong"
     );
-    for (name, chat) in [("own", 1.0f32), ("none", 0.0), ("other", -1.0)] {
+    let chat = |mine: bool| prior_of_messages((0..24).map(|i| (mine && i % 2 == 0, true)));
+    for (name, chat) in [
+        ("own", chat(true)),
+        ("own, new", chat(false)),
+        ("none", 0.0),
+        ("other, new", -chat(false)),
+        ("other", -chat(true)),
+    ] {
         let mut sum = [0.0; 5];
         std::thread::scope(|scope| {
             let parts: Vec<_> = lines
@@ -89,7 +97,7 @@ fn main() {
         let [end, read, turns, with, wrong] = sum;
         let share = 100.0 * wrong / lines.len().max(1) as f64;
         println!(
-            "{name:<8}{:>8}{end:>8}{read:>8}{turns:>8}{with:>8}{share:>7.2} %",
+            "{name:<12}{:>8}{end:>8}{read:>8}{turns:>8}{with:>8}{share:>7.2} %",
             lines.len()
         );
     }
