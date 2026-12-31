@@ -119,7 +119,9 @@ impl Personal {
         let mut shown = None;
         for end in ends.take(MAX_STATES) {
             let Some(state) = paragraph.get(..end) else { continue };
-            shown = Some(settled_direction(shown, &paragraph_intent_with(&self.model(), state, prior)));
+            let model = self.model();
+            let read = |text: &str| paragraph_intent_with(&model, text, prior);
+            shown = Some(settled_direction(shown, state, &read(state), read));
             if (whole || shown != Some(rtl))
                 && let Some(f) = mixed_features(state, prior)
             {

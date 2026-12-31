@@ -343,11 +343,11 @@ const READER: usize = 23;
 /// only turns the line more often.
 const READER_WEIGHTS: [f32; 2] = [2.0 * crate::bidi_intent::READER_SURE, 0.9 * crate::bidi_intent::READER_SURE];
 
-/// How much the conversation counts. It cannot be learnt here: the training messages stand alone.
-/// In two public group chats 94 and 99 of 100 messages of both languages were in the language of the
-/// chat, so it may decide where the words leave it open, and not where they are clear
-/// (`docs/ui/bidi-intent.md`, section 1, round 20).
-const CHAT_WEIGHT: f32 = 0.7;
+/// How much the conversation counts, at most ([`crate::bidi_intent::prior_of_messages`]). It cannot
+/// be learnt here: the training messages stand alone. More of it (0.7 in round 20) reads more right
+/// in a chat of the message's own language and more wrong in one of the other; with this much the
+/// other chat costs no more than in round 19 (`docs/ui/bidi-intent.md`, section 1, round 21).
+const CHAT_WEIGHT: f32 = 0.45;
 
 /// A training message: its evidence, its direction (1 for right to left) and its weight.
 type Sample = ([f32; FEATURES], f32, f64);
@@ -537,7 +537,8 @@ fn train_intent_model() {
                 let mut turned = 0usize;
                 for (i, c) in text.char_indices() {
                     let state = &text[..i + c.len_utf8()];
-                    let now = settled_direction(shown, &paragraph_intent_by(&m, &w, state, prior));
+                    let read = |text: &str| paragraph_intent_by(&m, &w, text, prior);
+                    let now = settled_direction(shown, state, &read(state), read);
                     turned += usize::from(shown.is_some_and(|s| s != now));
                     shown = Some(now);
                 }
@@ -635,7 +636,8 @@ fn score_others(model: &Model, writing: &Model, path: &str) {
         let mut shown = None;
         for end in text.char_indices().filter(|(_, c)| *c == ' ').map(|(i, _)| i).chain([text.len()]) {
             let state = &text[..end];
-            shown = Some(settled_direction(shown, &intent(state, 0.0)));
+            let read = |text: &str| intent(text, 0.0);
+            shown = Some(settled_direction(shown, state, &read(state), read));
         }
         let right = [true, word_ratio_baseline(text) == rtl, read(0.0), read(own), read(-own), shown == Some(rtl)];
         let counts = sets.entry(set).or_default();
