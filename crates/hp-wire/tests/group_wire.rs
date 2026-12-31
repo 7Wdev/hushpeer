@@ -632,6 +632,10 @@ fn bodies() -> Vec<(&'static str, OpBody, u8, usize)> {
         ("devices_join", OpBody::Devices(devices(true, 8, 32)), 13, 1 + 32 + 166 + 1 + 384 + 1 + 512),
         ("rotate", OpBody::RotateSecret { secret_hash: pat(0x8D), door_key_hash: None }, 14, 64),
         ("rotate_door", OpBody::RotateSecret { secret_hash: pat(0x8D), door_key_hash: Some(pat(0x8E)) }, 14, 64),
+        ("link", OpBody::CreateLink { link_id: pat(0x88), approval: true, max_uses: 100, expiry_min: 29_400_000, joins_per_hour: 10 }, 15, 16),
+        ("link_open", OpBody::CreateLink { link_id: pat(0x88), approval: false, max_uses: 0, expiry_min: 0, joins_per_hour: 1 }, 15, 16),
+        ("link_revoke", OpBody::RevokeLink { link_id: pat(0x88) }, 16, 8),
+        ("door_open", OpBody::OpenDoor { link_id: pat(0x88) }, 17, 8),
     ]
 }
 
@@ -714,9 +718,9 @@ fn an_operations_header_is_checked() {
     let create = || core(bodies().remove(0).1);
     assert_eq!(refused(OpCore { group_id: [1; 32], ..create() }), oor(Field::GroupId));
     assert_eq!(refused(OpCore { parents: vec![[1; 32]], ..create() }), oor(Field::GroupParent));
-    // what isn't settled or isn't known yet
+    // what isn't known
     let at = v.len() - 3 - 9;
-    for k in [0u8, 15, 16, 17, 18, 255] {
+    for k in [0u8, 18, 255] {
         let e = OpCore::decode(&with(&v, at, k)).unwrap_err();
         assert_eq!((e.kind, e.offset), (oor(Field::GroupOp), at), "kind {k}");
     }
@@ -828,6 +832,19 @@ fn a_devices_list_is_checked_as_a_manifests() {
     assert_eq!((e.kind, e.offset), (oor(Field::Version), 82));
     assert_eq!(refused(OpCore { manifest_version: 0, ..core(OpBody::Devices(devices(false, 1, 0))) }), oor(Field::Version));
     assert!(OpCore { manifest_version: 0, ..core(leave()) }.encode().is_ok());
+}
+
+#[test]
+fn a_link_says_who_lets_in_and_how_many_an_hour() {
+    let link = |joins_per_hour| core(OpBody::CreateLink { link_id: pat(0x88), approval: true, max_uses: 1, expiry_min: 1, joins_per_hour });
+    let v = link(1).encode().unwrap();
+    let b = 102 + 64;
+    for approval in [0, 3] {
+        assert_eq!(kind(OpCore::decode(&with(&v, b + 8, approval))), oor(Field::GroupValue));
+    }
+    assert_eq!(refused(link(0)), oor(Field::GroupValue));
+    let e = OpCore::decode(&with(&v, b + 15, 0)).unwrap_err();
+    assert_eq!((e.kind, e.offset), (oor(Field::GroupValue), b + 15));
 }
 
 /// Power goes to keys that are named: one at least, in order, none twice.
