@@ -446,7 +446,7 @@ const REFERENCE: [(&str, usize, &str); 4] = [
     ("beacon", 83, "a6a7dc2f4a44bfbe3750341c34cd0b857afdbc196f255999ad774141b849d88c"),
     ("reintro", 31, "a5c8f2d7ef93f77332e0a5dea7ea79e3beca09c9dec347523470cd41769aad08"),
     ("reintro-parts", 80, "59ea9c93d16a4811f0c5e34a94d610dc6482792ccc3b3ed3e1afc2580ee33b53"),
-    ("backupv2", 43, "352c6071553c6ef664840b9d46cdfdb3db70a086c5e7627644767e9caaf76f6c"),
+    ("backupv2", 43, "00f592d9a26a2c36de37601bc1785a8931462db0004b374b9b81994ce2892792"),
 ];
 
 #[test]

@@ -229,7 +229,7 @@ fn needs_unlock(b: &mut AccountBackupV2) {
 /// E blocks X and turns read receipts off; an hour later that is at M.
 fn owner(name: &str, seed: u64) -> (Pair, RecoveryKeys, u64) {
     let (mut p, keys, t) = posting(name, seed);
-    p.e.live().store.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, 1, 1)", [&X[..]]).unwrap();
+    crate::repair::store_blocks(&mut p.e.live().store, [X], &mut TestRng::seeded(seed + 1));
     p.e.e.command(1, Command::SetSetting(api::Setting::ReadReceipts(false)));
     assert!(p.post_at(t + 60 * MIN) > 0);
     (p, keys, t + 61 * MIN)

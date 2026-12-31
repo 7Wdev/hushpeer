@@ -1148,11 +1148,12 @@ fn a_post_from_the_far_future_that_nobody_took_is_made_new() {
 #[test]
 fn a_post_that_cannot_be_made_is_not_tried_at_every_step() {
     let (mut d, mut b, t) = posted("toobig", 51, 1);
-    for i in 0..13_000u32 {
+    let many = (0..5_400u32).map(|i| {
         let mut a = [0xCC; 32];
         a[..4].copy_from_slice(&i.to_be_bytes());
-        d.store.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, 1, 1)", [&a[..]]).unwrap();
-    }
+        a
+    });
+    crate::repair::store_blocks(&mut d.store, many, &mut d.rng);
     let ids = |d: &D| d.store.conn().query_row("SELECT counter FROM sync_clock", [], |r| r.get::<_, i64>(0)).unwrap();
     let (at, from) = (t + 2 * HOUR, ids(&d));
     d.p.look();

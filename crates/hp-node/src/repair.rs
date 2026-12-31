@@ -127,6 +127,29 @@ pub(crate) fn a_block(account_id: [u8; 32], blocked_ms: u64) -> hp_wire::sync::S
     hp_wire::sync::SyncBody::Block(hp_wire::sync::BlockOp { account_id, blocked_ms, source: 1, again: false, secret: hp_wire::SecretKey32::from_bytes([0x5e; 32]), told: vec![] })
 }
 
+/// `accounts` as blocked, all at once: their `Block`s as they are stored, and their rows in the blocklist.
+#[cfg(test)]
+pub(crate) fn store_blocks(store: &mut hp_store::Store, accounts: impl IntoIterator<Item = [u8; 32]>, rng: &mut dyn rand_core::CryptoRng) {
+    let id = hp_wire::sync::OpId { counter: 1, device_id: [3; 16] };
+    let rows: Vec<([u8; 32], Vec<u8>, Vec<u8>)> = accounts
+        .into_iter()
+        .map(|a| {
+            let key = hp_wire::sync::block_key(&a, &id).to_vec();
+            let op = SyncOp { id, body: a_block(a, 1) }.encode().unwrap();
+            let sealed = store.sealer().seal(rng, "sync_lww", "body_sealed", &[&[hp_wire::sync::sync_kind::BLOCK][..], &key].concat(), &op).unwrap();
+            (a, key, sealed)
+        })
+        .collect();
+    let put = store.transaction(|tx, _| {
+        for (a, key, sealed) in &rows {
+            tx.execute("INSERT INTO sync_lww (kind, key, counter, device_id, blocked_ms, source, body_sealed) VALUES (5, ?1, 1, ?2, 1, 1, ?3)", hp_store::sql::params![key, &id.device_id[..], sealed])?;
+            tx.execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, 1, 1)", [&a[..]])?;
+        }
+        Ok(())
+    });
+    put.unwrap();
+}
+
 /// The same in a backup.
 #[cfg(test)]
 pub(crate) fn a_kept_block(account_id: [u8; 32], blocked_ms: u64) -> hp_wire::backup::BackupBlock {

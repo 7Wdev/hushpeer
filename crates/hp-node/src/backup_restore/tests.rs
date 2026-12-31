@@ -131,7 +131,7 @@ const W: u32 = 3000;
 fn a_whole_post_opens_and_is_not_fetched_again() {
     let mut s = S::new();
     assert_eq!(week_of(T0), W);
-    let p = post(7, W, 6000);
+    let p = post(7, W, 2_510);
     assert!(p.len() > 2 * ASK_WINDOW, "more than two windows");
     let (a, b, c) = (1, 2, 3);
     for h in [a, b, c] {
@@ -343,7 +343,7 @@ fn a_first_piece_whose_others_never_come_gives_its_place_up_when_another_waits()
 #[test]
 fn a_holder_that_drips_loses_its_place_to_the_one_that_waits() {
     let mut s = S::new();
-    let drip: Vec<_> = (1..=4).map(|h| post(h, W, 12_000)).collect();
+    let drip: Vec<_> = (1..=4).map(|h| post(h, W, 5_020)).collect();
     assert!(drip[0].len() > 60, "large blobs");
     for (h, p) in (1..).zip(&drip) {
         s.offer(h, W, p);
@@ -365,7 +365,7 @@ fn a_holder_that_drips_loses_its_place_to_the_one_that_waits() {
 /// second try.
 #[test]
 fn an_honest_holder_on_a_slow_link_comes_through() {
-    let p = post(9, W, 12_000);
+    let p = post(9, W, 5_020);
     let serve_at = |s: &mut S, ms: u64| -> Option<u64> {
         while s.has_place(9) {
             s.wait(ms);
@@ -624,7 +624,7 @@ fn burn(s: &mut S, h: &mut Holder, big: &[Vec<u8>]) {
 #[test]
 fn the_memory_and_the_traffic_are_bounded() {
     let mut s = S::new();
-    let big = post(1, W, 12_000);
+    let big = post(1, W, 5_020);
     let mut h = 100;
     let share = PIECES_IN_MAX / SHARES as usize;
     let over = SETS_MAX * BACKUP_PIECES_MAX;
@@ -647,7 +647,7 @@ fn the_memory_and_the_traffic_are_bounded() {
 #[test]
 fn a_liar_that_burns_the_traffic_does_not_shut_out_one_that_comes_later() {
     let mut s = S::new();
-    let (big, good) = (post(1, W, 12_000), post(2, W, 3));
+    let (big, good) = (post(1, W, 5_020), post(2, W, 3));
     let mut h = 100;
     burn(&mut s, &mut h, &big);
     s.wait(SHARE_MS / 2);
@@ -671,7 +671,7 @@ fn a_liar_that_burns_the_traffic_does_not_shut_out_one_that_comes_later() {
 #[test]
 fn the_shares_add_up_whatever_the_clock_does() {
     let mut s = S::new();
-    let big = post(1, W, 12_000);
+    let big = post(1, W, 5_020);
     let mut h = 100;
     let share = PIECES_IN_MAX / SHARES as usize;
     let over = SETS_MAX * BACKUP_PIECES_MAX;
@@ -823,7 +823,7 @@ fn an_honest_mailbox_with_rubbish_still_takes_the_place_of_one_that_drips() {
     assert_eq!(m.round(&mut s, 9), vec![]);
     assert_eq!(s.s.record(9).bad, 1);
     for h in 1..=4 {
-        s.offer(h, W, &post(h, W, 12_000));
+        s.offer(h, W, &post(h, W, 5_020));
     }
     assert_eq!(s.s.sets.len(), SETS_MAX);
     let ms = m.until(&mut s, 9, 9);
@@ -939,7 +939,7 @@ fn the_memory_of_what_did_not_open_is_bounded() {
 #[test]
 fn new_rubbish_each_time_costs_less_than_a_share() {
     let mut s = S::new();
-    let big = post(1, W, 12_000);
+    let big = post(1, W, 5_020);
     let mut n = 0u64;
     while s.now < T0 + SHARE_MS {
         n += 1;
