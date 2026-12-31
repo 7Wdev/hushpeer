@@ -849,11 +849,11 @@ fn what_a_new_set_has_built_again_does_not_hold_up_a_message_to_another() {
     assert!(worker.take(|_| None::<()>).is_some());
     let waits = |j: &mut Joined| {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while stamps.open() != j.w.live().building.len() {
-            assert!(std::time::Instant::now() < end, "{} of {}", stamps.open(), j.w.live().building.len());
+        while stamps.waiting() != j.w.live().building.len() {
+            assert!(std::time::Instant::now() < end, "{} of {}", stamps.waiting(), j.w.live().building.len());
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        stamps.open()
+        stamps.waiting()
     };
     let evs = {
         let p = set_of(&j, 1, m).encode().unwrap().to_vec();

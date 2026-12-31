@@ -1248,9 +1248,9 @@ Router test: `a_direct_bundle_moves_to_the_replacement_of_its_bound_link`.
 
 **Addendum (orch's ruling, 2026-12-31): whose postage is minted next.** It replaces "a late stamp gives way" above. A stamp takes every core, so a device mints one at a time, and all that wait stand in one queue (`hp-node` `stamps`). Before, each step's bundles had a task of their own, and tasks that overlapped shared the processor. Neither what is minted changes nor what a receiver checks.
 - **The order:**
-  1. this end's value of a link, to a contact or to whom the user has asked (bundles without postage wait for it);
+  1. this end's value of a link, to a contact or to whom the user has asked (bundles without postage wait for it), one for each account in 60 s;
   2. what the user writes, their own request, an invite's bundle; a revocation, to the own devices and the mailboxes;
-  3. what somebody else causes: the answer to a request, and manifest, prekeys and key set for a newcomer (a provisional contact), its link value first; what is built again for a contact under its new key set (M1b §6.7), since a contact can send sets without end. The accounts take turns, one stamp each;
+  3. what somebody else causes: the answer to a request, and manifest, prekeys and key set for a newcomer (a provisional contact), its link value first; what is built again for a contact under its new key set (M1b §6.7), since a contact can send sets without end; a text of the user's that has gone before and goes again because a contact's manifest dropped a device (M5a §4.5 rule B); any further link value to an account within the 60 s. The accounts take turns, one stamp each;
   4. a revocation, to the contacts, the most active first;
   5. the own other devices, receipts, a new manifest or key set to the contacts, the mailboxes' asks and answers;
   6. a restore's notices, and an identity that goes again;
@@ -1259,7 +1259,7 @@ Router test: `a_direct_bundle_moves_to_the_replacement_of_its_bound_link`.
 - **What a message can't be read without goes along:** a setup, a manifest that the device lacks, or the notice that leads it to one goes as early as the most urgent row to the same contact, also when it was queued before.
 - **A stamp that runs is not stopped,** so what the user writes loses one stamp's time at most.
 - **Nobody waits for ever:** a rank that had no turn for 60 s while others went before it gets one stamp and waits again (not an HLD §17 constant). One, not all that it has: 32 notices at once would hold up the next message for 12 s on a slow phone. For late stamps this is stricter than before, when all that were overdue went one after another.
-- **Why what others cause stands below the user:** a contact request costs its sender little, and this device answers with dozens of stamps.
+- **Why what others cause stands below the user:** a contact request costs its sender little, and this device answers with dozens of stamps. Whoever is a contact can open links without end, send key sets without end, and drop a device again and again; somebody whom the user has asked can leave the join open and write on. None of these gets more than one stamp in 60 s ahead of the user, and nothing but the papers for the join.
 - **A bundle that needs no postage any more** (its contact got a bound link while it waited) leaves the queue at once.
 - **A revocation is known after a restart too:** it alone writes the own manifest and the own key set in one transaction with the same time, with a device among the revoked ones. A restore does so as well, if a device was ever revoked; its manifest and set then count as one.
 

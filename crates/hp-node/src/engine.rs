@@ -716,6 +716,8 @@ struct Live {
     /// stamps wait over that gap too (`build_pending` lets them go).
     request_first: Vec<Hold<Stamp>>,
     revoked: Revoked,
+    /// See `first_binding`.
+    bindings_ms: BTreeMap<[u8; 32], u64>,
     /// Link bindings received this iteration.
     bindings_in: Vec<BindingIn>,
     /// §15.34: links newly bound to a contact device this iteration, for the internet node.
@@ -1607,6 +1609,7 @@ impl Engine {
             stamping: BTreeSet::new(),
             stamps: Arc::default(),
             revoked: Revoked::default(),
+            bindings_ms: BTreeMap::new(),
             request_first: Vec::new(),
             bindings_in: Vec::new(),
             contact_bound: Vec::new(),
@@ -4155,7 +4158,7 @@ impl Engine {
     /// Outbox rows without a bundle: compute the address, mint postage off the engine thread.
     fn build_pending(&mut self, now: u64) {
         let Some(live) = self.live.as_mut() else { return };
-        type R = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64, u8, bool, u8, Option<u8>);
+        type R = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64, u8, bool, u8, Option<u8>, bool);
         // M1a §5.4: the own identity that goes to a contact's device again (`again`) comes last
         let rows: Vec<R> = {
             // not the rows that wait for an own device behind the own set (`address_of` gives them no
@@ -4165,12 +4168,12 @@ impl Engine {
                        CASE WHEN o.kind = ?2 THEN 0 \
                        WHEN o.kind = ?3 OR m.content_type = ?4 AND EXISTS (SELECT 1 FROM identity_sent s WHERE s.account_id = o.to_account AND s.ctype = ?4 \
                        AND s.message_id = o.message_id AND (o.to_device IS NULL OR s.device_id = o.to_device)) THEN 1 \
-                       WHEN m.content_type < ?4 AND m.content_type NOT IN (?5, ?6) THEN 2 ELSE 3 END, m.content_type \
+                       WHEN m.content_type < ?4 AND m.content_type NOT IN (?5, ?6) THEN 2 ELSE 3 END, m.content_type, coalesce(m.delivery, 0) > 0 \
                        FROM outbox o LEFT JOIN message m ON m.conv_id = o.conv_id AND m.message_id = o.message_id WHERE o.bundle IS NULL \
                        AND NOT (o.tag0 IS NULL AND o.to_account = ?1 AND o.to_device IN (SELECT device_id FROM own_aks_lag)) ORDER BY again, o.out_id";
             let Ok(mut st) = live.store.conn().prepare_cached(sql) else { return };
             let values = params![&live.account.account_id[..], KIND_SETUP, push::KIND_NOTICE, ctype::MANIFEST, ctype::DELIVERED, ctype::READ];
-            st.query_map(values, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+            st.query_map(values, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?))).map(|it| it.flatten().collect()).unwrap_or_default()
         };
         // M1b §6.7: what goes again under a contact's new set keeps its number, so it would come
         // before all that was written since. It goes after what waits for others, and with it all
@@ -4192,8 +4195,10 @@ impl Engine {
             let to = r.2.as_deref().and_then(|a| <[u8; 32]>::try_from(a).ok());
             let rank = whom.rank(live, to.as_ref(), r.8, r.11, r.9, r.7.max(0) as u64, live.must_stamp.contains(&h16(&r.1)));
             // what a contact's new set has built again, that contact has caused, and it can send sets
-            // without end: it doesn't hold up what the user writes to others
-            let rank = if to.is_some_and(|a| behind.contains(&a)) { rank.max(Rank::Newcomer) } else { rank };
+            // without end: it doesn't hold up what the user writes to others. So it is with a text that has
+            // gone before: it goes again because the contact's manifest dropped a device (M5a §4.5 rule B)
+            let caused = to.is_some_and(|a| behind.contains(&a)) || r.12 && users(r.11);
+            let rank = if caused { rank.max(Rank::Newcomer) } else { rank };
             ranks.insert(r.0, rank);
             if let Some(a) = to.filter(|_| r.10 > 1) {
                 best.entry(a).and_modify(|b| *b = rank.min(*b)).or_insert(rank);
@@ -4209,7 +4214,7 @@ impl Engine {
         let mut free = live.building.is_empty() && live.stamping.is_empty() && live.stamps.idle();
         let mut jobs = Vec::new();
         let mut bindings = std::collections::BTreeSet::new();
-        for (row, env, to_acc, to_dev, tag0, ack, expiry, created, kind, again, group, _) in rows {
+        for (row, env, to_acc, to_dev, tag0, ack, expiry, created, kind, again, group, ..) in rows {
             if live.building.contains(&row) {
                 continue;
             }
@@ -4222,6 +4227,11 @@ impl Engine {
             let needed = group < 2;
             let own = ranks.get(&row).copied().unwrap_or(Rank::Soon);
             let rank = to_acc_id.and_then(|a| best.get(&a).copied()).filter(|_| needed).map_or(own, |b| own.min(b));
+            // a contact can open links without end, and is owed this end's value of each
+            let rank = match to_acc_id {
+                Some(a) if rank == Rank::Binding && !live.first_binding(a, now) => Rank::Newcomer,
+                _ => rank,
+            };
             let place = Place { rank, who: to_acc_id, needed, binding: live.must_stamp.contains(&h16(&env)) };
             let addressed = tag0.is_none();
             let tag0 = match tag0.and_then(|t| <[u8; 8]>::try_from(t.as_slice()).ok()) {
@@ -4437,6 +4447,9 @@ impl Revoked {
 /// A revocation lasts so long at least: the new address key set follows its manifest a tick later.
 const REVOKED_MS: u64 = 60_000;
 
+/// One link value to an account goes ahead of what the user writes in this time (not an HLD §17 constant).
+const BINDING_MS: u64 = 60_000;
+
 /// What `Engine::build_pending` asks of the accounts that its rows go to.
 #[derive(Default)]
 struct Whom {
@@ -4476,7 +4489,9 @@ impl Whom {
             self.revoked = true;
             return if own || to.is_some_and(|a| self.mailboxes.contains(a)) { Rank::User } else { Rank::Revocation };
         }
-        if to.is_some_and(|a| self.asked.contains(a)) || !own && kind == 0 && users(ct) {
+        // an inviter who never ends the join can cause receipts, but not this device's papers
+        let papers = kind == KIND_SETUP || matches!(ct, Some(ctype::MANIFEST | ctype::PREKEY | ctype::ADDRESS_KEY_SET));
+        if papers && to.is_some_and(|a| self.asked.contains(a)) || !own && kind == 0 && users(ct) {
             return Rank::User;
         }
         Rank::Soon
@@ -4493,7 +4508,7 @@ impl Whom {
 
 /// Whether a content object is the user's own doing: not a receipt, nor what the device sends by itself.
 fn users(ct: Option<u8>) -> bool {
-    ct.is_some_and(|c| c < ctype::MANIFEST && c != ctype::DELIVERED && c != ctype::READ)
+    ct.is_some_and(|c| c < ctype::MANIFEST && ![ctype::DELIVERED, ctype::READ, ctype::GAP_REQUEST].contains(&c))
 }
 
 /// How a bundle of `Engine::build_pending` waits for its stamp.
@@ -5707,6 +5722,15 @@ impl Live {
             self.must_stamp.insert(h16(&r.envelope));
         }
         trace(format_args!("link binding sent ({n} envelopes)"));
+    }
+
+    /// Whether no other link value to account `a` went ahead of everything in the last `BINDING_MS`; this one
+    /// does then.
+    fn first_binding(&mut self, a: [u8; 32], now: u64) -> bool {
+        self.bindings_ms.retain(|_, t| *t <= now && now - *t < BINDING_MS);
+        let first = !self.bindings_ms.contains_key(&a);
+        self.bindings_ms.entry(a).or_insert(now);
+        first
     }
 
     /// See [`Whom`].
@@ -21131,7 +21155,7 @@ mod identity_receipt_tests {
         let (p, own) = (x.p.account, x.live().account.account_id);
         let ask = |x: &Pair, whom: &mut Whom, to: Option<&[u8; 32]>, kind: u8, ct: Option<u8>| -> Rank { whom.rank(x.live(), to, kind, ct, false, T, false) };
         let mut w = x.live().whom();
-        for (ct, rank) in [(ctype::TEXT, User), (ctype::EDIT, User), (ctype::DISAPPEARING, User), (ctype::GAP_REQUEST, User), (ctype::DELIVERED, Soon), (ctype::READ, Soon), (ctype::MANIFEST, Soon), (ctype::PREKEY, Soon), (ctype::ADDRESS_KEY_SET, Soon), (ctype::MAILBOX_ASK, Soon), (ctype::MAILBOX_BACKUP, Backup), (ctype::MAILBOX_BACKUP_RETAG, Backup)] {
+        for (ct, rank) in [(ctype::TEXT, User), (ctype::EDIT, User), (ctype::DISAPPEARING, User), (ctype::GAP_REQUEST, Soon), (ctype::DELIVERED, Soon), (ctype::READ, Soon), (ctype::MANIFEST, Soon), (ctype::PREKEY, Soon), (ctype::ADDRESS_KEY_SET, Soon), (ctype::MAILBOX_ASK, Soon), (ctype::MAILBOX_BACKUP, Backup), (ctype::MAILBOX_BACKUP_RETAG, Backup)] {
             assert_eq!(ask(&x, &mut w, Some(&p), 0, Some(ct)), rank, "{ct:#04x} to a contact");
         }
         assert_eq!(ask(&x, &mut w, Some(&own), 0, Some(ctype::SYNC)), Soon);
@@ -21165,7 +21189,142 @@ mod identity_receipt_tests {
         x.live().store.conn().execute("UPDATE contact SET provisional = 0", []).unwrap();
         x.live().store.conn().execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, created_ms) VALUES (?1, x'00', zeroblob(8), 2, 0)", [&p[..]]).unwrap();
         let mut w = x.live().whom();
-        assert_eq!(ask(&x, &mut w, Some(&p), 0, Some(ctype::MANIFEST)), User);
+        for (kind, ct, rank) in [(0, Some(ctype::MANIFEST), User), (0, Some(ctype::PREKEY), User), (0, Some(ctype::ADDRESS_KEY_SET), User), (KIND_SETUP, None, User), (0, Some(ctype::DELIVERED), Soon), (0, Some(ctype::MAILBOX_ANSWER), Soon)] {
+            assert_eq!(ask(&x, &mut w, Some(&p), kind, ct), rank, "{ct:?} to somebody whom the user has asked");
+        }
+        x.end();
+    }
+
+    /// The test stands in for the worker, which is at a stamp: what waits, and what is next.
+    struct Next {
+        stamps: std::sync::Arc<crate::stamps::Stamps<super::Stamp>>,
+        worker: crate::stamps::Worker<super::Stamp>,
+    }
+
+    impl Next {
+        fn new(x: &Pair) -> Self {
+            use crate::stamps::{Entry, Rank};
+            let stamps = x.live().stamps.clone();
+            let mut worker = stamps.push([Entry { rank: Rank::Late, who: None, needed: false, job: super::Stamp::Late(-1, [0; 16]) }], std::time::Instant::now()).unwrap();
+            assert!(worker.take(|_| None::<()>).is_some());
+            Self { stamps, worker }
+        }
+        /// All that is being built waits; how much.
+        fn waits(&self, x: &Pair) -> usize {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while self.stamps.waiting() != x.live().building.len() {
+                assert!(std::time::Instant::now() < end, "{} of {}", self.stamps.waiting(), x.live().building.len());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            self.stamps.waiting()
+        }
+        /// To which account the next stamp goes.
+        fn whose(&mut self, x: &Pair) -> [u8; 32] {
+            let Some((super::Stamp::Bundle { row, .. }, _)) = self.worker.take(|_| None::<()>) else { panic!("a bundle") };
+            let to: Vec<u8> = x.live().store.conn().query_row("SELECT to_account FROM outbox WHERE out_id = ?1", [row], |r| r.get(0)).unwrap();
+            to.try_into().unwrap()
+        }
+    }
+
+    const DEE: [u8; 32] = [0x62; 32];
+
+    impl Pair {
+        /// An outbox row to `to` with an object of type `ct`, as message `n`.
+        fn row(&mut self, to: [u8; 32], ct: u8, n: u8) -> super::OutRow {
+            let live = self.eng.live.as_mut().unwrap();
+            let conv = super::conv_of(&to);
+            let c = live.store.conn();
+            c.execute("INSERT OR IGNORE INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![&conv[..], &to[..]]).unwrap();
+            let sql = "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state) VALUES (?1, ?2, ?3, zeroblob(16), ?4, ?4, ?5, x'00', 1)";
+            c.execute(sql, params![&conv[..], &[n; 8][..], &live.account.account_id[..], T as i64, ct]).unwrap();
+            let mut r = super::OutRow::bare([n; hp_wire::consts::ENVELOPE_LEN]);
+            (r.to_account, r.to_device, r.conv_id, r.message_id) = (Some(to), Some([7; 16]), Some(conv), Some([n; 8]));
+            r
+        }
+        /// The user writes to Dee, another contact.
+        fn writes_to_dee(&mut self) {
+            let set = hp_identity::aks::generate(3, 1, 1, false, 0, &mut self.rng).set;
+            account::add_contact(&mut self.eng.live.as_mut().unwrap().store, &DEE, "Dee", &set, T, &mut self.rng).unwrap();
+            self.eng.refresh_contacts();
+            let r = self.row(DEE, ctype::TEXT, 0xD0);
+            self.goes(vec![r]);
+        }
+        fn goes(&mut self, rows: Vec<super::OutRow>) {
+            let live = self.eng.live.as_mut().unwrap();
+            live.out.extend(rows);
+            live.dirty = true;
+            self.eng.commit_and_release();
+        }
+    }
+
+    /// P opens links without end, and each is owed this end's value. One goes ahead of all, and the others
+    /// after what the user writes to somebody else.
+    #[test]
+    fn a_contact_that_opens_links_without_end_does_not_hold_up_the_user() {
+        let mut x = Pair::new("rank-links", 113);
+        x.expired();
+        let p = x.p.account;
+        let mut next = Next::new(&x);
+        for n in 1..=20 {
+            let r = x.row(p, ctype::LINK_BINDING, n);
+            x.eng.live.as_mut().unwrap().must_stamp.insert(super::h16(&r.envelope));
+            x.goes(vec![r]);
+        }
+        x.writes_to_dee();
+        assert!(next.waits(&x) > 20, "control: all of them wait");
+        assert_eq!([next.whose(&x), next.whose(&x), next.whose(&x)], [p, DEE, p]);
+        // a minute later one more goes ahead
+        let live = x.eng.live.as_mut().unwrap();
+        assert!(!live.first_binding(p, T + super::BINDING_MS - 1) && live.first_binding(p, T + super::BINDING_MS));
+        x.end();
+    }
+
+    /// P's manifest drops a device, and each time all that P never acknowledged goes again to the device that
+    /// it keeps. What the user writes to somebody else goes ahead of it.
+    #[test]
+    fn texts_that_a_contact_has_sent_again_do_not_hold_up_the_user() {
+        let mut x = Pair::new("rank-rule-b", 114);
+        x.expired();
+        let p = x.p.account;
+        for n in 0..5 {
+            x.eng.live.as_mut().unwrap().send_obj(&p, ctype::TEXT, format!("text {n}").into_bytes(), T, &mut x.rng).unwrap();
+        }
+        x.eng.commit_and_release();
+        assert!(x.building().len() >= 5, "control: they go");
+        x.built();
+        x.live().store.conn().execute("UPDATE message SET delivery = 1 WHERE content_type = ?1", [ctype::TEXT]).unwrap(); // a link has carried them
+        x.expired();
+        let mut next = Next::new(&x);
+        let live = x.eng.live.as_mut().unwrap();
+        live.contact_devices_gone(&p, &[[9; 16]], Vec::new(), T, &mut x.rng);
+        live.forward_step(T, &mut x.rng);
+        live.dirty = true;
+        x.eng.commit_and_release();
+        assert!(next.waits(&x) >= 5 && x.building().len() >= 5, "control: and again");
+        x.writes_to_dee();
+        next.waits(&x);
+        assert_eq!([next.whose(&x), next.whose(&x)], [DEE, p]);
+        x.end();
+    }
+
+    /// The user has asked P for a contact, and P never ends the join but writes on and on: the receipts for
+    /// that go after what the user writes to somebody else.
+    #[test]
+    fn receipts_to_an_inviter_do_not_hold_up_the_user() {
+        let mut x = Pair::new("rank-inviter", 115);
+        x.expired();
+        let p = x.p.account;
+        x.live().store.conn().execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, created_ms) VALUES (?1, x'00', zeroblob(8), 3, 0)", [&p[..]]).unwrap();
+        let mut next = Next::new(&x);
+        for n in 1..=20 {
+            let r = x.row(p, ctype::DELIVERED, n);
+            x.goes(vec![r]);
+        }
+        x.writes_to_dee();
+        let all = next.waits(&x);
+        assert!(all > 20, "control: all of them wait");
+        assert_eq!(next.whose(&x), DEE);
+        assert_eq!((1..all).filter(|_| next.whose(&x) == p).count(), 20, "control: then the receipts");
         x.end();
     }
 
@@ -21183,8 +21342,8 @@ mod identity_receipt_tests {
         assert!(matches!(worker.take(|_| None::<()>), Some((Stamp::Late(-1, _), None))));
         let waits_for = |x: &Pair| {
             let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            while stamps.open() != x.live().building.len() {
-                assert!(std::time::Instant::now() < end, "{} of {}", stamps.open(), x.live().building.len());
+            while stamps.waiting() != x.live().building.len() {
+                assert!(std::time::Instant::now() < end, "{} of {}", stamps.waiting(), x.live().building.len());
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             x.live().building.len()

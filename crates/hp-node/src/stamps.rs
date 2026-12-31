@@ -34,8 +34,9 @@ pub(crate) enum Rank {
     /// What the user writes, with the setup it needs; the user's own request; a revocation, to the own devices
     /// and the mailboxes.
     User,
-    /// What somebody else causes: the answer to a request, this device's papers for a newcomer, and what is
-    /// built again for a contact under its new key set.
+    /// What somebody else causes: the answer to a request, this device's papers for a newcomer, what is built
+    /// again for a contact under its new key set, the user's texts that go again because a contact dropped a
+    /// device, and a second link value to one account within a minute.
     Newcomer,
     /// A revocation, to the contacts.
     Revocation,
@@ -247,6 +248,12 @@ impl<T> Stamps<T> {
     /// Whether nothing is being minted, queued or about to come, but late stamps.
     pub(crate) fn idle(&self) -> bool {
         self.open() == 0
+    }
+
+    /// How many wait in the queue; what is about to come doesn't count.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.state().order.first()
     }
 
     pub(crate) fn open(&self) -> usize {
