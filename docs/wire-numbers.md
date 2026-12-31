@@ -22,6 +22,8 @@
 
 **What M5b's piece 1 has taken** (`hp-wire` `group*.rs`; not yet in the enums): content types 0x0D and 0x28 to 0x2F (0x0E is kept for M5b-2), sync ops 40 to 46, envelope 0x17, device message 0x06, backup section 10, state records 32 to 38, history record 6, associated data 0x12, link channel 0x06. Also `ver` 0x03 of a notice in a fragment `0x16`, beside `ReintroNotice`'s 0x02 (`group.rs` `DOOR_NOTICE_VERSION`).
 
+**And its piece 6:** cover kinds 6 (a member's device) and 7 (the door), both in `CoverKind`.
+
 **Versions.** Each milestone raises what it changes, once. Whoever comes to `main` second moves up by one.
 
 | | Now | Train 5 | M5c | M5b |
