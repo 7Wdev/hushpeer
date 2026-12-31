@@ -43,8 +43,7 @@ const NO_HABIT: f32 = 0.1;
 /// What a typing state of a sent paragraph says, beside a correction by hand (1). A person sends
 /// thousands of messages: 30 times as much, until round 21, spoiled the model of those who open in
 /// English and go on in Arabic most of all (`docs/ui/bidi-intent.md`, section 2).
-const SENT_STATE: f32 = 0.015;
-/// Pull of the adjustments towards zero (the shared model) with every lesson.
+const SENT_STATE: f32 = 0.015;/// Pull of the adjustments towards zero (the shared model) with every lesson.
 const DECAY: f32 = 0.002;
 /// At most this many typing states are learnt from one paragraph.
 const MAX_STATES: usize = 40;
@@ -56,6 +55,8 @@ pub struct Personal {
     weights: [f32; FEATURES],
     /// Lessons learnt (saturating).
     lessons: u32,
+    /// How many of the lessons were corrections by hand.
+    corrections: u32,
 }
 
 impl Personal {
@@ -87,6 +88,7 @@ impl Personal {
             self.lesson(&evidence.so_far, &WRITING, rtl, 1.0);
         }
         self.lessons = self.lessons.saturating_add(1);
+        self.corrections = self.corrections.saturating_add(1);
     }
 
     /// `paragraph` was sent showing direction `rtl`, and the person never touched it. The whole
@@ -103,6 +105,22 @@ impl Personal {
                 && let Some(f) = mixed_features(state, prior)
             {
                 self.lesson(&f, &MODEL, rtl, SENT_STATE);
+            }
+        }
+        // Someone who turns lines by hand left this one as the shared model reads it: where their own
+        // model has become less sure of it, that is a lesson back, as good as a correction. (It never
+        // makes a guess surer than the shared model is of it. Of those who never use the button it says
+        // nothing: they leave wrong lines too.)
+        if self.corrections > 0
+            && let Some(evidence) = mixed_evidence(paragraph, prior)
+        {
+            for (f, by) in [(&evidence.features, &MODEL), (&evidence.so_far, &WRITING)] {
+                let shared = by.bias + by.weights.iter().zip(f.as_array()).map(|(w, x)| w * x).sum::<f32>();
+                let x = Features { reader: 0.0, ..*f }.as_array();
+                let own = self.bias + self.weights.iter().zip(x).map(|(w, x)| w * x).sum::<f32>();
+                if (shared > 0.0) == rtl && (own > 0.0) != rtl {
+                    self.lesson(f, by, rtl, 1.0);
+                }
             }
         }
         self.lessons = self.lessons.saturating_add(1);
@@ -161,7 +179,7 @@ impl Personal {
         }
     }
 
-    /// The stored form: magic, version, lessons, bias and weights (little endian), CRC-32.
+    /// The stored form: magic, version, lessons, bias, weights and corrections (little endian), CRC-32.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(ENCODED_LEN);
         out.extend_from_slice(MAGIC);
@@ -171,14 +189,15 @@ impl Personal {
         for w in self.weights {
             out.extend_from_slice(&w.to_le_bytes());
         }
+        out.extend_from_slice(&self.corrections.to_le_bytes());
         let crc = crate::storage::crc32(&out);
         out.extend_from_slice(&crc.to_le_bytes());
         out
     }
 
-    /// Reads [`Personal::encode`]'s form. Anything else is rejected: another length, magic or
-    /// version, a wrong checksum, or a value that is not finite or out of bounds. Versions 1 to 5 are
-    /// too: what sent messages taught them was wrong more often than right, and it cannot be told
+    /// Reads [`Personal::encode`]'s form, and that of version 6, which had no number of corrections.
+    /// Anything else is rejected: another length, magic or version, a wrong checksum, or a value that
+    /// is not finite or out of bounds. Versions 1 to 5 are too: what sent messages taught them was wrong more often than right, and it cannot be told
     /// from what corrections did.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         if bytes.len() < MAGIC.len() + 5 {
@@ -188,10 +207,12 @@ impl Personal {
         if body.get(..MAGIC.len()) != Some(&MAGIC[..]) {
             return Err(DecodeError::Magic);
         }
-        if body.get(MAGIC.len()) != Some(&VERSION) {
-            return Err(DecodeError::Version);
-        }
-        if bytes.len() != ENCODED_LEN {
+        let length = match body.get(MAGIC.len()) {
+            Some(&VERSION) => ENCODED_LEN,
+            Some(&6) => ENCODED_LEN - 4,
+            _ => return Err(DecodeError::Version),
+        };
+        if bytes.len() != length {
             return Err(DecodeError::Length);
         }
         if crc != crate::storage::crc32(body).to_le_bytes() {
@@ -211,14 +232,15 @@ impl Personal {
         for (i, w) in weights.iter_mut().enumerate() {
             *w = value(2 + i)?;
         }
-        Ok(Self { bias, weights, lessons })
+        let corrections = if length == ENCODED_LEN { u32::from_le_bytes(word(2 + FEATURES)?) } else { 0 };
+        Ok(Self { bias, weights, lessons, corrections })
     }
 }
 
 const MAGIC: &[u8; 6] = b"HPDIR1";
-const VERSION: u8 = 6;
-/// Magic, version, lessons, bias, weights, CRC-32.
-pub const ENCODED_LEN: usize = MAGIC.len() + 1 + 4 + 4 + 4 * FEATURES + 4;
+const VERSION: u8 = 7;
+/// Magic, version, lessons, bias, weights, corrections, CRC-32.
+pub const ENCODED_LEN: usize = MAGIC.len() + 1 + 4 + 4 + 4 * FEATURES + 4 + 4;
 
 /// Why stored learning was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,6 +287,12 @@ mod tests {
         let mut version = bytes.clone();
         version[6] = VERSION + 1;
         assert_eq!(Personal::decode(&version), Err(DecodeError::Version));
+        // A record of version 6 is read; it did not count the corrections.
+        let mut six = bytes[..bytes.len() - 8].to_vec();
+        six[6] = 6;
+        six.extend_from_slice(&crate::storage::crc32(&six).to_le_bytes());
+        assert_eq!(Personal::decode(&six), Ok(Personal { corrections: 0, ..p.clone() }));
+        assert_eq!(Personal::decode(&six[..six.len() - 1]), Err(DecodeError::Length));
         // Records of versions 1 to 5 start afresh, whatever their length (they had 10 to 24 weights).
         for (old_version, weights) in [(1, 10), (2, 16), (3, 18), (4, 22), (5, FEATURES)] {
             let mut old = bytes[..MAGIC.len() + 9 + 4 * weights].to_vec();
@@ -416,5 +444,31 @@ mod tests {
         let after = right(&p.model(), &others);
         println!("other messages read right, of {}: {fresh} before, {after} after 2000 sent", others.len());
         assert!(after >= fresh, "{after} of {fresh}");
+    }
+
+    #[test]
+    fn exceptions_cost_the_other_messages_little() {
+        // Someone who turns one line in twenty the other way than its words say, of every kind, a
+        // thousand lines long. An exception teaches no habit: the others are read as before.
+        let all = [DEVELOPMENT, DEVELOPMENT_14, ROUND_17, ROUND_18, ROUND_18_CHOICE].concat();
+        for chat in [-0.5, 0.5] {
+            let reads = |m: &Model, text: &str| paragraph_intent_with(m, text, chat).rtl;
+            let right = |m: &Model| all.iter().skip(1).step_by(2).filter(|(text, rtl)| reads(m, text) == *rtl).count();
+            let (fresh, mut worst) = (right(&MODEL), usize::MAX);
+            let mut p = Personal::new();
+            for (n, (text, rtl)) in all.iter().step_by(2).cycle().take(1000).enumerate() {
+                let wanted = *rtl != (n % 20 == 19);
+                if reads(&p.model(), text) == wanted {
+                    p.learn_sent(text, chat, wanted);
+                } else {
+                    p.learn_correction(text, chat, wanted);
+                }
+                if n % 20 == 19 {
+                    worst = worst.min(right(&p.model()));
+                }
+            }
+            println!("chat {chat}: {fresh} right before, at worst {worst}");
+            assert!(100 * worst >= 98 * fresh, "{worst} of {fresh}");
+        }
     }
 }

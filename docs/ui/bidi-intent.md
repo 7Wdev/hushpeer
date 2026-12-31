@@ -552,12 +552,46 @@ person types is laid out with their own adjustment of it (`Personal`), learnt on
 
 - **Corrections.** Ctrl+Shift+D (⌘⇧D on macOS), or the direction button (section 5), turns what is being written to the other
   direction, and pressed again returns to automatic. When such a message is sent, each paragraph
-  is learnt until the model agrees with it (probability at least 0.6, 0.75 until round 17; at most
-  25 steps of rate 0.4) and its typing states a little (rate 0.1).
+  is one lesson as a finished message, and one as a line still being written.
 - **Sent messages.** Every typing state of a sent paragraph (each prefix ending at a word) should
-  have shown the direction the whole paragraph got; those the composer showed the wrong way are
-  learnt with rate 0.0025 (0.08 until round 21). If that makes the model less sure of the finished message than it was
-  (and than 0.6), the finished message is learnt until it is as sure again.
+  have shown the direction the whole paragraph got; each one the composer showed the wrong way is a lesson that says
+  0.015 as much. And if the person uses the button at all, a line they leave as the shared model reads it says that it was right:
+  where their own model has become less sure of that line than of the other direction, it is one lesson back. This never makes
+  a guess surer than the shared model is of it. (Of a person who never uses the button it says nothing: they leave wrong lines too.)
+- **Lines** (`SentLines`, round 22). A line that was sent in this chat with a direction mark is shown so when it is written again, from its second
+  language on. See "The same line again" below.
+
+**A lesson** (round 22) is one Bayesian step. The model begins at the shared one, with a guess of how far people differ from it: a spread of 0.4 for each
+habit (`HABIT_SPREAD`; how a message begins and ends, the chat), a tenth of that variance for all else (`NO_HABIT`), none for the reader. The step goes
+exactly as far as the lesson justifies against that guess: far if the model was wrong and sure, hardly at all if it knew already.
+
+**What it replaced.** Until round 21 a correction was repeated until the model agreed with it (at most 25 steps, to 0.6). So one exceptional message
+moved the model as far as it took to make it ordinary, and other messages paid for it. `habits` measures it (below): made-up people send real messages of
+their kind and turn every line that ends the wrong way with the button; then they type 100 others of that kind. Lines that end right:
+
+| Messages | studied, after 500 sent (12 people): shared model | round 21 | now | requests, after 100 sent (24 people): shared model | round 21 | now |
+|---|---|---|---|---|---|---|
+| of every kind | 1 172 of 1 200 | **1 149** | 1 168 | 2 361 of 2 400 | 2 357 | 2 362 |
+| begin left to right, written right to left | 1 130 | 1 187 | 1 187 | 2 274 | 2 331 | 2 319 |
+| begin right to left, written left to right | 1 108 | 1 174 | 1 174 | 1 060 | 2 103 | 2 115 |
+| written right to left | 1 177 | 1 193 | 1 185 | 2 373 | 2 382 | 2 379 |
+| written left to right | 1 171 | 1 196 | 1 195 | 2 347 | 2 369 | 2 363 |
+| of every kind, and the person wants the first letter's direction | 1 095 | 1 189 | 1 185 | 2 182 | 2 380 | 2 360 |
+
+This is an exchange, not a gain everywhere. A person who writes messages of every kind is no longer harmed by the button. A person with one steady habit is
+followed a little less closely (by 0 to 0.8 in a hundred lines). Over the six kinds of person together the two are about equal. The spread and the shares were chosen
+on the studied messages, against learners that also keep what they know about each pair of weights; those were no better.
+
+Where the difference is large is with **exceptions**: someone turns one line in twenty against what its words say, a thousand lines long. Of 380 other
+messages, all read right by the shared model, round 21's learning then lost up to 97, a single step without the lesson back 28, and now it is 2
+(test `exceptions_cost_the_other_messages_little`). It does not add up either: after 2 000 messages of every kind 394 of 400 lines end right (shared model 395; 4 people).
+
+**The same line again.** A person who turns a line, sends it, and writes it again wants it turned again. The lesson does not see to that, and must not:
+"I will send you the ملف tomorrow", turned over once, is no reason to read English sentences from right to left. After one lesson the same line comes right in 26 to
+69 of a hundred cases, and 10 in people with an unusual habit (round 21: 10 to 100). So the line itself is remembered. `SentLines` holds the last 64 lines of both directions that
+the person sent among the chat's last 300 messages, each with its mark or without; the composer asks it before the model. It is made from the chat's
+own messages, kept in memory only and never sent. What is written has to be the line or its beginning; the newest such line counts; one or two letters of a
+word are not a word yet; and the button still goes before it.
 
 **Sent messages used to spoil the model** (found in round 21, in the app since round 13). There were two faults. The finished message was learnt whenever
 the model was unsure of it, not only when the lesson before had cost it something: so each message that can be read either way pushed the model further
@@ -576,17 +610,16 @@ direction; then they type others of that kind. Lines that end in the right direc
 The second and third kind have only 234 and 81 different messages, and a real person would press the button before it came so far; the direction of the
 result does not hang on that. The rate was chosen on these messages (0.08, 0.03, 0.02, 0.01, 0.005 and 0.0025 were tried; the higher ones read worse after 500 or
 2 000 messages) and held on the requests, where the second kind went from 3 797 to 3 247 of 4 000 before, and stays at 3 797 now. The price: a habit is learnt
-from hundreds of messages, not from a hundred. Corrections by hand teach as fast as ever.
+from hundreds of messages, not from a hundred. (The table is round 21's. The learning of round 22 gives the same without a press, within 0.7 in a hundred.)
 
 A correction teaches a habit ("after an English opener I go on in Arabic"), not grammar and not
-reading. So since round 18 the features that show habits (how a message begins and ends, the
-chat) move freely, the others a third as far (`NO_HABIT`, 0.35), and the reader's weight not at all.
+reading; hence the smaller spread of what shows no habit, and none for the reader's weight.
 
 What is learnt is 24 numbers added to the shared bias and weights, each bounded by ±1.5
 and all together by 2.0, and pulled back towards zero with every step (0.2 %); no words or text
 are kept. They are stored in `direction.hpdir` beside the app's state (magic `HPDIR1`, version,
-lesson count, bias, weights, CRC-32; any other length, magic, version, checksum or an
-out-of-bounds value is rejected and learning starts afresh). The version is 6 since round 21. Records of
+lesson count, bias, weights, number of corrections, CRC-32; any other length, magic, version, checksum or an
+out-of-bounds value is rejected and learning starts afresh). The version is 7 since round 22 (6 had no number of corrections, and is read). Records of
 versions 1 to 5 start afresh: what sent messages taught them was wrong, and it cannot be told from what was corrected by hand,
 so those corrections are forgotten too.
 
@@ -597,10 +630,10 @@ give it now.
 
 Measured (`bidi_learn` tests): after three corrections of "name + Arabic" messages to right to
 left, a new one ("Omar جاب الأكل معه") follows and the labelled set stays at ≥ 95 %; ordinary use
-keeps it at 100 %. After 30 deliberately wrong corrections in a row, all 30 taught messages
-follow them (28 in round 17) and 54 of the 56 others are still right.
+keeps it at 100 %. After 30 deliberately wrong corrections in a row, 27 of the 30 taught messages
+follow them (all 30 in round 21) and 55 of the 56 others are still right (54).
 
-The three settings (0.6, 0.35 and `SURE`) were chosen on 679 other messages: a person who wants those
+Round 18's three settings (0.6, 0.35 and `SURE`; the first two are gone) were chosen on 679 other messages: a person who wants those
 that open in one language and go on in the other read by their opening corrects 30 of them (24
 drawings). Of new messages of that kind 99.5 % then follow (round 17: 99.7 %), and of all others
 99.3 % stay right (round 17: 94.6 %). Before that benchmark was made, two of the settings had been tried
@@ -750,11 +783,19 @@ Hushpeer finds islands from three kinds of knowledge, strongest first:
    "شفت the عربي version امبارح", "part of الخطة الجديدة plan", "the חדש car". A score combines the
    cues (dangling word +3.5, a pair the conversation knows +3.0, one inserted word +0.6, a
    grammar word of the paragraph's language inside −1.2, threshold 2.5); it never reaches across
-   sentence punctuation, around more than three words, or between one-letter labels ("a أو b").
+   punctuation, a bracket, a symbol or an emoji, around more than three words, or between one-letter
+   labels ("a أو b"). Two words with only a link between them are two things, not one phrase ("if و else",
+   "will و going to", "your وليس yours"), and one word in capitals is a name ("A بعناوين IP").
 3. **The conversation** (`PhraseMemory`). Adjacent word pairs of the last 300 messages of the
    chat on screen, hashed, in memory only (never stored): "hello world" said earlier makes a later
-   "hello عربي world" an island. Only lines with letters of both directions are laid out again
+   "hello عربي world" an island, around one word, if the two stood side by side at least half of the times that
+   either was seen. Only lines with letters of both directions are laid out again
    when the memory changes (`bidi::context_fingerprint`).
+
+**What rules 2 and 3 do to real messages** (round 22; the first check of them on text of others: 85 203 mixed messages from public collections, the sealed ones
+left out). Until round 21 they joined 98 by grammar and 69 by the memory. Most were wrong: "ما الفرق بين will و going" showed its two words in each other's
+place, and every message of one help desk was turned because "DM HA" had once stood together. Now they join 32 and 3; about 25 of the 32 read right that way, as judged by the
+author of the rule, and none of the 3. What was lost: 15 times "الله ﷻ", which their writer had parted with invisible marks. Islands that come from how a line was typed (rule 1) are not affected.
 
 **Numbers follow the language being typed** (`typed_number_island`, round 11). A digit has no
 direction of its own, so where it goes depends on the language being typed, which only the
@@ -1048,7 +1089,8 @@ message.
   needlessly more often while it is typed (419 to 314 in 16 830; round 20 822, round 19 406). How often people write so in private chats is not known;
   in two public groups it was 1 and 6 of 100.
 - The chat turns few of the messages that can be read either way (15 of 138): "old photos الجامعة" and "movie night فيلم" stay left to
-  right in an Arabic chat too. The direction button turns them, and that is learnt.
+  right in an Arabic chat too. The direction button turns them; the same line then stands so whenever it is written again in that chat, and a few such
+  corrections teach the kind.
 - The reader learnt from Arabic, Hebrew, Persian and Urdu only; other right-to-left languages gain
   nothing from it. Its judge for real messages was a larger network, which is wrong at times too.
 - After a long pasted passage in the other language with an order typed after it, the line may still stand

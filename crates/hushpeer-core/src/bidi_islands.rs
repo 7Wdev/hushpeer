@@ -23,11 +23,11 @@
 //! the phrase rules of `isolate_line` outside it, and is laid out inside in its own direction,
 //! as a paragraph of its own (recursively, so islands nest).
 
-use crate::bidi_intent::{
+use crate::bidi_intent::{is_combining_mark, 
     Isolated, MAX_PINNED_LEVEL, TokenKind, is_decimal_digit, is_ltr_function, is_rtl_function, isolate_line_framed, normalize_rtl, pin_levels,
     strong_direction, word_tokens,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
@@ -1255,11 +1255,12 @@ fn normalized(word: &str, rtl: bool) -> String {
     if rtl { normalize_rtl(word) } else { word.to_lowercase().replace('’', "'") }
 }
 
-/// Word pairs (adjacent words of one direction) seen in the conversation, hashed, in memory
-/// only: never stored.
+/// Word pairs (adjacent words of one direction) seen in the conversation, and how often each word
+/// was: hashed, in memory only, never stored.
 #[derive(Clone, Debug, Default)]
 pub struct PhraseMemory {
-    pairs: HashSet<u64>,
+    pairs: HashMap<u64, u32>,
+    words: HashMap<u64, u32>,
 }
 
 impl PhraseMemory {
@@ -1267,22 +1268,30 @@ impl PhraseMemory {
         Self::default()
     }
 
-    /// Remembers the adjacent word pairs of `text` (words of one direction separated by one
-    /// run of spaces).
+    /// Remembers the words of `text` and its adjacent word pairs (words of one direction separated by
+    /// one run of spaces).
     pub fn remember(&mut self, text: &str) {
         for paragraph in text.split('\n') {
             let words = words_of(paragraph);
+            for word in &words {
+                *self.words.entry(word_key(&word.norm)).or_default() += 1;
+            }
             for pair in words.windows(2) {
                 if pair[0].rtl == pair[1].rtl && pair[0].space_after_only {
-                    self.pairs.insert(pair_key(&pair[0].norm, &pair[1].norm));
+                    *self.pairs.entry(pair_key(&pair[0].norm, &pair[1].norm)).or_default() += 1;
                 }
             }
         }
     }
 
-    /// Whether `a` was seen right before `b`.
+    /// Whether `a` and `b` are a phrase here: seen side by side at least half of the times that either
+    /// of them was seen. Two words that met once and are common apart ("DM", "HA") are not. (Half: the
+    /// message with the insertion may itself be among those remembered.)
     pub fn knows(&self, a: &str, b: &str, rtl: bool) -> bool {
-        self.pairs.contains(&pair_key(&normalized(a, rtl), &normalized(b, rtl)))
+        let (a, b) = (normalized(a, rtl), normalized(b, rtl));
+        let together = self.pairs.get(&pair_key(&a, &b)).copied().unwrap_or(0);
+        let alone = |word: &str| self.words.get(&word_key(word)).copied().unwrap_or(0);
+        together > 0 && a != b && 2 * together >= alone(&a).max(alone(&b))
     }
 
     pub fn len(&self) -> usize {
@@ -1295,8 +1304,15 @@ impl PhraseMemory {
 
     /// A number that changes whenever the memory does (for layout caches).
     pub fn fingerprint(&self) -> u64 {
-        self.pairs.iter().fold(self.pairs.len() as u64, |acc, k| acc ^ k.rotate_left((k % 61) as u32))
+        let one = |(k, n): (&u64, &u32)| (k ^ u64::from(*n)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+        self.pairs.iter().chain(&self.words).map(one).fold(0, u64::wrapping_add)
     }
+}
+
+fn word_key(word: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    word.hash(&mut h);
+    h.finish()
 }
 
 fn pair_key(a: &str, b: &str) -> u64 {
@@ -1336,16 +1352,30 @@ fn words_of(text: &str) -> Vec<Word> {
     words
 }
 
-/// Punctuation that ends a sentence or clause: an island never reaches across it.
+/// Whether what stands between two words parts them: an island never reaches across punctuation, a
+/// bracket, a symbol or an emoji. Spaces, numbers and what is written inside names do not part.
 fn is_barrier(between: &str) -> bool {
-    between.chars().any(|c| matches!(c, '.' | '!' | '?' | '؟' | '،' | '؛' | ',' | ';' | ':' | '\n' | '(' | ')' | '"' | '«' | '»'))
+    between.chars().any(|c| {
+        !(c.is_whitespace() && c != '\n'
+            || c.is_alphanumeric()
+            || is_combining_mark(c)
+            || matches!(c, '-' | '–' | '&' | '+' | '%' | '\'' | '’' | '#' | '@' | '_' | '\u{200b}'..='\u{200f}' | '\u{061c}' | '\u{2060}'..='\u{2069}'))
+    })
+}
+
+/// The one word of a stretch that is a name or a link by itself, whatever it means inside a phrase: in
+/// capitals ("A", "TO"), or "and", "or", "but".
+fn stands_alone(word: &str) -> bool {
+    let capitals = word.chars().any(char::is_uppercase) && !word.chars().any(char::is_lowercase);
+    capitals || matches!(normalize_rtl(&word.to_lowercase()).as_str(), "and" | "or" | "but" | "و" | "او" | "یا")
 }
 
 /// Islands the grammar and the conversation's `memory` find in a line of a paragraph of
-/// direction `rtl`: a phrase of the other direction ending on a word that cannot end it (or
-/// whose last word the conversation has seen right before the next one), then at most three
-/// words of the paragraph's direction, then a word of the other direction again, are one phrase
-/// of the other direction with an insertion. Chains of such stretches make one island.
+/// direction `rtl`: a phrase of the other direction ending on a word that cannot end it, then at
+/// most three words of the paragraph's direction, then a word of the other direction again, are one
+/// phrase of the other direction with an insertion; so is a pair of words the conversation knows
+/// ([`PhraseMemory::knows`]) around one word. Nothing but a link between them ("if و else") makes them
+/// two things. Chains of such stretches make one island.
 pub fn inferred_islands(text: &str, rtl: bool, memory: Option<&PhraseMemory>) -> Vec<Island> {
     let words = words_of(text);
     if words.len() < 3 {
@@ -1385,12 +1415,20 @@ pub fn inferred_islands(text: &str, rtl: bool, memory: Option<&PhraseMemory>) ->
         // insertion, is a label ("a أو b"), not a phrase.
         let letters = |s: &str| s.chars().filter(|c| c.is_alphabetic()).count();
         let label = letters(a_text) == 1 && letters(b_text) == 1;
-        let cont = continues(a_text, foreign) && !label;
-        let known = memory.is_some_and(|m| m.knows(a_text, b_text, foreign));
-        let x_grammar = (x.first..=x.last).any(|k| is_function(&text[words[k].range.clone()], rtl));
+        let cont = continues(a_text, foreign) && !label && !(a.first == a.last && stands_alone(a_text));
+        let known = x_words == 1 && memory.is_some_and(|m| m.knows(a_text, b_text, foreign));
+        // The Arabic and the Hebrew "and" are written as a part of the word after them.
+        let link = |word: &str| {
+            is_function(word, rtl) || continues(word, rtl) || rtl && word.starts_with(['و', 'ו']) || word == "یا"
+        };
+        let links = (x.first..=x.last).filter(|&k| link(&text[words[k].range.clone()])).count();
+        // Nothing but "and", "or", "for" between two of them ("if و else") names two things.
+        if links == x_words {
+            continue;
+        }
         let score = -2.5 + 3.5 * f32::from(u8::from(cont)) + 3.0 * f32::from(u8::from(known))
             + if x_words == 1 { 0.6 } else { 0.0 }
-            - 1.2 * f32::from(u8::from(x_grammar));
+            - 1.2 * f32::from(u8::from(links > 0));
         if score > 0.0 {
             spans.push(words[a.first].range.start..words[b.last].range.end);
         }
@@ -1574,7 +1612,14 @@ mod tests {
             ("هذا part of الخطة الجديدة plan تبعنا", true, "part of الخطة الجديدة plan"),
             ("حطيته in the ملف الثاني folder", true, "in the ملف الثاني folder"),
             ("I love قهوة and شاي", false, ""),
-            ("The word في between كل words", false, "في between كل"),
+            // Two words with only a link between them are two things, not one phrase.
+            ("The word في between كل words", false, ""),
+            ("الفرق بين if و else بسيط", true, ""),
+            ("آخذ سایز A یا AA را", true, ""),
+            ("استعمل your وليس yours هنا", true, ""),
+            // A word in capitals is a name, and a symbol parts.
+            ("اربط A بعناوين IP أولا", true, ""),
+            ("الظهور الأول the🤩 جاهزين show اليوم", true, ""),
             ("לך עם the חדש car שלך", true, "the חדש car"),
             // ... but words that can end a phrase leave the default order.
             ("قلت له hello عربي world اليوم", true, ""),
@@ -1606,6 +1651,16 @@ mod tests {
         // Words never seen together stay apart.
         assert!(inferred_islands("قلت له good عربي night", true, Some(&memory)).is_empty());
         assert!(memory.knows("Hello", "World", false));
+        // The message itself is remembered once it is sent, and nothing moves.
+        memory.remember(text);
+        assert_eq!(inferred_islands(text, true, Some(&memory)).len(), 1);
+        // Two words that met once and are mostly seen apart are no phrase.
+        let mut memory = PhraseMemory::new();
+        memory.remember("ابعت على DM HA");
+        memory.remember("تابعنا على DM للمساعدة");
+        memory.remember("شكرا لك HA");
+        memory.remember("ابعت لنا DM");
+        assert!(inferred_islands("ابعت على DM للمساعدة HA", true, Some(&memory)).is_empty());
     }
 
     /// Types `typed` at `at` in `text` (with `islands`), as the composer does.

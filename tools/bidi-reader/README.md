@@ -130,5 +130,5 @@ Two programs measure what a score of whole messages does not show. Both take fil
 
 ```
 target/release/turns TEXTS...               # each message typed letter by letter, in five kinds of chat
-target/release/habits SENT PEOPLE TEXTS...  # what a person's own model has become after SENT messages
+target/release/habits SENT PEOPLE TEXTS...  # a person's own model after SENT messages, without and with the direction button
 ```
