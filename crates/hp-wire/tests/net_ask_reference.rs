@@ -2,7 +2,7 @@
 //! was made from the text alone: every body it accepts is read and written again as it was, and every
 //! one it refuses is refused. `FetchBundle` and `BundleReply` are there as a control.
 
-use hp_wire::consts::INVITE_BUNDLE_MAX;
+use hp_wire::consts::{INVITE_BUNDLE_MAX, NET_VERSION};
 use hp_wire::net::NetMsg;
 
 const ASK: u32 = 0x0102_0304;
@@ -44,14 +44,15 @@ fn the_references_bodies_are_read_as_it_reads_them() {
 /// The four sides of the text's limits that are too long for the file.
 #[test]
 fn the_longest_bundle_is_the_references() {
-    assert_eq!(INVITE_BUNDLE_MAX, 7_200);
-    for n in [7_200, 7_201, 65_535] {
+    // 7 200 in the reference's text; M5c made it longer, for the marks in a personal link's bundle
+    assert_eq!(INVITE_BUNDLE_MAX, 8_224);
+    for n in [7_200, 8_224, 8_225, 65_535] {
         let tail: Vec<u8> = [&[1][..], &(n as u16).to_be_bytes(), &bundle(n)].concat();
-        let reply = [&[3][..], &ASK.to_be_bytes(), &TAG, &tail].concat();
-        let answer = [&[3][..], &TAG, &tail].concat();
-        assert_eq!(NetMsg::decode(0x14, &reply).is_ok(), n == 7_200, "ClientReply {n}");
-        assert_eq!(NetMsg::decode(0x07, &answer).is_ok(), n == 7_200, "BundleReply {n}");
-        if n == 7_200 {
+        let reply = [&[NET_VERSION][..], &ASK.to_be_bytes(), &TAG, &tail].concat();
+        let answer = [&[NET_VERSION][..], &TAG, &tail].concat();
+        assert_eq!(NetMsg::decode(0x14, &reply).is_ok(), n <= 8_224, "ClientReply {n}");
+        assert_eq!(NetMsg::decode(0x07, &answer).is_ok(), n <= 8_224, "BundleReply {n}");
+        if n <= 8_224 {
             assert_eq!(NetMsg::ClientReply { ask: ASK, tag: TAG, bundle: Some(bundle(n)) }.encode().unwrap(), reply);
             assert_eq!(NetMsg::BundleReply { invite_tag: TAG, bundle: Some(bundle(n)) }.encode().unwrap(), answer);
         } else {
