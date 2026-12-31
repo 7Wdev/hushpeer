@@ -183,6 +183,52 @@ pub const SYNC_KEY_HASH: Label = Label("hushpeer/v1/sync/key-hash");
 /// One kind's digest, `derive_key(label, kind ‖ entries)[..16]`.
 pub const SYNC_DIGEST: Label = Label("hushpeer/v1/sync/digest");
 
+// M5b groups (docs/spec/M5b-layouts.md §7).
+/// `inbox_key = derive_key(label, group_secret ‖ account_id)`: every member's address key in a group.
+pub const GROUP_INBOX: Label = Label("hushpeer/v1/group/inbox");
+/// `mbox_key(i) = derive_key(label, inbox_key ‖ u8(i))`.
+pub const GROUP_MBOX: Label = Label("hushpeer/v1/group/mbox");
+/// `door_sub(s) = derive_key(label, door_key ‖ u8(s))`.
+pub const GROUP_DOOR: Label = Label("hushpeer/v1/group/door");
+/// The key of a door's notice, `derive_key(label, door_key)`.
+pub const GROUP_DOOR_SEAL: Label = Label("hushpeer/v1/group/door-seal");
+/// Two secrets made at the same moment, `derive_key(label, smaller ‖ larger)`.
+pub const GROUP_MERGE: Label = Label("hushpeer/v1/group/merge");
+/// The 4 bytes by which a message names a secret.
+pub const GROUP_SECRET_ID: Label = Label("hushpeer/v1/group/secret-id");
+/// What `RotateSecret` says of a secret or a door key.
+pub const GROUP_SECRET_HASH: Label = Label("hushpeer/v1/group/secret-hash");
+/// A group message's id.
+pub const GROUP_MESSAGE_ID: Label = Label("hushpeer/v1/group/message-id");
+/// Key and nonce of one envelope `0x17`, from its chain key.
+pub const GROUP_MESSAGE: Label = Label("hushpeer/v1/group/message");
+/// The next chain key.
+pub const GROUP_CHAIN: Label = Label("hushpeer/v1/group/chain");
+/// An envelope's hint, `derive_key(label, hint_key ‖ u32(n))[..8]`.
+pub const GROUP_HINT: Label = Label("hushpeer/v1/group/hint");
+/// The key for the acks of `0x17` from one device to another in a group.
+pub const GROUP_ACK: Label = Label("hushpeer/v1/group/ack");
+/// `cut_id = derive_key(label, salt ‖ account_id ‖ device_id)[..8]` in a cut-off.
+pub const GROUP_CUT: Label = Label("hushpeer/v1/group/cut");
+/// An operation's hash.
+pub const GROUP_OP: Label = Label("hushpeer/v1/group/op");
+/// The hash of a device's key for operations, and of a join key.
+pub const GROUP_OP_KEY: Label = Label("hushpeer/v1/group/op-key");
+/// The join key's seed, `derive_key::<64>(label, join_seed)` as `ed_seed ‖ ξ` (orch, 8205331934).
+pub const GROUP_JOIN_KEY: Label = Label("hushpeer/v1/group/join-key");
+/// `state` of `Heads` and of `state_tag`.
+pub const GROUP_STATE: Label = Label("hushpeer/v1/group/state");
+/// `state_tag = derive_key(label, log ‖ state)[..8]`.
+pub const GROUP_STATE_TAG: Label = Label("hushpeer/v1/group/state-tag");
+/// `log = derive_key(label, group_id ‖ the heads, ascending)[..8]`.
+pub const GROUP_LOG_TAG: Label = Label("hushpeer/v1/group/log-tag");
+/// Signature label: a device's Ed25519 over an envelope `0x17`.
+pub const SIG_GROUP_MESSAGE: Label = Label("hushpeer/v1/group/message-sig");
+/// Signature label: the hybrid signature over an operation's hash.
+pub const SIG_GROUP_OP: Label = Label("hushpeer/v1/group/op-sig");
+/// Signature label: the join key's hybrid signature over an operation's hash.
+pub const SIG_GROUP_JOIN: Label = Label("hushpeer/v1/group/join-sig");
+
 /// Every Hushpeer label, for the uniqueness test.
 pub const ALL: &[Label] = &[
     SIG_MANIFEST,
@@ -272,6 +318,28 @@ pub const ALL: &[Label] = &[
     IDENTITY_REINTRO_LINK,
     SYNC_KEY_HASH,
     SYNC_DIGEST,
+    GROUP_INBOX,
+    GROUP_MBOX,
+    GROUP_DOOR,
+    GROUP_DOOR_SEAL,
+    GROUP_MERGE,
+    GROUP_SECRET_ID,
+    GROUP_SECRET_HASH,
+    GROUP_MESSAGE_ID,
+    GROUP_MESSAGE,
+    GROUP_CHAIN,
+    GROUP_HINT,
+    GROUP_ACK,
+    GROUP_CUT,
+    GROUP_OP,
+    GROUP_OP_KEY,
+    GROUP_JOIN_KEY,
+    GROUP_STATE,
+    GROUP_STATE_TAG,
+    GROUP_LOG_TAG,
+    SIG_GROUP_MESSAGE,
+    SIG_GROUP_OP,
+    SIG_GROUP_JOIN,
 ];
 
 /// Triple Ratchet constants (M1b §2.3; step-0 answer A2): raw HKDF/HMAC info, no length prefix.
@@ -302,6 +370,10 @@ pub mod external {
     pub const TAG_GRP: &[u8] = b"grp";
     /// Account tag (M2 approval C1).
     pub const TAG_ACCT: &[u8] = b"acct";
+    /// A member's device tag, its mailbox tag and a door tag in a group (M5b layouts §1).
+    pub const TAG_GDEV: &[u8] = b"gdev";
+    pub const TAG_GMBX: &[u8] = b"gmbx";
+    pub const TAG_GDOR: &[u8] = b"gdor";
     /// Mutual-contact token prefix (HLD §5.3).
     pub const INTRO: &[u8] = b"intro";
     /// X-Wing combiner label (draft-connolly-cfrg-xwing-kem-11 §5.3): `\./` ‖ `/^\`.
@@ -309,7 +381,7 @@ pub mod external {
     /// Tor rend-spec-v3 A.2, blinded signing-key prefix (M0 approval Q2).
     pub const TOR_BLIND_PREFIX: &[u8] = b"Derive temporary signing key hash input";
 
-    pub const ALL: &[&[u8]] = &[TAG_DEV, TAG_MBOX, TAG_GRP, TAG_ACCT, INTRO, XWING_LABEL, TOR_BLIND_PREFIX];
+    pub const ALL: &[&[u8]] = &[TAG_DEV, TAG_MBOX, TAG_GRP, TAG_ACCT, TAG_GDEV, TAG_GMBX, TAG_GDOR, INTRO, XWING_LABEL, TOR_BLIND_PREFIX];
 }
 
 #[cfg(test)]
@@ -335,6 +407,11 @@ mod tests {
         for e in external::ALL {
             assert!(ext.insert(*e));
             assert!(!seen.contains(core::str::from_utf8(e).unwrap()));
+        }
+        // a tag's string comes first in what is hashed, and no length before it: none begins another
+        let tags = [external::TAG_DEV, external::TAG_MBOX, external::TAG_GRP, external::TAG_ACCT, external::TAG_GDEV, external::TAG_GMBX, external::TAG_GDOR];
+        for (i, a) in tags.iter().enumerate() {
+            assert!(tags.iter().enumerate().all(|(j, b)| i == j || !b.starts_with(a)), "{a:?}");
         }
         assert_eq!(external::XWING_LABEL, &[0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c]);
     }

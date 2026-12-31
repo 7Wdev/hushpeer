@@ -1,0 +1,15 @@
+[package]
+name = "hp-group"
+description = "Hushpeer groups: which operations of a group's log count, and how members pass a message on (HLD §10; docs/spec/M5b-groups.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+hp-crypto = { workspace = true }
+hp-wire = { workspace = true }
+rand_core = { workspace = true }
+
+[dev-dependencies]
+hp-crypto = { workspace = true, features = ["test-rng"] }

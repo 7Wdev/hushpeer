@@ -478,6 +478,71 @@ fn golden_blinding_signature_postage() {
     ]);
 }
 
+/// M5b layouts §1, §2.2, §4: everything that a group derives. Inputs: the secret 0x11, the door key
+/// 0x12, account 0x21, device 0x22, group 0x23, a chain key 0x31, a hint key 0x32, an ack root 0x33, a
+/// join seed 0x34, each byte the same.
+#[test]
+fn golden_group() {
+    use hp_crypto::group::*;
+    use hp_crypto::{ack_commit, ack_tag, Ed25519SigningKey};
+    let s = |b: u8| SecretBytes::from_array([b; 32]);
+    let (gs, door, account, device, group) = (s(0x11), s(0x12), [0x21u8; 32], [0x22u8; 16], [0x23u8; 32]);
+    let inbox = inbox_key(&gs, &account);
+    let mut l: Vec<(String, Vec<u8>)> = vec![
+        ("secret_id".into(), secret_id(&gs).to_vec()),
+        ("inbox_key".into(), inbox.expose_secret().to_vec()),
+        ("merged_secret".into(), merged_secret(&gs, &door).expose_secret().to_vec()),
+        ("secret_hash".into(), secret_hash(&gs).to_vec()),
+        ("door_seal_key".into(), door_seal_key(&door).expose_secret().to_vec()),
+        ("device_tag_20000".into(), device_tag(&inbox, &device, 20_000).to_vec()),
+        ("device_tag_20001".into(), device_tag(&inbox, &device, 20_001).to_vec()),
+    ];
+    for i in 0..3 {
+        let (m, d) = (mbox_key(&inbox, i), door_sub(&door, i));
+        l.push((format!("mbox_key_{i}"), m.expose_secret().to_vec()));
+        l.push((format!("mailbox_tag_{i}_20000"), mailbox_tag(&m, 20_000).to_vec()));
+        l.push((format!("door_sub_{i}"), d.expose_secret().to_vec()));
+        l.push((format!("door_tag_{i}_20000"), door_tag(&d, 20_000).to_vec()));
+    }
+    l.push(("message_id".into(), message_id(&group, &account, &device, b"a content object").to_vec()));
+    let ck = s(0x31);
+    let (mk, nonce) = message_key(&ck);
+    l.push(("message_key".into(), mk.expose_secret().to_vec()));
+    l.push(("message_nonce".into(), nonce.to_vec()));
+    l.push(("next_chain_key".into(), next_chain_key(&ck).expose_secret().to_vec()));
+    l.push(("hint_0".into(), hint(&s(0x32), 0).to_vec()));
+    l.push(("hint_999".into(), hint(&s(0x32), 999).to_vec()));
+    // an envelope whose bytes count up from its type
+    let e = envelope_name(&core::array::from_fn(|i| (0x17 + i) as u8));
+    l.push(("envelope_name".into(), e.to_vec()));
+    l.push(("place".into(), place(&e, &account, &device).to_be_bytes().to_vec()));
+    let ack = ack_key(&s(0x33), &group, &account, &device);
+    l.push(("ack_key".into(), ack.expose_secret().to_vec()));
+    let ack = ack_secret(&ack, &e);
+    l.push(("ack_secret".into(), ack.to_vec()));
+    l.push(("ack_t".into(), ack_tag(&ack, &[0x41; 8]).to_vec()));
+    l.push(("ack_commit".into(), ack_commit(&ack_tag(&ack, &[0x41; 8])).to_vec()));
+    let sign = Ed25519SigningKey::from_seed(&s(0x35));
+    l.push(("sign_pub".into(), sign.public_key().as_bytes().to_vec()));
+    l.push(("message_sig".into(), sign_message(&sign, b"associated data", b"the rest").as_bytes().to_vec()));
+    let join = join_key(&s(0x34));
+    let join_hash = op_key_hash(join.verifying_key().as_bytes());
+    l.push(("join_key".into(), join.verifying_key().as_bytes().to_vec()));
+    l.push(("join_key_hash".into(), join_hash.to_vec()));
+    // the hash of the operation's own key: 0x36, 32 times
+    l.push(("op_hash".into(), op_hash(b"the fields before the key", &[0x36; 32], None).to_vec()));
+    let joined = op_hash(b"the fields before the key", &[0x36; 32], Some(&join_hash));
+    l.push(("op_hash_joined".into(), joined.to_vec()));
+    let sig = join.sign(&labels::SIG_GROUP_JOIN, &joined, &mut TestRng::seeded(13)).unwrap();
+    l.push(("join_sig".into(), sig.as_bytes().to_vec()));
+    l.push(("cut_id".into(), cut_id(&[0x51; 8], &account, &device).to_vec()));
+    let log = log_tag(&group, &[[1; 32], [2; 32]]);
+    l.push(("log_tag".into(), log.to_vec()));
+    l.push(("state_tag".into(), state_tag(&log, &[0x61; 8]).to_vec()));
+    l.push(("state_hash".into(), state_hash(b"the bytes of S").to_vec()));
+    golden("group", &l);
+}
+
 /// M4c spec §6 step 2: the AIK triple signature from fixed seeds (its key and one hedged signature
 /// with a fixed `TestRng`), `KDF_OK_HQC` on fixed inputs, the two new seed derivations, and an
 /// XWH key, ciphertext and shared secret from a fixed seed and `TestRng`.

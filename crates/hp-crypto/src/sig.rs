@@ -279,7 +279,7 @@ impl core::fmt::Debug for HybridSignature {
 }
 
 /// `M' = u8(len(label)) ‖ label ‖ vk ‖ msg` (spec §4.1; the AIK's `vk` is its 2 016 B key, M4c).
-fn bound_message(label: &Label, vk: &[u8], msg: &[u8]) -> Vec<u8> {
+pub(crate) fn bound_message(label: &Label, vk: &[u8], msg: &[u8]) -> Vec<u8> {
     let l = label.as_bytes();
     let mut m = Vec::with_capacity(1 + l.len() + vk.len() + msg.len());
     m.push(l.len() as u8);

@@ -22,6 +22,7 @@ members = [
     "crates/hp-net",
     "crates/hp-netsim",
     "crates/hp-mint-gpu",
+    "crates/hp-group",
 ]
 
 [workspace.package]
@@ -109,6 +110,7 @@ hp-identity = { path = "crates/hp-identity" }
 hp-session = { path = "crates/hp-session" }
 hp-sim = { path = "crates/hp-sim" }
 hp-route = { path = "crates/hp-route" }
+hp-group = { path = "crates/hp-group" }
 rusqlite = { version = "=0.43.0", features = ["bundled-sqlcipher-vendored-openssl"] }
 unicode-normalization = "0.1.26"
 unicode-security = "0.1.3"
@@ -147,6 +149,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.hp-route]
+opt-level = 3
+
+[profile.release.package.hp-group]
 opt-level = 3
 
 [profile.release.package.hp-link]

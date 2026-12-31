@@ -1,0 +1,19 @@
+[package]
+name = "dht-cost"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# A spike of M5b's piece S: outside the workspace.
+[workspace]
+members = ["."]
+
+[features]
+# With `late.patch` in a copy of the library, see `src/main.rs`.
+late = []
+
+[dependencies]
+n0-mainline = "=0.8.0"
+tokio = { version = "1", features = ["full"] }
+futures-core = "0.3"
