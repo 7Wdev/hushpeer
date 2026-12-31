@@ -3,6 +3,8 @@
 # use: open and sealed: the benchmark of real messages (sealed: scored in totals only); learnt: by the
 # teacher and the reader; left out: neither;
 # measured: group chats (round 20), studied to see what is wrong, never learnt from.
+# sealed20: the second benchmark (round 20), 1360 messages of nine sources, drawn unread, judged after
+# the weights were final and scored once; every message of a source weighs the same.
 # weight: how many messages of its source one of the benchmark stands for.
 # use	source	weight	label	key
 sealed	persian reviews	9.22	R	2779fd983bc05f31
@@ -2225,3 +2227,1363 @@ learnt	chatbot	0	R	1c20daa0cd5b9e7a
 learnt	chatbot	0	R	5c76644490175ae8
 learnt	chatbot	0	L	c69c68c309985a5c
 learnt	chatbot	0	R	2a8a299dca29f11e
+sealed20	algerian comments	1.00	L	ab31747b23396b71
+sealed20	discord	1.00	L	f963c27c2ca32baf
+sealed20	chatbot	1.00	R	626130a2906c01b7
+sealed20	hebrew comments	1.00	R	cc39823f56b05b4f
+sealed20	chatbot	1.00	R	e9eda28936c32293
+sealed20	chatbot	1.00	R	075881ea0df385ff
+sealed20	discord	1.00	L	6eb6b2cb5ab728d3
+sealed20	algerian comments	1.00	R	e4b4c7827c9ac92b
+sealed20	tweets	1.00	R	a40a5e0d7de2204d
+sealed20	discord	1.00	L	962a5f437aaa2ca1
+sealed20	algerian comments	1.00	R	9f517465b31db555
+sealed20	telegram	1.00	R	5d0b4681d283c771
+sealed20	algerian comments	1.00	R	6fa7f9fb897a624b
+sealed20	chatbot	1.00	R	bd09d634533b8bef
+sealed20	persian reviews	1.00	R	e9cd73064e3d405d
+sealed20	telegram	1.00	R	d823d805f4a3fa79
+sealed20	discord	1.00	L	f0fffe4b23c5cd2b
+sealed20	bluesky	1.00	L	53f3609bb1136929
+sealed20	chatbot	1.00	R	893cf3c501f2f9b3
+sealed20	algerian comments	1.00	R	dea7f1302b4c0277
+sealed20	chatbot	1.00	R	c5f906a7a32d5cfd
+sealed20	tweets	1.00	L	0fb6d553e5d66d9f
+sealed20	discord	1.00	L	9d94220d32eb0921
+sealed20	chatbot	1.00	L	621ac64d456551bf
+sealed20	tweets	1.00	R	6acd7d3f36b1c879
+sealed20	telegram	1.00	R	5612f70111c9f1df
+sealed20	tweets	1.00	?	0ac6ef9753a1f331
+sealed20	chatbot	1.00	R	8a98d7b642a2605f
+sealed20	chatbot	1.00	R	fe2a30b27b618117
+sealed20	algerian comments	1.00	R	944dc78ae152ae85
+sealed20	persian reviews	1.00	R	3b4aa93d01bcac43
+sealed20	telegram	1.00	R	b0bb45b4bb8a5d17
+sealed20	tweets	1.00	R	7290dce5704398a3
+sealed20	tweets	1.00	R	89019150055aafaf
+sealed20	chatbot	1.00	R	6e5c9725e4725eb7
+sealed20	telegram	1.00	R	165b842f305fd1bf
+sealed20	tweets	1.00	?	bce385c3187f5891
+sealed20	chatbot	1.00	R	9ceabb35653cf653
+sealed20	discord	1.00	L	539682b5feeab17d
+sealed20	discord	1.00	L	95592a749e67f1e9
+sealed20	hebrew comments	1.00	R	871f836ad0afe673
+sealed20	telegram	1.00	R	7d9b491634137e7d
+sealed20	tweets	1.00	L	440df34a0cef6eab
+sealed20	telegram	1.00	L	ea21a094fd5d9347
+sealed20	algerian comments	1.00	L	8974b243a0bbbd47
+sealed20	telegram	1.00	R	5e061caf8ad16bb7
+sealed20	discord	1.00	L	00ef825dd165c82f
+sealed20	discord	1.00	?	fb78845a78378dad
+sealed20	tweets	1.00	?	8c4de5e078d20ef7
+sealed20	chatbot	1.00	R	e685a65197ffde09
+sealed20	hebrew comments	1.00	R	348c82b248b96e75
+sealed20	persian reviews	1.00	R	037d055d7fc85bab
+sealed20	discord	1.00	L	0376eae3c6e1c30b
+sealed20	hebrew comments	1.00	R	aef366f849a76f53
+sealed20	chatbot	1.00	R	f96bd368fcc71ef9
+sealed20	algerian comments	1.00	R	6f4c321be0844d77
+sealed20	bluesky	1.00	R	0beea62c085627c3
+sealed20	tweets	1.00	R	1c131b7fe34bda43
+sealed20	discord	1.00	L	c050d6a4620d03a3
+sealed20	chatbot	1.00	L	03b5d98091b7d5db
+sealed20	bluesky	1.00	R	fb8f3fc782ae2bb5
+sealed20	discord	1.00	L	bc19542b94112f25
+sealed20	bluesky	1.00	R	410dde8c602d0f93
+sealed20	discord	1.00	L	728d5705e9787f2b
+sealed20	telegram	1.00	R	9151f0698e0367e9
+sealed20	discord	1.00	L	6b484b299283541f
+sealed20	bluesky	1.00	R	a49bbc6828cbda3b
+sealed20	chatbot	1.00	R	4f078456d59adedb
+sealed20	telegram	1.00	L	be07e6d5b7763a93
+sealed20	discord	1.00	L	5311549038129ad3
+sealed20	algerian comments	1.00	R	749ba9f1d4a2999f
+sealed20	algerian comments	1.00	R	829e68acd2bcbbb9
+sealed20	bluesky	1.00	R	91461857ea28967d
+sealed20	telegram	1.00	R	d4e0d9564f1a99c7
+sealed20	telegram	1.00	R	54587c1fb685f4d9
+sealed20	algerian comments	1.00	R	b9cf1824e0029693
+sealed20	bluesky	1.00	R	53f592727b84c949
+sealed20	discord	1.00	R	66cd41a6dbf4b64b
+sealed20	chatbot	1.00	R	2f5017b3d69256f9
+sealed20	tweets	1.00	R	a83e89c8a28199ef
+sealed20	tweets	1.00	R	1ad3b1b00b31a249
+sealed20	delivery tweets	1.00	R	3fa73f048ee16865
+sealed20	bluesky	1.00	R	aacb8d3e1887352f
+sealed20	discord	1.00	?	148ed0a4ab3a81df
+sealed20	discord	1.00	L	8ca3d5ab4859529f
+sealed20	telegram	1.00	R	7c5dd18aada041cd
+sealed20	telegram	1.00	R	87068219b96fa631
+sealed20	chatbot	1.00	R	905f9455af90fac7
+sealed20	tweets	1.00	L	59c54c356d18efc9
+sealed20	bluesky	1.00	?	246b465dd41bfec9
+sealed20	discord	1.00	L	ce241422236b43b9
+sealed20	tweets	1.00	L	13fbf0b24ce3d65d
+sealed20	chatbot	1.00	R	f1496f91df21fa05
+sealed20	hebrew comments	1.00	R	03c536ca4742380b
+sealed20	delivery tweets	1.00	R	1e59f4e3ae49bec1
+sealed20	tweets	1.00	R	5e74ca5399ef3e1d
+sealed20	persian reviews	1.00	R	f4868f5aa1205b71
+sealed20	persian reviews	1.00	R	81ddf2d17ca952f7
+sealed20	discord	1.00	L	57f6504927aefc69
+sealed20	tweets	1.00	R	9a9332b2036bf7cf
+sealed20	hebrew comments	1.00	R	eee709fa193363f1
+sealed20	tweets	1.00	L	8c9e468209e116f9
+sealed20	chatbot	1.00	R	8cc35cfd72a5f863
+sealed20	chatbot	1.00	R	976da4f9c8f7662d
+sealed20	tweets	1.00	L	27f780227384f049
+sealed20	telegram	1.00	?	166baa2025ac52db
+sealed20	persian reviews	1.00	R	ab3cc7280e168923
+sealed20	bluesky	1.00	?	ce03a8cabf184383
+sealed20	discord	1.00	L	b4afdbdcfcc68d63
+sealed20	discord	1.00	L	f13d5b394e78bd63
+sealed20	hebrew comments	1.00	R	5d3ea6538f71bb21
+sealed20	telegram	1.00	R	4517d63ed30323f1
+sealed20	discord	1.00	L	741fee37a51b61cd
+sealed20	persian reviews	1.00	R	e7c69fbe94cdaf9d
+sealed20	persian reviews	1.00	R	69338c9076ff5c83
+sealed20	tweets	1.00	R	6fe414e090e7b5b7
+sealed20	chatbot	1.00	R	af2ff8747f1a9fdd
+sealed20	tweets	1.00	R	cbd9358d0ffba613
+sealed20	algerian comments	1.00	R	ec1b52424751a0c3
+sealed20	persian reviews	1.00	R	2702c1ec46efc883
+sealed20	telegram	1.00	R	18a2bad11342a853
+sealed20	discord	1.00	L	05a4d334bd6c7e39
+sealed20	discord	1.00	L	52768ee032ba71bd
+sealed20	chatbot	1.00	R	da584b7503726eeb
+sealed20	telegram	1.00	L	d2dbdeb1f3e3fed5
+sealed20	tweets	1.00	R	bc6822b64de197eb
+sealed20	telegram	1.00	R	8b4be4787b16b239
+sealed20	tweets	1.00	L	3276e9808221c553
+sealed20	telegram	1.00	R	aa9ba97e40f4cbbb
+sealed20	discord	1.00	L	dbcf638c5065d06b
+sealed20	delivery tweets	1.00	R	15043d259822c9fb
+sealed20	algerian comments	1.00	R	6a64b68bf45e6d4f
+sealed20	discord	1.00	L	7691bfff64964491
+sealed20	delivery tweets	1.00	R	4f413c6f8766d3f9
+sealed20	telegram	1.00	R	6259cee5fb29e545
+sealed20	telegram	1.00	R	833c6078758ac881
+sealed20	algerian comments	1.00	R	85e1075da83c40af
+sealed20	tweets	1.00	R	26c317d435e97d1f
+sealed20	telegram	1.00	R	a85717e95fd001cf
+sealed20	telegram	1.00	R	26c3d0d056bdace5
+sealed20	telegram	1.00	?	f3469af6c282eb27
+sealed20	telegram	1.00	R	9c28fb7ad6334ecb
+sealed20	telegram	1.00	L	3480162b534cfe8d
+sealed20	algerian comments	1.00	R	b6541245d898a8cd
+sealed20	discord	1.00	L	1b78ddd6a6c0f601
+sealed20	discord	1.00	L	4f147adffd60afdf
+sealed20	chatbot	1.00	R	37c8051556e358fd
+sealed20	discord	1.00	L	dc9ccfd38cb863ff
+sealed20	discord	1.00	?	59ae94647b39e369
+sealed20	discord	1.00	L	a25c17cfbef5170d
+sealed20	telegram	1.00	?	f6a56dc92fb92eb1
+sealed20	chatbot	1.00	R	7411eb1c10c3afcf
+sealed20	discord	1.00	L	36232ef67c228b33
+sealed20	bluesky	1.00	R	6a53a62127d6bf97
+sealed20	tweets	1.00	R	8bcb5f6136416ed9
+sealed20	discord	1.00	L	4a576ccad2d0d873
+sealed20	algerian comments	1.00	R	aeab2a28b959b71f
+sealed20	tweets	1.00	R	c23bcf923b4de1b3
+sealed20	discord	1.00	L	86b5581f7b3cc225
+sealed20	tweets	1.00	L	0e13cac84a45ae41
+sealed20	telegram	1.00	R	3d43338bb669d685
+sealed20	tweets	1.00	R	1a63505dd873d379
+sealed20	chatbot	1.00	R	ca14b52fa5242355
+sealed20	chatbot	1.00	R	4c60d5c08156fb33
+sealed20	chatbot	1.00	R	9e147a9911b9e683
+sealed20	discord	1.00	L	df18946536491557
+sealed20	chatbot	1.00	R	99c3227e25ed4331
+sealed20	telegram	1.00	L	35ff5cdfc6b95201
+sealed20	tweets	1.00	R	ab416a3b73a176a9
+sealed20	algerian comments	1.00	R	766c5d50da6694eb
+sealed20	telegram	1.00	R	781adad8e9e20629
+sealed20	bluesky	1.00	R	9aeec9ff276dd69f
+sealed20	tweets	1.00	R	e64ea30a0732f2cb
+sealed20	hebrew comments	1.00	R	982cec9ef5127cd1
+sealed20	discord	1.00	L	b4720c8a30d71249
+sealed20	tweets	1.00	R	2dc397af24e178a1
+sealed20	algerian comments	1.00	?	9262a0bc0ee05811
+sealed20	telegram	1.00	R	432d9042abfec6f9
+sealed20	discord	1.00	L	bc1f2d922ad072d7
+sealed20	tweets	1.00	R	a705d1d818dfa53d
+sealed20	chatbot	1.00	R	fa14ebfae5cc1781
+sealed20	chatbot	1.00	R	f194019702c2fb3d
+sealed20	chatbot	1.00	R	544911e6893719a7
+sealed20	chatbot	1.00	R	040c55d6d06671cb
+sealed20	tweets	1.00	R	3854f1848f6cffa1
+sealed20	bluesky	1.00	R	869ca1953b80d62b
+sealed20	telegram	1.00	R	5d80364bc69f3097
+sealed20	chatbot	1.00	R	47c6d1432f6abb75
+sealed20	algerian comments	1.00	R	a7936789c0083bdd
+sealed20	chatbot	1.00	R	2dd96b6346b6082b
+sealed20	tweets	1.00	?	12281b94eed8994d
+sealed20	chatbot	1.00	R	eba4d1d9a668860d
+sealed20	delivery tweets	1.00	R	9d2f318a987cde0d
+sealed20	algerian comments	1.00	R	94aa383a1b79f34d
+sealed20	delivery tweets	1.00	R	433258588040e9f1
+sealed20	chatbot	1.00	R	67dd2f1ccb9bd60f
+sealed20	delivery tweets	1.00	R	111f271382826673
+sealed20	chatbot	1.00	R	3676b7721ac54f6f
+sealed20	tweets	1.00	L	0110e2f39f517379
+sealed20	telegram	1.00	R	06315e299ac2d897
+sealed20	delivery tweets	1.00	R	fb9a10b0a5d34c35
+sealed20	chatbot	1.00	R	9a55df6d202bc419
+sealed20	tweets	1.00	R	4ac2defc45914281
+sealed20	discord	1.00	L	1a62bfbb8f64c707
+sealed20	discord	1.00	L	8397b67fba6bdd7f
+sealed20	chatbot	1.00	R	d89c03beb0d4050d
+sealed20	algerian comments	1.00	R	69b9e5215799db51
+sealed20	telegram	1.00	R	746d7501ab3b6d53
+sealed20	tweets	1.00	R	c3ce0125997daba3
+sealed20	discord	1.00	L	f0c6be50c1ee4537
+sealed20	telegram	1.00	R	8e8d81942ab87dad
+sealed20	chatbot	1.00	R	f22a425989232925
+sealed20	persian reviews	1.00	R	116b8ac230164285
+sealed20	tweets	1.00	R	7d66ff12f1e83b4d
+sealed20	tweets	1.00	R	956c867c46df032d
+sealed20	discord	1.00	L	edbe8f05f4c03e1f
+sealed20	algerian comments	1.00	R	854e7b354587d465
+sealed20	telegram	1.00	R	dcfd9adc737f4f57
+sealed20	telegram	1.00	R	3102e88dcad70965
+sealed20	delivery tweets	1.00	R	fd2f3e6c2f15b3cb
+sealed20	persian reviews	1.00	R	d14c0d93dc7d8fbd
+sealed20	algerian comments	1.00	R	34264dcc35b03ec7
+sealed20	tweets	1.00	R	4c72c012f9793667
+sealed20	telegram	1.00	R	c5b390790695d609
+sealed20	delivery tweets	1.00	R	54730b014f49c05b
+sealed20	telegram	1.00	R	96794bfb1451cc17
+sealed20	discord	1.00	L	51cbc497238a468d
+sealed20	tweets	1.00	R	fa60a74581a4ca29
+sealed20	hebrew comments	1.00	R	b6ebb404074c991f
+sealed20	telegram	1.00	R	1a832eff4ca4bdc7
+sealed20	discord	1.00	L	82e86626c02c285f
+sealed20	algerian comments	1.00	R	d79f6140ef1044b1
+sealed20	tweets	1.00	R	1e8b285376630e8f
+sealed20	discord	1.00	L	42a9674df512355d
+sealed20	telegram	1.00	R	e8abb666e4c374e9
+sealed20	telegram	1.00	R	d080b38e43241103
+sealed20	bluesky	1.00	R	595c50bf7dbb476b
+sealed20	telegram	1.00	R	b1b5218a9f9e958f
+sealed20	chatbot	1.00	R	5c63b2d8433244fb
+sealed20	discord	1.00	L	0086957ab3712cc3
+sealed20	telegram	1.00	R	0bc59a7e299d4b0b
+sealed20	chatbot	1.00	R	c3896c08f5206651
+sealed20	discord	1.00	L	866895f4caee98e7
+sealed20	telegram	1.00	L	eb11a13e81565abd
+sealed20	tweets	1.00	R	441c583bbf5c4105
+sealed20	persian reviews	1.00	R	e5f01e4ef11a9d49
+sealed20	chatbot	1.00	R	5d54199f4af79b95
+sealed20	algerian comments	1.00	R	b62130613c1ee46d
+sealed20	persian reviews	1.00	R	32852f767ba6837b
+sealed20	telegram	1.00	R	8cdaf5104faa523b
+sealed20	tweets	1.00	R	c88cdd0c2b534895
+sealed20	telegram	1.00	?	292058d5f54f0685
+sealed20	algerian comments	1.00	R	7a0296ba69c8a9a3
+sealed20	telegram	1.00	R	0841c6bd9e34c271
+sealed20	telegram	1.00	R	88d4f9c9d616932b
+sealed20	tweets	1.00	L	ab7e0bf122e7589f
+sealed20	tweets	1.00	R	67e24ba150e46375
+sealed20	chatbot	1.00	R	2a4385fe0c99b2f7
+sealed20	telegram	1.00	R	7f39cf6ada7f946b
+sealed20	discord	1.00	L	16c341177025a29d
+sealed20	telegram	1.00	R	c13e88e874f6f81b
+sealed20	tweets	1.00	?	df5ad442573ff7e1
+sealed20	algerian comments	1.00	R	9a39defa6707478b
+sealed20	telegram	1.00	R	4a941cf4f1860a1b
+sealed20	chatbot	1.00	R	daddfbeafce4c5df
+sealed20	telegram	1.00	R	1e27c02c4115128b
+sealed20	tweets	1.00	R	2821f3aadb38d151
+sealed20	algerian comments	1.00	R	7d88e9446d4ec437
+sealed20	chatbot	1.00	R	945893bb628d36e7
+sealed20	hebrew comments	1.00	R	4c98ed1fe1658cb7
+sealed20	telegram	1.00	L	5ae64e803c72ff75
+sealed20	delivery tweets	1.00	R	43c1ae4e51042c6d
+sealed20	discord	1.00	L	b163a4577378eae3
+sealed20	discord	1.00	L	ed1ebb04f57f1957
+sealed20	persian reviews	1.00	R	c76f0ef85cc5fdf9
+sealed20	bluesky	1.00	R	3699b8f6e0557d7b
+sealed20	hebrew comments	1.00	R	03ead0c0d4b2c9ef
+sealed20	discord	1.00	L	f560392b64a09cf5
+sealed20	telegram	1.00	R	e9950d0bb2d1a6e9
+sealed20	bluesky	1.00	R	5e277457163c9367
+sealed20	persian reviews	1.00	R	213e35631b5a1e7d
+sealed20	telegram	1.00	R	d8c4f683be9fc221
+sealed20	tweets	1.00	R	ab33f1de069beab3
+sealed20	tweets	1.00	R	bb341e51b442a00b
+sealed20	discord	1.00	L	613d3f92f6b77f45
+sealed20	chatbot	1.00	R	772974d2279b15db
+sealed20	discord	1.00	L	c3fa85526b6ff4ff
+sealed20	discord	1.00	L	2eb4d58b354b16fb
+sealed20	tweets	1.00	L	41a4107ae883f527
+sealed20	discord	1.00	L	14e957735a8b7905
+sealed20	tweets	1.00	L	843e4bfa1ff96d19
+sealed20	chatbot	1.00	R	bbacf6caec6e8bdb
+sealed20	algerian comments	1.00	R	1fba628d7f2f9ab5
+sealed20	hebrew comments	1.00	R	a033b3b0c32135bf
+sealed20	delivery tweets	1.00	R	59b985f2a6b72fc5
+sealed20	chatbot	1.00	R	57db198ae64be047
+sealed20	discord	1.00	L	dfa1cc1c3d1a529b
+sealed20	discord	1.00	L	7bd030646f23500b
+sealed20	tweets	1.00	R	44061966213e3bf9
+sealed20	delivery tweets	1.00	R	09fed82e52829d13
+sealed20	bluesky	1.00	R	fb260b120fbfada9
+sealed20	discord	1.00	L	4be0b03549b7871f
+sealed20	algerian comments	1.00	R	b7d27c699ed340b5
+sealed20	chatbot	1.00	R	da26d57f77893811
+sealed20	chatbot	1.00	R	a6962df8a75be6e3
+sealed20	telegram	1.00	R	bb781d615d68ac2d
+sealed20	algerian comments	1.00	R	4d216d51bfd10803
+sealed20	discord	1.00	L	52cf358b7e712f6b
+sealed20	bluesky	1.00	R	9f39a4aeae772f67
+sealed20	tweets	1.00	?	c0e7a97a083b555b
+sealed20	tweets	1.00	?	1aefa7636ae80fa1
+sealed20	telegram	1.00	R	e2d713fde1071e3b
+sealed20	bluesky	1.00	R	4e4a499d3ea44c49
+sealed20	delivery tweets	1.00	R	3e12521bfd112ed9
+sealed20	persian reviews	1.00	R	d66ff4831173cf6d
+sealed20	tweets	1.00	R	e7bed052a9b56f73
+sealed20	tweets	1.00	R	9f6e2e50e74a09a3
+sealed20	tweets	1.00	R	35ce41199382842d
+sealed20	telegram	1.00	R	c3f86c1612f5ca75
+sealed20	bluesky	1.00	R	a89368ed2a909a6f
+sealed20	algerian comments	1.00	R	a93ef85cb01ef3f9
+sealed20	discord	1.00	L	4fed9810c4247bb7
+sealed20	discord	1.00	L	642773f9d5b0c7dd
+sealed20	tweets	1.00	R	a787b33331e1d6bd
+sealed20	chatbot	1.00	R	22f36a7ae15b3e47
+sealed20	bluesky	1.00	R	5beadc159459d929
+sealed20	discord	1.00	L	a8adc901fb8aefd7
+sealed20	telegram	1.00	R	6eaf91fc8064a15b
+sealed20	discord	1.00	L	a57d7297010f7ad9
+sealed20	tweets	1.00	R	30b36f6cd9e788bd
+sealed20	discord	1.00	L	ff3d285ffa554c2b
+sealed20	algerian comments	1.00	R	24a2cefaca0b9725
+sealed20	telegram	1.00	R	ad5d977df274cfe7
+sealed20	algerian comments	1.00	R	2ce3d724449f00bd
+sealed20	telegram	1.00	R	f8935ba7744fc625
+sealed20	chatbot	1.00	R	b27bc13eb76a7861
+sealed20	chatbot	1.00	R	03fccd8e71f31181
+sealed20	bluesky	1.00	R	f0a8e784125335d3
+sealed20	discord	1.00	L	caf8456a92ba4bc3
+sealed20	discord	1.00	L	ddce68e86cc08a15
+sealed20	chatbot	1.00	R	777769a87189380d
+sealed20	telegram	1.00	R	ef23d98cc4f4b2bb
+sealed20	hebrew comments	1.00	R	1aa15f46de6efad5
+sealed20	hebrew comments	1.00	R	bfa4f84d6a2298dd
+sealed20	persian reviews	1.00	R	8472be7d69097d15
+sealed20	discord	1.00	L	567e6f730b1e9479
+sealed20	hebrew comments	1.00	R	e7558d38b646e299
+sealed20	telegram	1.00	R	96a82a82ad03f0c5
+sealed20	delivery tweets	1.00	R	0cf14dfbb5029af1
+sealed20	tweets	1.00	?	45956770aee1b893
+sealed20	discord	1.00	L	fa4300d68bacbb23
+sealed20	bluesky	1.00	R	8cc54ccc75a2afb9
+sealed20	discord	1.00	L	149392597128292f
+sealed20	bluesky	1.00	R	efcac42b01720db7
+sealed20	algerian comments	1.00	R	c46f6095cb142821
+sealed20	discord	1.00	L	2e8cef51b4f3033d
+sealed20	algerian comments	1.00	R	aa8d2dae9cbdf81d
+sealed20	discord	1.00	L	9720622eef366e9f
+sealed20	telegram	1.00	R	96aa0f68a776dff7
+sealed20	discord	1.00	L	43a2651d347db713
+sealed20	discord	1.00	L	fd4a87cf15b66a71
+sealed20	telegram	1.00	R	97037aeb5cdade43
+sealed20	telegram	1.00	R	21ce221b61e9da17
+sealed20	chatbot	1.00	R	bd54fedc414d13f3
+sealed20	telegram	1.00	R	0cefd4c817545499
+sealed20	telegram	1.00	R	6247b37866be4b87
+sealed20	telegram	1.00	R	7639823a21c29879
+sealed20	chatbot	1.00	R	37890d6afade9d45
+sealed20	tweets	1.00	?	4a70a4cd48407627
+sealed20	telegram	1.00	R	3a8fc86fe9823347
+sealed20	telegram	1.00	R	ba9e476ea99d1291
+sealed20	tweets	1.00	?	75f233c21b85993f
+sealed20	discord	1.00	L	e4668cd0f147e377
+sealed20	telegram	1.00	R	7bf3895d54326907
+sealed20	telegram	1.00	R	dc4355bc3338dafb
+sealed20	algerian comments	1.00	R	be4c287c339004f7
+sealed20	telegram	1.00	R	4c16f149b298db51
+sealed20	tweets	1.00	R	ff34ba93920b1885
+sealed20	tweets	1.00	?	7ad9281516cc96f7
+sealed20	tweets	1.00	L	b94555fdcefbef91
+sealed20	tweets	1.00	R	1b2f357bb04a79b3
+sealed20	discord	1.00	L	beea57839b91365d
+sealed20	bluesky	1.00	R	b07c6182947c66db
+sealed20	discord	1.00	L	ae3a8b008fd59a91
+sealed20	bluesky	1.00	L	415e5f2b519248a3
+sealed20	discord	1.00	L	39ad278dc3ef3a7f
+sealed20	telegram	1.00	R	33f03eea61485227
+sealed20	algerian comments	1.00	R	9cd218c3e60d7073
+sealed20	telegram	1.00	R	aceda47f123482d7
+sealed20	discord	1.00	L	bff4d71ba62470dd
+sealed20	telegram	1.00	R	5bf696b6ae266a87
+sealed20	persian reviews	1.00	R	b7b267a9b4f2f86b
+sealed20	hebrew comments	1.00	R	b079634ad1693a41
+sealed20	discord	1.00	L	39917c6cd25c59d3
+sealed20	discord	1.00	L	274f97779120c1ed
+sealed20	tweets	1.00	R	85e9b86f85719e7d
+sealed20	chatbot	1.00	R	5a00556e2dfb3047
+sealed20	tweets	1.00	R	d32776b15e54c00b
+sealed20	chatbot	1.00	R	0fde4dbc208d4b2d
+sealed20	chatbot	1.00	?	c9363924959faa6d
+sealed20	telegram	1.00	R	6fd6ebb97d4c129d
+sealed20	delivery tweets	1.00	R	aee0706c823024e7
+sealed20	algerian comments	1.00	R	84d5cd4e2f8e7a5d
+sealed20	telegram	1.00	R	39965f3ca010377d
+sealed20	telegram	1.00	R	973375933e5bae2d
+sealed20	persian reviews	1.00	R	d338d139416c41f1
+sealed20	algerian comments	1.00	R	4bf0639d03a78915
+sealed20	tweets	1.00	R	3299c3c08fe000b7
+sealed20	bluesky	1.00	R	b27cb94ab16100eb
+sealed20	discord	1.00	R	0563efaeef5df6c7
+sealed20	chatbot	1.00	R	b86a2b6d05efe145
+sealed20	chatbot	1.00	R	eff5c051c930b3cf
+sealed20	telegram	1.00	R	7a2aec9b385cc255
+sealed20	telegram	1.00	R	b91f0e6615971165
+sealed20	chatbot	1.00	R	fcc83223d94136c5
+sealed20	bluesky	1.00	R	15933ad7b26dc9e1
+sealed20	telegram	1.00	R	aa8ddd0320f6eb43
+sealed20	telegram	1.00	R	4f6ce2e83159896f
+sealed20	tweets	1.00	R	170d07864174774b
+sealed20	algerian comments	1.00	R	f0c5fd808122f839
+sealed20	tweets	1.00	R	a6e46d7f51a81d1d
+sealed20	hebrew comments	1.00	R	540113073f11f4f1
+sealed20	chatbot	1.00	R	3e5bf11afc400131
+sealed20	tweets	1.00	R	17223686415da77b
+sealed20	telegram	1.00	R	9463fc3650bea7a1
+sealed20	algerian comments	1.00	R	69cc41017e02532b
+sealed20	discord	1.00	L	375eaa70898483bf
+sealed20	algerian comments	1.00	R	9be55d2e02b0cd31
+sealed20	delivery tweets	1.00	R	be4ac2a735c90a9d
+sealed20	discord	1.00	L	94fc41c401072925
+sealed20	discord	1.00	L	418a08d468cf7731
+sealed20	tweets	1.00	L	9ca0f09501650b9f
+sealed20	tweets	1.00	R	743d95f23bce96cd
+sealed20	telegram	1.00	R	69c0ee82ac7e4497
+sealed20	telegram	1.00	R	b9f39a29cd67df9d
+sealed20	tweets	1.00	?	5c20cb45bf5cb119
+sealed20	discord	1.00	L	fe8dc20641660463
+sealed20	discord	1.00	L	8486311f0c5f9e3b
+sealed20	chatbot	1.00	R	6b55def65ce6daaf
+sealed20	chatbot	1.00	R	f1d20dc3d8c4cfcd
+sealed20	telegram	1.00	R	d200788605b28585
+sealed20	discord	1.00	L	87d44d2b56ebc6e7
+sealed20	bluesky	1.00	R	6929ea49e55e8401
+sealed20	chatbot	1.00	R	ebea9af9852297df
+sealed20	chatbot	1.00	R	1384be1aecff04ad
+sealed20	discord	1.00	L	572c825393a32a9d
+sealed20	persian reviews	1.00	R	e1122de715fea761
+sealed20	algerian comments	1.00	R	423cb7b2a6ccea77
+sealed20	chatbot	1.00	R	3c862bc93180dc0d
+sealed20	telegram	1.00	?	f8c340dc7697620f
+sealed20	discord	1.00	L	010eb42d161e4d11
+sealed20	discord	1.00	R	b5a1d53cfa392a2b
+sealed20	tweets	1.00	R	3ac6aea6067e01bf
+sealed20	discord	1.00	L	f1755aa31139d4f5
+sealed20	chatbot	1.00	R	722244926a4d3391
+sealed20	chatbot	1.00	R	7d6deb1095b6871b
+sealed20	algerian comments	1.00	R	b3dbac761c9bae23
+sealed20	discord	1.00	L	a84f69c293727d19
+sealed20	algerian comments	1.00	R	037bd4f90c7a648f
+sealed20	discord	1.00	L	32cc7c1eaaa9f2b3
+sealed20	telegram	1.00	R	270607a30f3197ed
+sealed20	discord	1.00	L	526af8c07e78f871
+sealed20	tweets	1.00	R	64781b1efe4dda81
+sealed20	telegram	1.00	R	141101e73d16d87b
+sealed20	tweets	1.00	?	829193ec53d3dd6f
+sealed20	chatbot	1.00	R	689917f1d71c8777
+sealed20	hebrew comments	1.00	R	bd66e4919d8adc9d
+sealed20	chatbot	1.00	R	dc69e0086d376ed1
+sealed20	persian reviews	1.00	R	7ac5a8a154922ba9
+sealed20	telegram	1.00	R	a3ec0ac04683a1f9
+sealed20	discord	1.00	L	5478cae784a37911
+sealed20	hebrew comments	1.00	R	e53c1749559025e9
+sealed20	telegram	1.00	R	7faad6d935cefb9b
+sealed20	tweets	1.00	R	846e8c1674826f37
+sealed20	discord	1.00	L	5bbf8818ec1b4bfb
+sealed20	discord	1.00	R	de39277212c0ed8d
+sealed20	chatbot	1.00	R	d553bab68fdb9781
+sealed20	telegram	1.00	R	2539cde4df99b42f
+sealed20	discord	1.00	L	086de452b1807619
+sealed20	tweets	1.00	R	a0bfa3697224d735
+sealed20	discord	1.00	L	c3fa7d0b8d3c24b1
+sealed20	chatbot	1.00	R	2222736588226f35
+sealed20	persian reviews	1.00	R	6a8513a4426bf589
+sealed20	telegram	1.00	?	170af56454c1fa49
+sealed20	discord	1.00	L	b0db4c26ba9f6fc1
+sealed20	tweets	1.00	R	11c281f026c49fa9
+sealed20	telegram	1.00	R	dd1d4e7ca8197a6f
+sealed20	delivery tweets	1.00	?	abf6265ee45d8a73
+sealed20	discord	1.00	L	d1d7961cf3a5e6d1
+sealed20	discord	1.00	L	b2ea806db968417b
+sealed20	telegram	1.00	R	9b6381e43bf82867
+sealed20	chatbot	1.00	R	abc55507c5b2cf47
+sealed20	algerian comments	1.00	R	04ee0bd9a16b47a3
+sealed20	hebrew comments	1.00	R	0f421fb99ae3ccdb
+sealed20	bluesky	1.00	R	fe5d10d4595442e1
+sealed20	tweets	1.00	R	aa6cdb37b2214c4f
+sealed20	chatbot	1.00	R	9fa3e3808c95af97
+sealed20	chatbot	1.00	R	f0266063eab805ed
+sealed20	delivery tweets	1.00	?	9d317f5b8197ad1d
+sealed20	discord	1.00	L	090688b679fbc533
+sealed20	discord	1.00	L	49b8f91bc748d1cd
+sealed20	persian reviews	1.00	R	d7f43f2b628ff0ed
+sealed20	discord	1.00	L	4d1ee31493709667
+sealed20	bluesky	1.00	R	82324bcd5cb84c5b
+sealed20	telegram	1.00	R	0aad26a6ea349d47
+sealed20	discord	1.00	L	0597623e493d41a3
+sealed20	telegram	1.00	R	f9502293f6c6ec1d
+sealed20	telegram	1.00	R	049185c9ede776c7
+sealed20	telegram	1.00	R	5d7b61e197f33d25
+sealed20	tweets	1.00	L	6132ee45054e1169
+sealed20	tweets	1.00	?	98f4a7d6e45f984d
+sealed20	discord	1.00	L	a19549b2c65593a1
+sealed20	persian reviews	1.00	R	396ab1a97e336439
+sealed20	bluesky	1.00	R	83577a9e3934bc95
+sealed20	bluesky	1.00	L	6620a2ac0b0d1585
+sealed20	chatbot	1.00	R	b64eb561f8efe09d
+sealed20	discord	1.00	L	46ea1a51e7449513
+sealed20	tweets	1.00	R	988ce263f114e20b
+sealed20	discord	1.00	L	a4fd2325187e7661
+sealed20	telegram	1.00	R	d53f0917bd2e3ed3
+sealed20	tweets	1.00	R	7a5fcaecc888e097
+sealed20	discord	1.00	L	777fae73904f532d
+sealed20	hebrew comments	1.00	R	01b3607f608d8307
+sealed20	telegram	1.00	R	8845825abbcc0f8d
+sealed20	chatbot	1.00	R	ead2bb0528fc881f
+sealed20	algerian comments	1.00	R	a88b9557a8c99a03
+sealed20	chatbot	1.00	L	46bfd0e8d79fb0c5
+sealed20	tweets	1.00	R	f4a4000e6257812b
+sealed20	tweets	1.00	R	463120da25a784d3
+sealed20	telegram	1.00	R	f1719251e8a369e9
+sealed20	tweets	1.00	L	f48239e7223c9919
+sealed20	discord	1.00	L	54f5dd6eabe03081
+sealed20	telegram	1.00	R	77d29e5078a0b197
+sealed20	persian reviews	1.00	R	06c511efe3cd724b
+sealed20	algerian comments	1.00	R	ca814539dc852acd
+sealed20	tweets	1.00	R	3df15b5f9bb77c5d
+sealed20	chatbot	1.00	R	5da7432498f36b7f
+sealed20	tweets	1.00	L	14a19faa351e9c23
+sealed20	tweets	1.00	R	f6affd2bb110be7d
+sealed20	chatbot	1.00	R	0417db46af6a2485
+sealed20	telegram	1.00	R	251d7679ea565aff
+sealed20	telegram	1.00	R	e599201758ef9135
+sealed20	algerian comments	1.00	R	0f7f5539572a8f85
+sealed20	bluesky	1.00	R	eede0baf75aefc9d
+sealed20	tweets	1.00	R	fd835e474a7dc831
+sealed20	algerian comments	1.00	R	1a415feb9b86af37
+sealed20	discord	1.00	L	1f556dbc1d9e32a7
+sealed20	bluesky	1.00	R	2f44b3ad2cd87fb1
+sealed20	hebrew comments	1.00	R	0ef0754a8fafba35
+sealed20	discord	1.00	L	49229717d11afe01
+sealed20	algerian comments	1.00	R	783af4e4145776cf
+sealed20	telegram	1.00	R	87ed241fcdeba9ff
+sealed20	tweets	1.00	R	86809e3052896e09
+sealed20	tweets	1.00	?	c93037b2b43046b1
+sealed20	telegram	1.00	L	c3857a7d2b4ac04d
+sealed20	bluesky	1.00	?	e13beb0d0794971f
+sealed20	bluesky	1.00	R	9909c74c19f7bca3
+sealed20	telegram	1.00	R	4e363bf1b6c7c0fb
+sealed20	discord	1.00	L	abe3e20819032149
+sealed20	tweets	1.00	R	698d4bbf3e5699e5
+sealed20	tweets	1.00	?	dd39b6e109fc9f95
+sealed20	algerian comments	1.00	?	3e52ae5fd5c1dc3b
+sealed20	chatbot	1.00	L	4c3e442a7b7b5839
+sealed20	algerian comments	1.00	R	ed69606500168541
+sealed20	telegram	1.00	R	dbe374ffaa0786f9
+sealed20	telegram	1.00	R	e95df0bb191a92bb
+sealed20	tweets	1.00	R	a29b4f186c06b9a9
+sealed20	discord	1.00	L	03a9554c1622c81d
+sealed20	discord	1.00	L	533a4fcc3e622155
+sealed20	telegram	1.00	R	7e6b8c0fd73425f3
+sealed20	telegram	1.00	R	17ad5f0c8bcf1ca3
+sealed20	telegram	1.00	R	3f622adf3712317b
+sealed20	algerian comments	1.00	R	6650433c5c4b82b9
+sealed20	algerian comments	1.00	R	15dd3bc73f45dc1f
+sealed20	telegram	1.00	R	585689107f435a33
+sealed20	telegram	1.00	R	c7dd8a051dd5156d
+sealed20	chatbot	1.00	R	9528c6c6c6598231
+sealed20	persian reviews	1.00	R	dd9a898389313ce5
+sealed20	tweets	1.00	R	8dedb9e9a3ff4787
+sealed20	hebrew comments	1.00	R	dee95fcd73b36497
+sealed20	persian reviews	1.00	R	2348425f0e39a027
+sealed20	chatbot	1.00	R	99a73c20a3405d03
+sealed20	tweets	1.00	?	097adac39b55e47b
+sealed20	chatbot	1.00	L	cf616f60aa01c945
+sealed20	telegram	1.00	R	b9d8db67cc08972d
+sealed20	discord	1.00	L	58477822c7c3156f
+sealed20	discord	1.00	L	e41c59409d3fbd5f
+sealed20	discord	1.00	L	d05ef82511dcf10f
+sealed20	telegram	1.00	R	26bf1125ea55ef85
+sealed20	hebrew comments	1.00	R	790a8672f811359f
+sealed20	telegram	1.00	R	1706184e213ce161
+sealed20	algerian comments	1.00	R	b12e822c469a35b7
+sealed20	delivery tweets	1.00	R	8cf9fb7802a98a6b
+sealed20	bluesky	1.00	R	e2223d455139aa55
+sealed20	hebrew comments	1.00	R	52d47d32e68367cf
+sealed20	tweets	1.00	R	01f6b468f3b28d33
+sealed20	telegram	1.00	R	c736a0914a229f5f
+sealed20	persian reviews	1.00	R	30b1e4ed1546ceed
+sealed20	chatbot	1.00	L	bbae032198d478db
+sealed20	chatbot	1.00	R	a7794bc923180499
+sealed20	bluesky	1.00	R	04b7f8b3b0f13b57
+sealed20	discord	1.00	?	07a1e030a08d06a5
+sealed20	delivery tweets	1.00	R	7eb1ae2d0d3ea37d
+sealed20	algerian comments	1.00	R	98567571c84b9a31
+sealed20	telegram	1.00	R	a33d6cf0d7bbce09
+sealed20	telegram	1.00	R	4be88807cab3f133
+sealed20	algerian comments	1.00	R	8513944957ff0d8f
+sealed20	hebrew comments	1.00	R	f3b907ea41d26c03
+sealed20	discord	1.00	L	a365784ec4602dfb
+sealed20	telegram	1.00	R	ed38ca3b1d14eefd
+sealed20	persian reviews	1.00	R	1fd0dfff05ca1a47
+sealed20	telegram	1.00	R	829509b353cc0211
+sealed20	tweets	1.00	L	665a0da3d1d7ae91
+sealed20	discord	1.00	L	efa056c4e68a9743
+sealed20	bluesky	1.00	R	97ac38e3654cdd95
+sealed20	telegram	1.00	R	020a392c271c9ca9
+sealed20	tweets	1.00	R	2088e74d58245681
+sealed20	chatbot	1.00	R	831aab15522d03ef
+sealed20	tweets	1.00	R	686f10c9091410d7
+sealed20	tweets	1.00	R	6715758b502a00e9
+sealed20	discord	1.00	L	1b16f649aea25f31
+sealed20	discord	1.00	L	29a7b336e301f43b
+sealed20	persian reviews	1.00	R	f4e9cab4f482d399
+sealed20	discord	1.00	L	36fc0e91c360d353
+sealed20	telegram	1.00	R	58478cedbd5b6bdd
+sealed20	algerian comments	1.00	R	95251d1c63d2ff19
+sealed20	telegram	1.00	?	ac451fa41fa613cb
+sealed20	tweets	1.00	R	b642e053c23127b3
+sealed20	tweets	1.00	R	377557e9e02bc6b7
+sealed20	discord	1.00	L	04c4a0f4c6dd43a3
+sealed20	delivery tweets	1.00	R	ad62b2f937d3776d
+sealed20	bluesky	1.00	?	39bce2497e1d1f09
+sealed20	chatbot	1.00	R	a788c2783706f2ff
+sealed20	telegram	1.00	R	2ffefd1a01b27d2f
+sealed20	tweets	1.00	L	ed0677226376ffc7
+sealed20	chatbot	1.00	L	05510aaffd7dcd6f
+sealed20	chatbot	1.00	R	e825034229cb6f41
+sealed20	telegram	1.00	R	6459c6cf28d30ddf
+sealed20	chatbot	1.00	R	9d5d7d0c39e0ca5f
+sealed20	telegram	1.00	R	247602eeca6b2005
+sealed20	tweets	1.00	R	719a40cc3b9eb015
+sealed20	delivery tweets	1.00	?	5bebf6adefb79db3
+sealed20	algerian comments	1.00	R	d8e896000332b23d
+sealed20	persian reviews	1.00	R	407b7e613488336f
+sealed20	discord	1.00	L	a70327b7bd4e4c5d
+sealed20	chatbot	1.00	R	5761325820c3f299
+sealed20	tweets	1.00	R	48724d85d017b6a3
+sealed20	discord	1.00	L	504c97b0bfbbc565
+sealed20	tweets	1.00	R	66701340a35ccd59
+sealed20	algerian comments	1.00	R	f35f59bd94c4e1d9
+sealed20	discord	1.00	L	48a9587ce86a022d
+sealed20	chatbot	1.00	R	64d59f5ddde24097
+sealed20	hebrew comments	1.00	R	f10d4b36515e572b
+sealed20	discord	1.00	L	6d8ca374007eb7ff
+sealed20	delivery tweets	1.00	R	332179679d94fbd1
+sealed20	chatbot	1.00	R	4bf10ce273fcaa9f
+sealed20	telegram	1.00	R	6d37304b8bcb1933
+sealed20	tweets	1.00	R	8ecb95d571c15dc5
+sealed20	bluesky	1.00	R	cce42fa9c10ac173
+sealed20	chatbot	1.00	R	eb8372da3f27e723
+sealed20	telegram	1.00	R	0c3ca739f9edd10b
+sealed20	tweets	1.00	L	d9892cf48bd02c71
+sealed20	tweets	1.00	R	d0dd8ce51e3fa671
+sealed20	tweets	1.00	R	4c31989ee101bc9d
+sealed20	telegram	1.00	L	4519b720d1e025db
+sealed20	telegram	1.00	R	0ac14dab5e6aca87
+sealed20	discord	1.00	L	b5155be7d266f16f
+sealed20	algerian comments	1.00	R	81bfc3a253ae9db1
+sealed20	bluesky	1.00	R	f46bb55f98f5aa1b
+sealed20	discord	1.00	L	b46ced1172b7b755
+sealed20	tweets	1.00	R	0b6972e33ec7d4bd
+sealed20	discord	1.00	L	9e847bc08c90dc4d
+sealed20	bluesky	1.00	R	63c0df38d6f2fbef
+sealed20	discord	1.00	L	ee8b47112007f1b7
+sealed20	bluesky	1.00	R	de777a2b112bae79
+sealed20	algerian comments	1.00	R	5809b852858dd235
+sealed20	algerian comments	1.00	R	19434d6cbcc53a13
+sealed20	telegram	1.00	?	dea62d6dc400befb
+sealed20	bluesky	1.00	R	61dbeeadf2a87f8f
+sealed20	tweets	1.00	?	f31932407a135f69
+sealed20	discord	1.00	L	30238f78f9f02f7d
+sealed20	algerian comments	1.00	R	d5b1b3b61c4bd09d
+sealed20	discord	1.00	L	c7459a722a9a608b
+sealed20	discord	1.00	L	55934c8de7d5ed57
+sealed20	telegram	1.00	R	58c76152f434b7cd
+sealed20	algerian comments	1.00	R	093eaada6d5b6e2f
+sealed20	discord	1.00	R	f2200fcd7b5c3cc5
+sealed20	chatbot	1.00	R	89f3ae70e5d27e75
+sealed20	telegram	1.00	R	e402391c372501a1
+sealed20	discord	1.00	L	9a45bb0d357c5051
+sealed20	bluesky	1.00	R	a4a8bf9d8587aec3
+sealed20	discord	1.00	L	234ddc896117c60f
+sealed20	telegram	1.00	R	e71719aa5917d9c9
+sealed20	tweets	1.00	R	0e0cfbfd06b0e8dd
+sealed20	algerian comments	1.00	R	85aa038a38dab357
+sealed20	discord	1.00	L	52374589346bea7b
+sealed20	chatbot	1.00	R	c8d903686c7b06cf
+sealed20	bluesky	1.00	R	6121be70677a8003
+sealed20	discord	1.00	L	f5b28784c333d5bb
+sealed20	delivery tweets	1.00	R	1c985ee2def5fe7f
+sealed20	chatbot	1.00	R	6d7f057793242347
+sealed20	chatbot	1.00	R	30f3abce29cb7717
+sealed20	chatbot	1.00	R	4d1eebc8a76f51db
+sealed20	delivery tweets	1.00	R	90e19f51579b9239
+sealed20	telegram	1.00	R	c381be2e5109262f
+sealed20	delivery tweets	1.00	R	0d85a7e1fab0ed23
+sealed20	tweets	1.00	R	2b454e8bbd13dfe7
+sealed20	telegram	1.00	R	4220b5bdf2e437c5
+sealed20	algerian comments	1.00	R	843f1f8eb0b046cb
+sealed20	bluesky	1.00	R	fd8e06d19452dd89
+sealed20	bluesky	1.00	R	ca5a4d8398523f8f
+sealed20	tweets	1.00	L	881dd3d15ab0c99d
+sealed20	tweets	1.00	?	d622bd668a348a65
+sealed20	tweets	1.00	R	bdb4e7094d78e103
+sealed20	discord	1.00	L	b7ff1fa27dc18499
+sealed20	telegram	1.00	R	397d374fb25efef1
+sealed20	bluesky	1.00	R	439d2b06d8ac3f37
+sealed20	delivery tweets	1.00	R	f6e2b4f21fa5728d
+sealed20	bluesky	1.00	R	4c1420c1023a0fc3
+sealed20	telegram	1.00	R	d85fea5faaf86e95
+sealed20	chatbot	1.00	R	bc86e8bde63d05d1
+sealed20	tweets	1.00	R	365992ffd153ff3b
+sealed20	tweets	1.00	R	a6451f4892becc97
+sealed20	telegram	1.00	R	7da7d778ea8bf78f
+sealed20	bluesky	1.00	L	f7b6a7c230a1a9f3
+sealed20	hebrew comments	1.00	R	81c0fc2bcee39e25
+sealed20	hebrew comments	1.00	R	42adc07917ffd02b
+sealed20	persian reviews	1.00	R	367510eeed9e7f5f
+sealed20	tweets	1.00	R	dc9de1b4536b44b5
+sealed20	discord	1.00	L	6c3a53555e9d9f27
+sealed20	discord	1.00	L	adda980b3636d157
+sealed20	chatbot	1.00	R	f8c5ff548bd970c9
+sealed20	algerian comments	1.00	R	0318736ae0e62f29
+sealed20	persian reviews	1.00	R	830cafb60c406feb
+sealed20	chatbot	1.00	R	df0d504d1acdfa41
+sealed20	delivery tweets	1.00	R	a8be328a4ba099a3
+sealed20	bluesky	1.00	R	5b1fe649827dbfe7
+sealed20	chatbot	1.00	L	f12f01e3bfa78101
+sealed20	chatbot	1.00	R	88900a96b535bf51
+sealed20	bluesky	1.00	R	250e96777ff3f523
+sealed20	discord	1.00	L	d3c06d8a2614bded
+sealed20	telegram	1.00	R	1c4c41458d8b28f7
+sealed20	chatbot	1.00	R	47a1809118b65d15
+sealed20	telegram	1.00	R	7edf3272ff110d91
+sealed20	discord	1.00	L	2564b3acd37caa21
+sealed20	telegram	1.00	R	a4f0e81362f8a3c7
+sealed20	tweets	1.00	R	9193bf3e076a64c9
+sealed20	tweets	1.00	L	4dc93a9b9a814d57
+sealed20	chatbot	1.00	R	d84442489b18ec4b
+sealed20	discord	1.00	?	40d4ca8241027d9d
+sealed20	persian reviews	1.00	R	922858c3b4b0bb3d
+sealed20	discord	1.00	L	e3f9b4fcf8516661
+sealed20	discord	1.00	L	4d651ec8f5c54f39
+sealed20	tweets	1.00	R	c3e8cc41a6065c4b
+sealed20	algerian comments	1.00	R	71941dbcb82476c1
+sealed20	bluesky	1.00	R	23177a4d5aa18593
+sealed20	hebrew comments	1.00	R	0b4dca70c6cb4b4f
+sealed20	telegram	1.00	R	128f7289886cc1c5
+sealed20	discord	1.00	L	bfdf82e6e24098ff
+sealed20	discord	1.00	L	5949b02b5d09a075
+sealed20	bluesky	1.00	R	cad62ce63f066b49
+sealed20	persian reviews	1.00	R	5190d0d81503b091
+sealed20	tweets	1.00	R	c50806cfb992f13f
+sealed20	tweets	1.00	R	5ad1d36cee34623b
+sealed20	bluesky	1.00	R	53601b3c2f48203f
+sealed20	discord	1.00	L	33be0b9ad1b8cf6b
+sealed20	bluesky	1.00	R	39c4346ebfbc78c5
+sealed20	hebrew comments	1.00	R	46762c1dc0f7ddd3
+sealed20	discord	1.00	L	33fd95fa37a9d1af
+sealed20	chatbot	1.00	R	83649166e9eaa2ed
+sealed20	tweets	1.00	R	288f1f34b42ef2df
+sealed20	algerian comments	1.00	R	7e41c77a473975b3
+sealed20	algerian comments	1.00	R	4e1691e0f09792a1
+sealed20	bluesky	1.00	R	2b0f86efaca1a7d5
+sealed20	algerian comments	1.00	R	89da2cf6ec9ed00b
+sealed20	discord	1.00	L	a2693cf2dc35b055
+sealed20	telegram	1.00	R	6e0a60a35f3895f5
+sealed20	chatbot	1.00	R	a723f141b8b156d1
+sealed20	chatbot	1.00	R	0229f5e3993b2397
+sealed20	chatbot	1.00	L	fc489f8249261b2b
+sealed20	telegram	1.00	R	8220157f4da25b5f
+sealed20	discord	1.00	L	383dd897575c90a7
+sealed20	persian reviews	1.00	R	ae423f19b915ba93
+sealed20	telegram	1.00	R	a7eb58cabf705b8b
+sealed20	telegram	1.00	R	5d87f49ac6784f5f
+sealed20	algerian comments	1.00	R	b984a4da4f249115
+sealed20	telegram	1.00	R	ee7a63d267af26bf
+sealed20	telegram	1.00	R	e3ecbef6d07cf069
+sealed20	algerian comments	1.00	R	a77a48192e1ccc5f
+sealed20	tweets	1.00	R	2c1218ba6a7010cf
+sealed20	algerian comments	1.00	R	61167becc1c14dfd
+sealed20	discord	1.00	L	e13cbfa53d09f7a7
+sealed20	bluesky	1.00	R	5eb63cff71c1c245
+sealed20	chatbot	1.00	R	e6619cf973913653
+sealed20	discord	1.00	L	d64af47f4b0d6825
+sealed20	chatbot	1.00	R	a744dc7f1a1ef9f7
+sealed20	discord	1.00	L	a9f00ddaca5697bd
+sealed20	tweets	1.00	R	9e745d6dc05d7859
+sealed20	discord	1.00	L	1f73cbff1ba7e02d
+sealed20	chatbot	1.00	R	70e9da42a8ea2b71
+sealed20	tweets	1.00	R	87dc90ca3999ecc1
+sealed20	telegram	1.00	R	41769592503aa5db
+sealed20	tweets	1.00	R	45ffb17477caaa51
+sealed20	hebrew comments	1.00	R	dd9c6015519b7d9b
+sealed20	bluesky	1.00	R	2699b0692116d059
+sealed20	algerian comments	1.00	R	f421d7c6ef60a52d
+sealed20	telegram	1.00	R	4fdeb07e63b8e2cf
+sealed20	tweets	1.00	L	e9dff2bfc6ea1bb7
+sealed20	algerian comments	1.00	R	e295babff956ce55
+sealed20	discord	1.00	L	70a93d5411aa1451
+sealed20	tweets	1.00	R	b5524af1d6703cbb
+sealed20	algerian comments	1.00	?	b13ec271756dcde3
+sealed20	chatbot	1.00	R	a5098b2b249bca51
+sealed20	discord	1.00	L	572f63d20b34b271
+sealed20	tweets	1.00	R	f3483267e5f4dd45
+sealed20	algerian comments	1.00	R	34674d8e157994f3
+sealed20	chatbot	1.00	R	86b51181587b4567
+sealed20	persian reviews	1.00	R	0fc9c979f5155e59
+sealed20	delivery tweets	1.00	R	922d2f69698dff47
+sealed20	chatbot	1.00	R	ff52050ab01652f7
+sealed20	discord	1.00	L	1c362b508f0680d1
+sealed20	discord	1.00	L	c24b7526723a6065
+sealed20	discord	1.00	L	4e6dd98db3579be9
+sealed20	chatbot	1.00	?	943ea3b483075605
+sealed20	delivery tweets	1.00	R	b611f65291e25f19
+sealed20	delivery tweets	1.00	R	e25e683aae57bdf7
+sealed20	discord	1.00	L	76cff53c70e2cf4b
+sealed20	delivery tweets	1.00	R	22391b6f17a2ae7d
+sealed20	tweets	1.00	R	090bd26d2e46fe2b
+sealed20	telegram	1.00	R	f4676c61f06cb21b
+sealed20	tweets	1.00	R	6ac2f83ca2d1d4c1
+sealed20	chatbot	1.00	R	aa6843291c48c0b7
+sealed20	telegram	1.00	R	f4f517b05e1079ff
+sealed20	bluesky	1.00	R	818a3e08d2150b2d
+sealed20	bluesky	1.00	R	ce39c833e840d391
+sealed20	algerian comments	1.00	R	3d2229e3b7fcdac9
+sealed20	telegram	1.00	R	74ad2b07e0e81673
+sealed20	delivery tweets	1.00	R	43101c621b50d93f
+sealed20	telegram	1.00	R	18f33feeebbf8ddb
+sealed20	tweets	1.00	R	35294b28ef0da1c3
+sealed20	telegram	1.00	R	6492b70ff20cee79
+sealed20	delivery tweets	1.00	R	2ede5fad0585fd8f
+sealed20	telegram	1.00	R	11d4bf4cfc35dc2d
+sealed20	chatbot	1.00	L	47b48f78229642a9
+sealed20	tweets	1.00	L	caa442a44f4efda5
+sealed20	algerian comments	1.00	R	1332e73c1071d76d
+sealed20	chatbot	1.00	R	16a4e1d6b1c9b4a1
+sealed20	chatbot	1.00	R	6a8d1ba6e57a0c81
+sealed20	chatbot	1.00	R	ac61a45fc2d271f5
+sealed20	discord	1.00	L	20c9fe5143e67c5d
+sealed20	telegram	1.00	?	1cb3fc4b4ad67617
+sealed20	tweets	1.00	R	cf416c942c07ea15
+sealed20	persian reviews	1.00	R	0012f93235f50f77
+sealed20	tweets	1.00	R	aca97805c1c4ca59
+sealed20	tweets	1.00	R	fa55d0666ebc36eb
+sealed20	telegram	1.00	R	56117dd33612beed
+sealed20	tweets	1.00	L	7cf25b7428217de7
+sealed20	tweets	1.00	?	0c9f41e47dba6d69
+sealed20	bluesky	1.00	R	ee50887b8fde4fbb
+sealed20	telegram	1.00	R	d1fb333b502cbfa9
+sealed20	chatbot	1.00	R	389ab9404b2aa203
+sealed20	hebrew comments	1.00	R	d0d78de679149759
+sealed20	discord	1.00	L	4e4c521cc61db725
+sealed20	discord	1.00	L	4f6e120cbdfe4615
+sealed20	delivery tweets	1.00	R	a98974c7ab9c2527
+sealed20	chatbot	1.00	R	34d11001a23e7e2d
+sealed20	algerian comments	1.00	R	e8902e56770b7d6b
+sealed20	telegram	1.00	R	9fa6965ddf7c78bb
+sealed20	tweets	1.00	R	187c1de4040e8e2b
+sealed20	chatbot	1.00	R	41c11910f5d38d29
+sealed20	delivery tweets	1.00	R	0f169be6c73583f9
+sealed20	hebrew comments	1.00	R	c538a9e487f070e5
+sealed20	tweets	1.00	R	17295e9d57896527
+sealed20	tweets	1.00	R	4454fc6e08b8dad3
+sealed20	delivery tweets	1.00	R	063104ecab3fe8a9
+sealed20	tweets	1.00	?	d8711eb7525f4977
+sealed20	discord	1.00	L	f4c54860ee2c31f9
+sealed20	telegram	1.00	R	236bea261613812f
+sealed20	bluesky	1.00	R	8e43651414c3a909
+sealed20	bluesky	1.00	R	3dee92538deea265
+sealed20	tweets	1.00	R	e03968330eea4e69
+sealed20	telegram	1.00	R	5ec66b0c9dc0d0e3
+sealed20	tweets	1.00	R	6afa889d817c4ee7
+sealed20	tweets	1.00	R	09912f191123f449
+sealed20	discord	1.00	?	27ec2e1379a23469
+sealed20	chatbot	1.00	R	b50255dc1268503b
+sealed20	tweets	1.00	L	c17c78fd2acc4abb
+sealed20	hebrew comments	1.00	R	73a20c266fa1ce95
+sealed20	persian reviews	1.00	R	13b164bbaeb6c1bb
+sealed20	algerian comments	1.00	R	1914e6d60a4d61f1
+sealed20	persian reviews	1.00	R	21ffbdb1e6696a1b
+sealed20	telegram	1.00	R	1e14e5bd88e6917b
+sealed20	discord	1.00	L	7607510186777253
+sealed20	discord	1.00	R	b16e26dcc28626f9
+sealed20	algerian comments	1.00	R	593f70635f4555ef
+sealed20	chatbot	1.00	R	518a56a8d7b7c407
+sealed20	telegram	1.00	R	dcc7a77047f9f16d
+sealed20	telegram	1.00	R	1d453af9a56df7bb
+sealed20	bluesky	1.00	R	6bb8c379dccfea47
+sealed20	chatbot	1.00	R	3627b6bdfc96c4d5
+sealed20	tweets	1.00	R	f937e244931d573f
+sealed20	tweets	1.00	R	812cab9227e7cc93
+sealed20	tweets	1.00	R	06d082fb6d9c4d9d
+sealed20	telegram	1.00	R	d1c23dc4c8e0a8a1
+sealed20	telegram	1.00	R	5575bf3d3d58957d
+sealed20	tweets	1.00	R	d868b03734d4bc29
+sealed20	tweets	1.00	R	f25394636660ad39
+sealed20	discord	1.00	L	4a222d959a1c355b
+sealed20	algerian comments	1.00	R	cf12d397919e6e83
+sealed20	discord	1.00	L	cc3fed549fa7bb79
+sealed20	chatbot	1.00	R	74826b8d0b70b4a3
+sealed20	telegram	1.00	R	dade088dde95cb07
+sealed20	tweets	1.00	R	323c9f6a80a2b72d
+sealed20	algerian comments	1.00	R	a8ad2b0330dec4ef
+sealed20	tweets	1.00	R	093d145d79055021
+sealed20	telegram	1.00	L	b8239adbda01ab6b
+sealed20	telegram	1.00	R	32ca9daad45ea427
+sealed20	tweets	1.00	L	bb0cfeb6c8378bc1
+sealed20	discord	1.00	L	7aa543b7ba3eb345
+sealed20	telegram	1.00	R	f955b75c4abd2b0f
+sealed20	discord	1.00	L	cad9ed9aa341e9b9
+sealed20	discord	1.00	L	01bfe54668d3deeb
+sealed20	chatbot	1.00	R	69d10639375408f7
+sealed20	bluesky	1.00	R	9711e5131063e48d
+sealed20	delivery tweets	1.00	R	2a10af30dd3da8c9
+sealed20	algerian comments	1.00	R	56c7fde5953a2925
+sealed20	algerian comments	1.00	R	1f7b1cb453d7baa3
+sealed20	telegram	1.00	R	98c68c393bee4fdd
+sealed20	algerian comments	1.00	L	28286962715ce32d
+sealed20	telegram	1.00	R	bead304cc19af8fb
+sealed20	bluesky	1.00	R	217208936f573141
+sealed20	telegram	1.00	R	8fc3a21250227f79
+sealed20	telegram	1.00	?	47f2fcd8d8321af1
+sealed20	algerian comments	1.00	?	0611be2c772bc949
+sealed20	chatbot	1.00	R	9a47c4a80425f3c7
+sealed20	tweets	1.00	R	8aec2e3450ffd201
+sealed20	bluesky	1.00	R	0aa3dbb52b3ba90f
+sealed20	discord	1.00	L	3d2a8492856a5537
+sealed20	hebrew comments	1.00	R	fc5a771a06785bed
+sealed20	hebrew comments	1.00	R	8456faa746b979c3
+sealed20	discord	1.00	L	007912387646d639
+sealed20	discord	1.00	L	6b1fe1932f0427b3
+sealed20	discord	1.00	L	c3c0a55fca19471d
+sealed20	discord	1.00	L	29547041abc56e67
+sealed20	tweets	1.00	L	16100f39b08628e9
+sealed20	tweets	1.00	L	b957ac3c9c1e9c5f
+sealed20	delivery tweets	1.00	R	d5f06eeccb1c0457
+sealed20	chatbot	1.00	R	04be280bac33b357
+sealed20	bluesky	1.00	?	ca3addc324a53a59
+sealed20	algerian comments	1.00	R	5bd7714679812f57
+sealed20	tweets	1.00	R	b116746cbe678a9b
+sealed20	persian reviews	1.00	R	aeaf53cc3ff42283
+sealed20	telegram	1.00	R	db0b6360a983df5f
+sealed20	tweets	1.00	R	625d3f2aa65ff7a1
+sealed20	tweets	1.00	R	90de907db3ec5c37
+sealed20	telegram	1.00	L	236417984eaa7c83
+sealed20	algerian comments	1.00	R	5127045bd8c41bc1
+sealed20	discord	1.00	L	af8d084e6b01eee3
+sealed20	telegram	1.00	R	46fa40e384b9dab9
+sealed20	tweets	1.00	R	0589c939ba77852d
+sealed20	tweets	1.00	R	613140cd39c5ebd9
+sealed20	chatbot	1.00	L	1ea640d034d5e47d
+sealed20	discord	1.00	L	d39f5d60ba83339d
+sealed20	algerian comments	1.00	R	0ab38b255f6ff64f
+sealed20	tweets	1.00	R	6101f22e563045b9
+sealed20	telegram	1.00	R	d6c3f3f88698b05b
+sealed20	telegram	1.00	?	35a8cb799b48f595
+sealed20	telegram	1.00	R	33509c2befa8b7f3
+sealed20	discord	1.00	L	6d700ce54ed6a66b
+sealed20	telegram	1.00	R	e82f2b1531600293
+sealed20	persian reviews	1.00	R	b15e300cc4e6d545
+sealed20	discord	1.00	L	876bf821e38a3055
+sealed20	bluesky	1.00	L	92768022370daaa5
+sealed20	chatbot	1.00	R	a98808dc58e8a19f
+sealed20	telegram	1.00	R	b4e40e8039622ab3
+sealed20	chatbot	1.00	R	261f912163020503
+sealed20	discord	1.00	L	5476c7d68b31c5e3
+sealed20	algerian comments	1.00	R	7d09e0e92a9b4359
+sealed20	chatbot	1.00	R	b43eac2875d1aad5
+sealed20	discord	1.00	L	5a1f9c1e9ec16e53
+sealed20	discord	1.00	L	6addd8d5e7c29cb7
+sealed20	chatbot	1.00	R	29fb816d82b0ca4b
+sealed20	discord	1.00	L	1a6639b8c453f001
+sealed20	discord	1.00	L	31b1c045ca34fe35
+sealed20	telegram	1.00	R	8051f553e6fd4221
+sealed20	bluesky	1.00	R	0398bbf81dfbecd5
+sealed20	tweets	1.00	?	4562fcd1e5319dc9
+sealed20	bluesky	1.00	R	62cdd04bf2a782d7
+sealed20	discord	1.00	L	965eb13d260eed81
+sealed20	algerian comments	1.00	R	b5639bd8ee440a87
+sealed20	hebrew comments	1.00	R	4c7ee2c51ffb0a9d
+sealed20	tweets	1.00	R	ad6ee4011dd7b62d
+sealed20	delivery tweets	1.00	R	3bb5d47c3a97a2f5
+sealed20	chatbot	1.00	R	26c44f96435012dd
+sealed20	chatbot	1.00	R	5ff0c65b3bda08fb
+sealed20	bluesky	1.00	R	2f5e0be4a20302a5
+sealed20	discord	1.00	L	bfc363bdd0c3f8f5
+sealed20	bluesky	1.00	?	2ad8620dd353a07b
+sealed20	algerian comments	1.00	R	df31396b19f78e97
+sealed20	discord	1.00	L	4002ea1062dfd939
+sealed20	tweets	1.00	?	595ad64c00498455
+sealed20	tweets	1.00	R	3d1441c21c6c95df
+sealed20	telegram	1.00	R	33784293c97cdb81
+sealed20	telegram	1.00	R	168d9006fbe88f23
+sealed20	chatbot	1.00	R	a29c3bffa43cbc33
+sealed20	telegram	1.00	R	e23c619b72c38ac7
+sealed20	tweets	1.00	L	3c67e0129f8ddd25
+sealed20	tweets	1.00	L	7aec94f4d878e243
+sealed20	chatbot	1.00	R	1f98eb2d6bb38e3b
+sealed20	persian reviews	1.00	R	229e775ee61334f1
+sealed20	algerian comments	1.00	R	fb5040f0b649b3f9
+sealed20	hebrew comments	1.00	R	14d77142afca75a5
+sealed20	persian reviews	1.00	R	beaff0344bb02825
+sealed20	discord	1.00	L	913a15cdbe64f469
+sealed20	bluesky	1.00	R	c493cfe5c9308f8b
+sealed20	tweets	1.00	R	8ac5f369343fd72d
+sealed20	delivery tweets	1.00	R	e7ef72a948b7b7ff
+sealed20	delivery tweets	1.00	R	051afac333988cef
+sealed20	tweets	1.00	R	95c2d38529302073
+sealed20	delivery tweets	1.00	R	8ef5c0c3061cc641
+sealed20	tweets	1.00	R	a1ab04c6c7ff66f7
+sealed20	algerian comments	1.00	?	0026b703b8a99363
+sealed20	algerian comments	1.00	R	2e3ee41c77260e17
+sealed20	tweets	1.00	R	4d44fd6b475354d1
+sealed20	delivery tweets	1.00	?	1a387900d33d4049
+sealed20	telegram	1.00	R	b73505af39c8ad1f
+sealed20	telegram	1.00	R	9aa10a28be9a46e3
+sealed20	chatbot	1.00	R	fe49bf578bea388f
+sealed20	tweets	1.00	R	fd81bba49b083ca3
+sealed20	delivery tweets	1.00	R	2476aefe903d4bdb
+sealed20	hebrew comments	1.00	R	64a1eddd4cab40bf
+sealed20	discord	1.00	L	6f9fad22e54e9ef1
+sealed20	tweets	1.00	R	9a426d45799c1e93
+sealed20	telegram	1.00	L	a4965a6ebd351db5
+sealed20	telegram	1.00	?	69ab5d60e88fe51d
+sealed20	tweets	1.00	R	03210d0277fde589
+sealed20	telegram	1.00	R	9422045bbeba4dc3
+sealed20	hebrew comments	1.00	R	b69be38f1f3a007f
+sealed20	chatbot	1.00	R	3c36ca8db12262ed
+sealed20	algerian comments	1.00	R	fe57d73c6f864d43
+sealed20	algerian comments	1.00	R	f72970db8a766ef5
+sealed20	tweets	1.00	L	0c8f9dca8467bc73
+sealed20	chatbot	1.00	R	19b00b4344cbef79
+sealed20	hebrew comments	1.00	R	93abef31cab67745
+sealed20	algerian comments	1.00	R	cd8c96d8c499f36d
+sealed20	chatbot	1.00	R	a05f15676dac2789
+sealed20	bluesky	1.00	R	1808ea1ba7ea8e35
+sealed20	algerian comments	1.00	R	e63cb6e0898edec1
+sealed20	discord	1.00	L	86eabfe5ffd46bd1
+sealed20	telegram	1.00	R	5cde360df13d7f05
+sealed20	telegram	1.00	R	baaeead42320fa1d
+sealed20	hebrew comments	1.00	R	6b618b3fb16e39b5
+sealed20	discord	1.00	L	f3eae96509a3f0c7
+sealed20	chatbot	1.00	R	75106bb2557115e7
+sealed20	persian reviews	1.00	R	4e15baae4814202b
+sealed20	discord	1.00	L	606495791b12c90d
+sealed20	chatbot	1.00	R	65d268e2ee2ac331
+sealed20	tweets	1.00	R	2d9724591cc068cd
+sealed20	persian reviews	1.00	R	a396457532fb8295
+sealed20	tweets	1.00	R	23e767a6762c5b03
+sealed20	telegram	1.00	R	2d6a0e4e3b5200ab
+sealed20	delivery tweets	1.00	R	ba015e765e7211ed
+sealed20	telegram	1.00	L	19d92de846927045
+sealed20	discord	1.00	L	8da441ede17667f3
+sealed20	discord	1.00	L	dcb01921eac9ef11
+sealed20	hebrew comments	1.00	R	ca0eb486b9f63b45
+sealed20	chatbot	1.00	R	95f6823b98cff2eb
+sealed20	discord	1.00	L	75bcd1b88d3af5c7
+sealed20	chatbot	1.00	R	11c8c99138349ff9
+sealed20	discord	1.00	L	3560054ee563aa5b
+sealed20	telegram	1.00	R	d4960b97d165f827
+sealed20	telegram	1.00	L	6335b776e7e8e3e9
+sealed20	telegram	1.00	L	87e80f5eedcb1ebb
+sealed20	telegram	1.00	R	d63de716a26d93db
+sealed20	chatbot	1.00	R	db2352366348a04d
+sealed20	delivery tweets	1.00	R	85bb920f2661f3fd
+sealed20	telegram	1.00	R	f2849f753858cd37
+sealed20	persian reviews	1.00	R	00c22475076ed3e9
+sealed20	chatbot	1.00	R	6e687c9ab0e50bcb
+sealed20	tweets	1.00	L	22b765aed824d053
+sealed20	telegram	1.00	R	4521451ee49f9469
+sealed20	discord	1.00	L	ff8ec5f2428c85bd
+sealed20	telegram	1.00	R	e45838d5790fadfd
+sealed20	telegram	1.00	R	47d59a9426e8c9d1
+sealed20	discord	1.00	L	a62dbd0d1a8bfd69
+sealed20	telegram	1.00	L	1df63a0a2c4a6645
+sealed20	tweets	1.00	R	43d1d204cf7c9f6b
+sealed20	telegram	1.00	R	75e7d19b4ca70de1
+sealed20	tweets	1.00	R	7f62c4ee31c324dd
+sealed20	persian reviews	1.00	R	0dc06386bd3f9385
+sealed20	chatbot	1.00	R	fa0b9579e0c8132b
+sealed20	tweets	1.00	R	9b48a437c5a55569
+sealed20	bluesky	1.00	L	4dd8fcbcb35a61e3
+sealed20	bluesky	1.00	R	04a1cb5f0a029d33
+sealed20	chatbot	1.00	R	a745f2d234c75997
+sealed20	tweets	1.00	R	e70dd37c55880f31
+sealed20	persian reviews	1.00	R	7632a857eee845ed
+sealed20	bluesky	1.00	R	c835a2e3d90f1a63
+sealed20	discord	1.00	L	fde6fd5d147000b5
+sealed20	algerian comments	1.00	R	b853618919023bdd
+sealed20	chatbot	1.00	L	039f2912864206d1
+sealed20	tweets	1.00	R	e2001cce132199c7
+sealed20	tweets	1.00	R	8ce86979377b2b2d
+sealed20	hebrew comments	1.00	R	905acdaff2cd8667
+sealed20	chatbot	1.00	R	bc8e18fe5f8f4beb
+sealed20	chatbot	1.00	R	2168eaa33ba92f23
+sealed20	chatbot	1.00	R	5595d1aabf58f663
+sealed20	telegram	1.00	R	a38bb8cb2a70dc83
+sealed20	persian reviews	1.00	R	d8a3e0b44b50d6fb
+sealed20	telegram	1.00	?	a8ccb7aca4c8ae1d
+sealed20	chatbot	1.00	R	632756b37c9caf39
+sealed20	delivery tweets	1.00	R	0326be834e9e55c5
+sealed20	algerian comments	1.00	R	699159f3cc95dd8b
+sealed20	chatbot	1.00	R	170438dd5dac4d19
+sealed20	discord	1.00	R	25c989dd62fbd3d1
+sealed20	tweets	1.00	?	cb3191cb12a4789b
+sealed20	bluesky	1.00	L	b246b62061854e91
+sealed20	chatbot	1.00	L	a04cb5ddaddfa8e7
+sealed20	telegram	1.00	R	60cf603788d7c7c5
+sealed20	chatbot	1.00	R	fdca9f734c857833
+sealed20	algerian comments	1.00	R	1381031e99c04c49
+sealed20	algerian comments	1.00	R	f5fb02ce9d5a6bdb
+sealed20	chatbot	1.00	L	2eb418424bc0b16f
+sealed20	telegram	1.00	R	b71c4f6f5decadeb
+sealed20	bluesky	1.00	R	d9a408af5231e54f
+sealed20	telegram	1.00	R	c89dcca291ce8c55
+sealed20	chatbot	1.00	R	e354dc84bded718b
+sealed20	algerian comments	1.00	R	d8ae77a5092ef267
+sealed20	hebrew comments	1.00	R	b2ab55e5f32b3f77
+sealed20	telegram	1.00	R	0d5a7da0d04fbbdd
+sealed20	tweets	1.00	?	5ed50ccfe9eb550d
+sealed20	discord	1.00	L	bd5e469453a99a05
+sealed20	telegram	1.00	R	72eacd2a1851945f
+sealed20	hebrew comments	1.00	R	53d4df5904185a01
+sealed20	telegram	1.00	R	49cb4e41890a110f
+sealed20	discord	1.00	L	b8371959132516ab
+sealed20	delivery tweets	1.00	R	e509ee130688e769
+sealed20	bluesky	1.00	?	35acad9efdff4315
+sealed20	telegram	1.00	R	2eb22a93352990d3
+sealed20	telegram	1.00	R	5faf3fe95dfa3be5
+sealed20	discord	1.00	L	1adae492e9e285f5
+sealed20	bluesky	1.00	R	58026e6d9c61f5cb
+sealed20	tweets	1.00	R	fffb6fccdffc74b7
+sealed20	chatbot	1.00	R	b877f9e9cfe0a955
+sealed20	discord	1.00	L	088a7fbd3afebb0d
+sealed20	algerian comments	1.00	R	897af56f5bff6d97
+sealed20	algerian comments	1.00	R	f457019514bd9499
+sealed20	chatbot	1.00	R	d1537d1a45687d93
+sealed20	tweets	1.00	R	710ae172ec37d169
+sealed20	hebrew comments	1.00	R	7fa997f0c87e0493
+sealed20	chatbot	1.00	R	970c72566f0d62cf
+sealed20	telegram	1.00	R	784dcfc7f74b7755
+sealed20	bluesky	1.00	R	933dcd2f1b3abdb1
+sealed20	telegram	1.00	R	4f58776a0dfb73f7
+sealed20	discord	1.00	L	1f54fe88285e7b6b
+sealed20	tweets	1.00	R	7b8fea7c13aef581
+sealed20	algerian comments	1.00	R	c4527c014280e01d
+sealed20	tweets	1.00	R	433670069d58f957
+sealed20	discord	1.00	L	8763ec6ecd202f5f
+sealed20	algerian comments	1.00	R	0ceeaf912ebb5fc5
+sealed20	tweets	1.00	R	fdc813f87426dae5
+sealed20	discord	1.00	L	c534dd1fdf630213
+sealed20	algerian comments	1.00	?	543dffe1937db35f
+sealed20	algerian comments	1.00	L	97f0140b7a590f27
+sealed20	telegram	1.00	R	064690d9ba14cf11
+sealed20	hebrew comments	1.00	R	6525f5f9e69b1f45
+sealed20	chatbot	1.00	R	d43496d59f50fed7
+sealed20	bluesky	1.00	R	37a938d4b91577ef
+sealed20	discord	1.00	L	ba9ffcb11e12c365
+sealed20	discord	1.00	L	c28e26a310ce8511
+sealed20	tweets	1.00	R	4f7d4acd6faa174b
+sealed20	telegram	1.00	R	fcb61061aca71ffb
+sealed20	tweets	1.00	R	524525941e440de1
+sealed20	bluesky	1.00	R	0441e9d782c073ef
+sealed20	delivery tweets	1.00	R	4e9bdb684bdfae13
+sealed20	delivery tweets	1.00	R	0942d293e24ee825
+sealed20	discord	1.00	L	5c0fc7eac1e66075
+sealed20	algerian comments	1.00	R	55cebbab52e55c87
+sealed20	chatbot	1.00	R	24cb4afc69d4fb43
+sealed20	tweets	1.00	?	3760c9024ede1a2b
+sealed20	telegram	1.00	R	189c7a8634cd5e61
+sealed20	hebrew comments	1.00	R	064442cd09e9314f
+sealed20	algerian comments	1.00	R	c5d844ddce5633b5
+sealed20	tweets	1.00	R	7e1acdaea7a4cf33
+sealed20	discord	1.00	L	e56eaaff4640a3a1
+sealed20	discord	1.00	L	6df94d3ab9b77565
+sealed20	discord	1.00	L	7241d01281f814a7
+sealed20	tweets	1.00	R	656239f6e16899fb
+sealed20	discord	1.00	L	a1167ff919a5174d
+sealed20	tweets	1.00	R	9c79b466f5ac588d
+sealed20	hebrew comments	1.00	R	a0b89de7648c7cab
+sealed20	hebrew comments	1.00	R	9ac586a00f0086fd
+sealed20	discord	1.00	L	4f5fb652fef4598b
+sealed20	tweets	1.00	R	fa59560429db68b5
+sealed20	algerian comments	1.00	R	7b0866b87f09fa0d
+sealed20	discord	1.00	L	db8a234e391bcec7
+sealed20	tweets	1.00	R	fbf342f9c17c6d63
+sealed20	telegram	1.00	R	25621e20ff5a74d5
+sealed20	tweets	1.00	?	b858ef8f336ba72b
+sealed20	chatbot	1.00	R	ecc419e2d851ccdb
+sealed20	telegram	1.00	R	2510b00ce785ca65
+sealed20	discord	1.00	L	145f3925fac5aa9d
+sealed20	tweets	1.00	R	9278dcd11a6897bf
+sealed20	tweets	1.00	R	1467848f779fa92d
+sealed20	telegram	1.00	R	47f9c8b00c74b76f
+sealed20	delivery tweets	1.00	R	c92d3999c321758f
+sealed20	hebrew comments	1.00	R	386f5ec983f20957
+sealed20	algerian comments	1.00	R	084132fba2d1b78f
+sealed20	algerian comments	1.00	R	42d162b1e61cf695
+sealed20	tweets	1.00	?	75d43954a7ed7285
+sealed20	hebrew comments	1.00	R	8215c02544b547dd
+sealed20	tweets	1.00	L	5e85ed417624f5c5
+sealed20	discord	1.00	L	12f3825c0cc0f597
+sealed20	chatbot	1.00	R	e308b32573179137
+sealed20	persian reviews	1.00	R	a3a49d29392214d3
+sealed20	algerian comments	1.00	R	353a57d560eab5a5
+sealed20	chatbot	1.00	R	bd38f2d840e4a29f
+sealed20	hebrew comments	1.00	R	47cba50992ba5c85
+sealed20	tweets	1.00	R	35d0fcf701d10cb7
+sealed20	discord	1.00	L	eff397d1a192ce37
+sealed20	persian reviews	1.00	R	789d70ad479203c9
+sealed20	chatbot	1.00	R	30d05ab39f3f4229
+sealed20	chatbot	1.00	R	5c82e440c375ba39
+sealed20	tweets	1.00	R	3286e2ab84071749
+sealed20	telegram	1.00	R	d5e6c609fec07677
+sealed20	telegram	1.00	R	117087dbba03d28b
+sealed20	tweets	1.00	R	d1e064656fe3dbff
+sealed20	chatbot	1.00	R	4d13f771fc4f4145
+sealed20	algerian comments	1.00	L	24728a118feb5843
+sealed20	discord	1.00	L	ae597bc0ee319607
+sealed20	discord	1.00	L	459e5889965ffe4f
+sealed20	persian reviews	1.00	R	8e6f43531393eb0f
+sealed20	tweets	1.00	R	83d36d134ea0dea9
+sealed20	bluesky	1.00	R	2ca8aff302bd9987
+sealed20	chatbot	1.00	R	5e6f938dcd75f47b
+sealed20	bluesky	1.00	R	17411728b3a85461
+sealed20	chatbot	1.00	R	95b89dd90439b655
+sealed20	tweets	1.00	?	c286aa8f2c14dcaf
+sealed20	algerian comments	1.00	R	7f80e14eea21eb69
+sealed20	tweets	1.00	R	d9fd1840ad1cbc8d
+sealed20	hebrew comments	1.00	R	6d01e6d54a7d76dd
+sealed20	delivery tweets	1.00	R	5fb087591237a25b
+sealed20	chatbot	1.00	R	2ebe1919500a9067
+sealed20	persian reviews	1.00	R	915b7958e4bb30a3
+sealed20	chatbot	1.00	R	bbf2a4c7b2b6d0f9
+sealed20	telegram	1.00	R	79727aca6dfbafa7
+sealed20	tweets	1.00	R	0dc725c3e73af5a3
+sealed20	discord	1.00	L	fb6767d1055f0279
+sealed20	tweets	1.00	R	b1ff349052b5e041
+sealed20	telegram	1.00	R	30f62f37a4172d39
+sealed20	telegram	1.00	R	a2c60f245c7b1e4f
+sealed20	discord	1.00	L	9d71d0b9db19932b
+sealed20	chatbot	1.00	L	97824f9e4192ee7f
+sealed20	discord	1.00	L	3ff2b0558abab04d
+sealed20	tweets	1.00	R	5b05fd362aa20f87
+sealed20	persian reviews	1.00	R	57b43e290cb05b87
+sealed20	tweets	1.00	?	59ac36c9acc1cd47
+sealed20	bluesky	1.00	R	6f1527810ed90a03
+sealed20	algerian comments	1.00	R	279ed9946b18c3dd
+sealed20	tweets	1.00	L	2cfe2fd5bf0361ef
+sealed20	tweets	1.00	R	31522d5bd1c75ee7
+sealed20	discord	1.00	L	6e99eee2ac42fa03
+sealed20	tweets	1.00	R	66c920a5c64c1b73
+sealed20	tweets	1.00	R	7dd24a86c344bb95
+sealed20	algerian comments	1.00	R	d42cf3cf2a64fe91
+sealed20	discord	1.00	L	b61f991f71f01a93
+sealed20	telegram	1.00	R	3053d0027e46b417
+sealed20	tweets	1.00	R	335d1ab71a1985af
+sealed20	chatbot	1.00	L	54a5f83eb15f7cf7
+sealed20	tweets	1.00	R	f9a75a6b8e3fcac7
+sealed20	telegram	1.00	R	46b1807ad44dc335
+sealed20	telegram	1.00	R	1d9f4409f133e805
+sealed20	delivery tweets	1.00	R	3d52231f2dfc9915
+sealed20	persian reviews	1.00	R	957bcfbec710c495
+sealed20	tweets	1.00	R	8807568d85f92797
+sealed20	hebrew comments	1.00	R	50a12bedd5c90ad3
+sealed20	tweets	1.00	L	14aa0ed97fc2d77f
+sealed20	tweets	1.00	R	9771f29bdbdeea9f
+sealed20	discord	1.00	L	9334ae404c4ff56d
+sealed20	chatbot	1.00	R	a950bde991a1531b
+sealed20	telegram	1.00	?	50845dce9f55e2a9
+sealed20	chatbot	1.00	R	ad676a1a4b191b25
+sealed20	telegram	1.00	R	ff3fab4612240bdb
+sealed20	tweets	1.00	?	c255be3713519bff
+sealed20	discord	1.00	L	617181dae5ff171d
+sealed20	tweets	1.00	R	c3137548bbf0ad7b
+sealed20	bluesky	1.00	R	05bfab7357a27661
+sealed20	algerian comments	1.00	R	ce5e0b198722daa3
+sealed20	telegram	1.00	R	851478b2ed31dc0f
+sealed20	discord	1.00	L	e817d91a1a4ac425
+sealed20	discord	1.00	L	69b673fb4ebbe4d3
+sealed20	tweets	1.00	R	be80c849620e4afd
+sealed20	delivery tweets	1.00	R	7cbe525d93e839f1
+sealed20	chatbot	1.00	R	3d9c8f01f970871b
+sealed20	chatbot	1.00	R	6d44659135e2fb15
+sealed20	telegram	1.00	R	cc592da985679225
+sealed20	discord	1.00	L	a46ea4d223d3247f
+sealed20	hebrew comments	1.00	R	220841bd2fcbb545
+sealed20	chatbot	1.00	R	06cb4899262f235d
+sealed20	telegram	1.00	R	00bcd98a2f37cb77
+sealed20	discord	1.00	?	5172eb709dfcde29
+sealed20	discord	1.00	L	f042250ee238384f
+sealed20	chatbot	1.00	R	b68590696790e2bf
+sealed20	hebrew comments	1.00	R	3f01635c1f0b35a5
+sealed20	persian reviews	1.00	R	75ff9963abe1e3a5
+sealed20	discord	1.00	?	0fb91f07ab5defbf
+sealed20	tweets	1.00	R	18a3d975d2321731
+sealed20	tweets	1.00	R	f8d4a586d07c4959
+sealed20	bluesky	1.00	L	f24645620b5204b5
+sealed20	discord	1.00	L	b1632b9b4febc04d
+sealed20	chatbot	1.00	R	c6583bb79b18781f
+sealed20	bluesky	1.00	R	e0f9a47988f7fddd
+sealed20	bluesky	1.00	R	cf8453632444ccbb
+sealed20	tweets	1.00	?	7b99048a8d400289
+sealed20	tweets	1.00	R	7520b320e1032815
+sealed20	discord	1.00	L	2aac6cffc4d50567
+sealed20	chatbot	1.00	R	5e0067eb52991703
+sealed20	bluesky	1.00	R	03b8c2f580b8ad3f
+sealed20	persian reviews	1.00	R	1d4df96cfaf47f6f
+sealed20	hebrew comments	1.00	R	7c16791fad839bd9
+sealed20	bluesky	1.00	?	1899e20f680696c1
+sealed20	chatbot	1.00	R	3e9b73cfa7a6a545
+sealed20	tweets	1.00	L	e41bded9226f73e9
+sealed20	tweets	1.00	R	8b75e2759f1d6b5b
+sealed20	chatbot	1.00	R	c693a03f6421e6ff
+sealed20	tweets	1.00	?	86967991d08b0e29
+sealed20	bluesky	1.00	R	545146d4b361dadb
+sealed20	discord	1.00	L	8db482a7325ef7ff
+sealed20	chatbot	1.00	R	ea1e636de706be75
+sealed20	tweets	1.00	R	27a47cba993f22af
+sealed20	delivery tweets	1.00	?	5c403b42ee32d77b
+sealed20	telegram	1.00	R	0ab2f4131791e943
+sealed20	telegram	1.00	R	6bcb8e6ad3e0793f
+sealed20	discord	1.00	L	9dce9ba877c29533
+sealed20	tweets	1.00	R	21ac9e1d17935e61
+sealed20	telegram	1.00	L	53711c23fe28a2df
+sealed20	algerian comments	1.00	R	af94464fa8b38e93
+sealed20	algerian comments	1.00	R	203309b93d612d0f
+sealed20	discord	1.00	R	8933448be316489f
+sealed20	persian reviews	1.00	R	6d21c98393a66105
+sealed20	chatbot	1.00	R	d77f573c9698589f
+sealed20	chatbot	1.00	?	60439c273faa507f
+sealed20	delivery tweets	1.00	R	013be495a713bf17
+sealed20	telegram	1.00	R	a38bc49e42b8734f
+sealed20	discord	1.00	L	011dacb9a745cb51
+sealed20	telegram	1.00	R	ff6b324021e6c86f
+sealed20	persian reviews	1.00	R	c56728eac3ddf62b
+sealed20	chatbot	1.00	R	512e4d3c10e27ab5
+sealed20	tweets	1.00	?	783e46059300b1e9
+sealed20	tweets	1.00	L	6d7aaadd5591b9b5
+sealed20	delivery tweets	1.00	R	b69ae4cb0e669b6d
+sealed20	delivery tweets	1.00	R	77273f049147c44f
+sealed20	tweets	1.00	R	30d14bf3fa7030cd
+sealed20	chatbot	1.00	R	f4295371ac1544d7
+sealed20	discord	1.00	L	13afc472de33236d
+sealed20	algerian comments	1.00	R	a23c7958c13a405b
+sealed20	tweets	1.00	R	b7e609a952e40b37
+sealed20	discord	1.00	L	5837dc0627b647c3
+sealed20	bluesky	1.00	R	7c2505bd827e7e09
+sealed20	chatbot	1.00	R	d311ea51553b632f
