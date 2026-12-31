@@ -93,7 +93,8 @@ person's corrections can still outweigh it. It reads 28 words: of a longer text 
 10, because an order about a long passage stands before or after it ("... ترجم"). The counts beside it
 grow with a passage that is quoted or asked about, however short the question, so in a finished message of more than 12 words
 its say grows too, up to twice as much from 24 words on. Reading a line of 100 letters takes 57 to 68 us, one of 1 000 letters 0.42 to 0.45 ms
-(round 18 beside it: 55 to 59 us and 0.40 to 0.41 ms).
+(round 18 beside it: 55 to 59 us and 0.40 to 0.41 ms). Measured again in round 20 on another machine, whole messages of one line
+(`message_intents`, every line a new one): 65 to 84 us and 0.26 to 0.32 ms, round 19 beside it 104 us and 0.53 ms.
 
 Since round 19 it learns from real messages (below, "Text of others" and "Training").
 
@@ -249,7 +250,7 @@ both languages), 6 followed the chat they stood in. In two public group chats 94
 language of the chat. `CHAT_WEIGHT` is 0.7 now (0.15 before): 26 of the 138 follow, and no message whose sentence is plain does
 (`the_chat_decides_what_the_words_leave_open`). A chat of both languages alike has no say. The price is paid by a message in the language
 the chat is *not* in, as the tables below show; the direction button turns it. A message of one line was also read twice, the
-second time with its own direction for company as if that were a chat (`message_intents`); it is read once now, in half the time.
+second time with its own direction for company as if that were a chat (`message_intents`); it is read once now.
 
 **Text of others** (round 15). `tools/intent-texts.py <directory>` downloads and builds it; none of
 it is in the repository. It holds sentences with letters of both directions, in Arabic, Hebrew,

@@ -1102,7 +1102,6 @@ pub const MODEL: Model = Model {
 /// The same features weighed for a message that is still being written: learnt from the beginnings
 /// of messages (cut at and inside every word), each labelled with the direction of the whole. The
 /// conversation counts as in [`MODEL`]. Printed by the same trainer.
-#[allow(clippy::approx_constant)] // -2.718 was learnt; it has nothing to do with e.
 pub const WRITING: Model = Model {
     bias: 0.998,
     weights: [
