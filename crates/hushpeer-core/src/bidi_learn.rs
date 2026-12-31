@@ -33,10 +33,14 @@ const MAX_TOTAL_ADJUSTMENT: f32 = 2.0;
 const CORRECTION_RATE: f32 = 0.4;
 const CORRECTION_STEPS: usize = 25;
 const CORRECTION_MARGIN: f32 = 0.6;
-/// Learning rate of each typing state of a corrected or of a sent paragraph.
+/// Learning rate of each typing state of a corrected or of a sent paragraph. A person sends
+/// thousands of messages: at 0.08, until round 21, a model that had seen 2 000 of them read worse
+/// than the shared one, most of all for those who open in English and go on in Arabic
+/// (`docs/ui/bidi-intent.md`, section 2).
 const CORRECTION_STATE_RATE: f32 = 0.1;
-const SENT_STATE_RATE: f32 = 0.08;
-/// How sure the model must stay of a sent paragraph's direction after learning its states.
+const SENT_STATE_RATE: f32 = 0.0025;
+/// How sure the model must stay of a sent paragraph's direction after learning its states, if it
+/// was that sure before.
 const FINISHED_MARGIN: f32 = 0.6;
 /// Pull of the adjustments towards zero (the shared model) with every step.
 const DECAY: f32 = 0.002;
@@ -93,13 +97,20 @@ impl Personal {
     /// `paragraph` was sent showing direction `rtl`. Only its typing states are learnt: the
     /// whole paragraph got `rtl` from this model, and learning it would only confirm it. But a
     /// lesson about half a sentence must not cost the finished one: where it did, the whole
-    /// paragraph is learnt until it reads right again.
+    /// paragraph is learnt until it reads as it did before. (Until round 21 it was learnt whenever
+    /// the model was unsure of it, so every message that can be read either way pushed the model
+    /// further to the side it had guessed.)
     pub fn learn_sent(&mut self, paragraph: &str, prior: f32, rtl: bool) {
+        let finished = mixed_features(paragraph, prior);
+        let sure = |model: Model, f: &Features| {
+            let p = model.probability_rtl(f);
+            if rtl { p } else { 1.0 - p }
+        };
+        let enough = finished.as_ref().map_or(0.0, |f| sure(self.model(), f).min(FINISHED_MARGIN));
         self.learn_states(paragraph, prior, rtl, SENT_STATE_RATE, false);
-        if let Some(f) = mixed_features(paragraph, prior) {
+        if let Some(f) = finished {
             for _ in 0..CORRECTION_STEPS {
-                let p = self.model().probability_rtl(&f);
-                if (if rtl { p } else { 1.0 - p }) >= FINISHED_MARGIN {
+                if sure(self.model(), &f) >= enough {
                     break;
                 }
                 self.step(&f, rtl, SENT_STATE_RATE);
@@ -178,27 +189,22 @@ impl Personal {
         out
     }
 
-    /// Reads [`Personal::encode`]'s form, and those of versions 1 to 4, whose models had the first
-    /// ten, sixteen, eighteen and twenty-two of today's weights (the others start unadjusted). Anything else is
-    /// rejected: another length, magic or version, a wrong checksum, or a value that is not finite or out of
-    /// bounds.
+    /// Reads [`Personal::encode`]'s form. Anything else is rejected: another length, magic or
+    /// version, a wrong checksum, or a value that is not finite or out of bounds. Versions 1 to 5 are
+    /// too: what sent messages taught them was wrong more often than right, and it cannot be told
+    /// from what corrections did.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        if ![ENCODED_LEN, ENCODED_LEN_V4, ENCODED_LEN_V3, ENCODED_LEN_V2, ENCODED_LEN_V1].contains(&bytes.len()) {
+        if bytes.len() < MAGIC.len() + 5 {
             return Err(DecodeError::Length);
         }
         let (body, crc) = bytes.split_at(bytes.len() - 4);
         if body.get(..MAGIC.len()) != Some(&MAGIC[..]) {
             return Err(DecodeError::Magic);
         }
-        let stored = match body.get(MAGIC.len()) {
-            Some(&VERSION) => FEATURES,
-            Some(4) => FEATURES_V4,
-            Some(3) => FEATURES_V3,
-            Some(2) => FEATURES_V2,
-            Some(1) => FEATURES_V1,
-            _ => return Err(DecodeError::Version),
-        };
-        if bytes.len() != encoded_len(stored) {
+        if body.get(MAGIC.len()) != Some(&VERSION) {
+            return Err(DecodeError::Version);
+        }
+        if bytes.len() != ENCODED_LEN {
             return Err(DecodeError::Length);
         }
         if crc != crate::storage::crc32(body).to_le_bytes() {
@@ -215,7 +221,7 @@ impl Personal {
         let lessons = u32::from_le_bytes(word(0)?);
         let bias = value(1)?;
         let mut weights = [0.0; FEATURES];
-        for (i, w) in weights.iter_mut().take(stored).enumerate() {
+        for (i, w) in weights.iter_mut().enumerate() {
             *w = value(2 + i)?;
         }
         Ok(Self { bias, weights, lessons })
@@ -223,24 +229,9 @@ impl Personal {
 }
 
 const MAGIC: &[u8; 6] = b"HPDIR1";
-const VERSION: u8 = 5;
-/// The weights of a version 1 record.
-const FEATURES_V1: usize = 10;
-/// Those of a version 2 record.
-const FEATURES_V2: usize = 16;
-/// Those of a version 3 record.
-const FEATURES_V3: usize = 18;
-/// Those of a version 4 record.
-const FEATURES_V4: usize = 22;
+const VERSION: u8 = 6;
 /// Magic, version, lessons, bias, weights, CRC-32.
-const fn encoded_len(weights: usize) -> usize {
-    MAGIC.len() + 1 + 4 + 4 + 4 * weights + 4
-}
-pub const ENCODED_LEN: usize = encoded_len(FEATURES);
-const ENCODED_LEN_V1: usize = encoded_len(FEATURES_V1);
-const ENCODED_LEN_V2: usize = encoded_len(FEATURES_V2);
-const ENCODED_LEN_V3: usize = encoded_len(FEATURES_V3);
-const ENCODED_LEN_V4: usize = encoded_len(FEATURES_V4);
+pub const ENCODED_LEN: usize = MAGIC.len() + 1 + 4 + 4 + 4 * FEATURES + 4;
 
 /// Why stored learning was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +246,7 @@ pub enum DecodeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::intent_blind::{DEVELOPMENT, DEVELOPMENT_14, ROUND_17, ROUND_18, ROUND_18_CHOICE};
     use crate::intent_corpus::LABELLED;
 
     fn accuracy(model: &Model) -> f32 {
@@ -286,18 +278,14 @@ mod tests {
         let mut version = bytes.clone();
         version[6] = VERSION + 1;
         assert_eq!(Personal::decode(&version), Err(DecodeError::Version));
-        // Records of versions 1 to 4 keep what they learnt; their version on today's length is
-        // rejected.
-        for (old_version, weights) in [(1, FEATURES_V1), (2, FEATURES_V2), (3, FEATURES_V3), (4, FEATURES_V4)] {
-            let mut old = bytes[..encoded_len(weights) - 4].to_vec();
+        // Records of versions 1 to 5 start afresh, whatever their length (they had 10 to 24 weights).
+        for (old_version, weights) in [(1, 10), (2, 16), (3, 18), (4, 22), (5, FEATURES)] {
+            let mut old = bytes[..MAGIC.len() + 9 + 4 * weights].to_vec();
             old[6] = old_version;
             old.extend_from_slice(&crate::storage::crc32(&old).to_le_bytes());
-            let mut kept = p.clone();
-            kept.weights[weights..].fill(0.0);
-            assert_eq!(Personal::decode(&old), Ok(kept));
+            assert_eq!(Personal::decode(&old), Err(DecodeError::Version));
         }
-        version[6] = 1;
-        assert_eq!(Personal::decode(&version), Err(DecodeError::Length));
+        assert_eq!(Personal::decode(b""), Err(DecodeError::Length));
         let mut flipped = bytes.clone();
         flipped[20] ^= 0x40;
         assert_eq!(Personal::decode(&flipped), Err(DecodeError::Checksum));
@@ -358,6 +346,25 @@ mod tests {
     }
 
     #[test]
+    fn a_guess_does_not_confirm_itself() {
+        // Messages that can be read either way, sent the way the line happened to stand. Nobody
+        // touched the direction, so they say nothing of what the person wants ...
+        let open = ["movie night فيلم", "old photos الجامعة", "best friend تمام"];
+        // ... of a message like this one above all.
+        let other = "my new phone خربان من امبارح";
+        let read = |p: &Personal, text: &str| paragraph_intent_with(&p.model(), text, 0.3).p_rtl;
+        let (mut p, fresh) = (Personal::new(), Personal::new());
+        for _ in 0..100 {
+            for text in open {
+                p.learn_sent(text, 0.3, false);
+            }
+        }
+        for text in open.into_iter().chain([other]) {
+            assert!((read(&p, text) - read(&fresh, text)).abs() < 0.01, "{text}: {} was {}", read(&p, text), read(&fresh, text));
+        }
+    }
+
+    #[test]
     fn sent_paragraphs_teach_their_typing_states() {
         // Disagreements between a typing state the model decides (one with words of both
         // directions) and the direction its paragraph was sent with.
@@ -369,33 +376,58 @@ mod tests {
             ("مرحبا everyone the meeting moved to Monday", false),
             ("حبيبي the car is outside", false),
         ];
-        let flips = |m: &Model| -> usize {
+        // How far the states shown the other way are on the wrong side, all together.
+        let wrong = |m: &Model| -> f32 {
             sent.iter()
-                .map(|(text, rtl)| {
+                .flat_map(|(text, rtl)| {
                     let words: Vec<&str> = text.split(' ').collect();
                     (2..=words.len())
                         .map(|n| words[..n].join(" "))
                         .filter(|state| mixed_features(state, 0.0).is_some())
-                        .filter(|state| paragraph_intent_with(m, state, 0.0).rtl != *rtl)
-                        .count()
+                        .map(|state| paragraph_intent_with(m, &state, 0.0).p_rtl)
+                        .map(|p| if *rtl { 0.5 - p } else { p - 0.5 })
+                        .collect::<Vec<_>>()
                 })
+                .map(|p| p.max(0.0))
                 .sum()
         };
         let mut p = Personal::new();
-        let before = flips(&p.model());
-        let mut history = Vec::new();
+        let mut history = vec![wrong(&p.model())];
         for _ in 0..4 {
-            for _ in 0..5 {
+            for _ in 0..20 {
                 for (text, rtl) in sent {
                     p.learn_sent(text, 0.0, *rtl);
                 }
             }
-            history.push(flips(&p.model()));
+            history.push(wrong(&p.model()));
         }
-        // Each sent message is weak evidence: it takes a few weeks of such messages, not one.
-        println!("typing states shown in the other direction: {before} before; after 25, 50, 75, 100 sent: {history:?}");
-        assert!(history.windows(2).all(|w| w[1] <= w[0]));
-        assert_eq!(history.last(), Some(&0));
+        // Each sent message is weak evidence: it takes hundreds of such messages, not one. (Until
+        // round 21 a hundred were enough, and as many ordinary ones spoiled the model.)
+        println!("typing states on the wrong side after 0, 100, 200, 300, 400 sent: {history:.3?}");
+        assert!(history[0] > 0.0 && history.windows(2).all(|w| w[1] < w[0]), "{history:?}");
+        assert!(history[4] < 0.5 * history[0], "{history:?}");
         assert!(accuracy(&p.model()) >= 0.95);
+    }
+
+    #[test]
+    fn a_long_history_does_no_harm() {
+        // Someone who sends two thousand messages and never touches the direction: the model reads
+        // other messages as well as the shared one does.
+        let all = [DEVELOPMENT, DEVELOPMENT_14, ROUND_17, ROUND_18, ROUND_18_CHOICE].concat();
+        let right = |m: &Model, set: &[&(&str, bool)]| {
+            set.iter().filter(|(text, rtl)| paragraph_intent_with(m, text, 0.0).rtl == *rtl).count()
+        };
+        // They send every other message, the rest are read.
+        let sent: Vec<_> = all.iter().step_by(2).collect();
+        let others: Vec<_> = all.iter().skip(1).step_by(2).collect();
+        let fresh = right(&MODEL, &others);
+        let mut p = Personal::new();
+        for (text, _) in sent.iter().cycle().take(2000) {
+            let shown = paragraph_intent_with(&p.model(), text, 0.0).rtl;
+            p.learn_sent(text, 0.0, shown);
+        }
+        let after = right(&p.model(), &others);
+        println!("other messages read right, of {}: {fresh} before, {after} after 2000 sent", others.len());
+        assert!(after >= fresh, "{after} of {fresh}");
     }
 }

@@ -346,7 +346,7 @@ const READER_WEIGHTS: [f32; 2] = [2.0 * crate::bidi_intent::READER_SURE, 0.9 * c
 /// How much the conversation counts, at most ([`crate::bidi_intent::prior_of_messages`]). It cannot
 /// be learnt here: the training messages stand alone. More of it (0.7 in round 20) reads more right
 /// in a chat of the message's own language and more wrong in one of the other; with this much the
-/// other chat costs no more than in round 19 (`docs/ui/bidi-intent.md`, section 1, round 21).
+/// other chat costs about what it did in round 19 (`docs/ui/bidi-intent.md`, section 1, round 21).
 const CHAT_WEIGHT: f32 = 0.45;
 
 /// A training message: its evidence, its direction (1 for right to left) and its weight.
