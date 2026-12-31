@@ -715,7 +715,7 @@ The mobile renderer passes the surface configuration required by the locked vers
 - **Ran (Windows, release; passed/failed/ignored):** the whole of `hp-node` 794/0/7 (one test was added after it); clippy on `hp-node`, `hp-identity`, `hp-net`, `hp-netsim`. Each of seven rules was taken out in turn, and each was caught. *Not run:* `hp-netsim`, `crash-points`, debug, Linux.
 - **A test that swaps the engine's channel (`eng.me`)** must give it a new queue too (`live.stamps = Arc::default()`): the worker lives as long as something waits, and answers on the channel it began with.
 - **What a contact can cause stands below the user** (orch, 2026-12-31): more than one link value to an account in 60 s, texts that go again by rule B, receipts to an inviter who leaves the join open. Tests: `a_contact_that_opens_links_without_end_…`, `texts_that_a_contact_has_sent_again_…`, `receipts_to_an_inviter_…`. A contact can cause no gap request and no invite bundle.
-- **Open:** rule B itself has no bound against a contact who replaces a device again and again: up to 500 texts go to each new one (M5a §4.5).
+- **Rule B goes once an hour for each contact** (a commit of its own; `engine/rule_b.rs`, M5a §4.5): a contact who put a new device in the place of the last one again and again had up to 500 unacknowledged texts stamped for each. What is due within the hour waits in the store and goes once, to the devices listed then.
 - *Confirmed by orch:* a newcomer's link value stands with the newcomer's other papers, not with the user's; the backup stands behind the notices; a notice goes along with a message to the same contact.
 
 **A simulated slow device mints one stamp at a time (orch's implementor, 2026-12-31, for `orch/train-6`; tests only).** M4 §15.16.

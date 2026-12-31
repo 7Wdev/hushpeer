@@ -54,6 +54,7 @@ mod pairing;
 mod push;
 mod reopened;
 mod restoring;
+mod rule_b;
 mod serving;
 
 /// Node configuration.
@@ -716,6 +717,7 @@ struct Live {
     /// stamps wait over that gap too (`build_pending` lets them go).
     request_first: Vec<Hold<Stamp>>,
     revoked: Revoked,
+    rule_b: rule_b::RuleB,
     /// See `first_binding`.
     bindings_ms: BTreeMap<[u8; 32], u64>,
     /// Link bindings received this iteration.
@@ -1525,6 +1527,7 @@ impl Engine {
         let read_receipts = setting_bool(&store, "read_receipts", true);
         let link_previews = setting_bool(&store, "link_previews", true);
         let relay_hint = load_relay_hint(&store);
+        let rule_b = rule_b::RuleB::load(&store);
         let repair = crate::repair::Repair::new(&store, now);
         // M5a §3.4: a leave under way goes on where the stop left it
         let leave = leave::leaving(&store, &account).map_err(|e| format!("manifest: {e:?}"))?.then(|| Leave::new(None, !manifest_waits(&store, &account.account_id)));
@@ -1610,6 +1613,7 @@ impl Engine {
             stamps: Arc::default(),
             revoked: Revoked::default(),
             bindings_ms: BTreeMap::new(),
+            rule_b,
             request_first: Vec::new(),
             bindings_in: Vec::new(),
             contact_bound: Vec::new(),
@@ -6696,6 +6700,7 @@ impl Live {
         }
         self.send_gaps(now, rng);
         self.identity_step(now, rng);
+        self.devices_replaced_step(now, rng);
         let own = self.account.account_id;
         for (o, evs) in crate::forward::send_ready(self.store.conn(), &mut self.dev, &self.fwd_sent, now, rng) {
             match evs {
@@ -7123,8 +7128,7 @@ impl Live {
             // devices it keeps; on a new device, a forward may still name the dropped ones
             let own_device = self.account.device.device_id;
             let _ = crate::forward::dropped(&mut self.store, account, removed);
-            let remaining: Vec<[u8; 16]> = known_from_manifest(&self.store, account).iter().map(|k| k.device_id).collect();
-            let _ = crate::forward::queue_resends(&mut self.store, &own, &own_device, account, &conv_of(account), &remaining, now);
+            self.devices_replaced(account, now);
             let added = crate::forward::own_added_ms(&self.store, &own, &own_device);
             let _ = crate::forward::note_dropped(&mut self.store, added, account, removed, now);
             self.dev.link_devices = crate::forward::link_devices(self.store.conn(), now);
@@ -21304,6 +21308,71 @@ mod identity_receipt_tests {
         x.writes_to_dee();
         next.waits(&x);
         assert_eq!([next.whose(&x), next.whose(&x)], [DEE, p]);
+        x.end();
+    }
+
+    /// A contact puts a new device in the place of the last one three times within an hour. The first one gets at
+    /// once what the user wrote and nobody acknowledged. The third one gets it when the hour is over, and the
+    /// second never. A restart in between changes nothing.
+    #[test]
+    fn a_contact_that_replaces_its_device_again_and_again_gets_the_texts_once_an_hour() {
+        use hp_identity::keys::DeviceKeys;
+        use hp_wire::DeviceEntry;
+        let mut x = Pair::new("rule-b-hour", 116);
+        x.expired();
+        let dir = std::env::temp_dir().join(format!("hp-node-rule-b-hour-d-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut vault = InMemoryVault::new(&mut x.rng);
+        let (store_d, d) = Account::create(&dir, &mut vault, &mut NoAuth, &mut x.rng, T0, "D").unwrap();
+        let keys = d.aik(&store_d, &mut vault, &mut NoAuth).unwrap();
+        let (m, bytes) = account::load_manifest(&store_d, &d.account_id).unwrap().unwrap();
+        let id = d.account_id;
+        account::add_contact(&mut x.eng.live.as_mut().unwrap().store, &id, "Dee", &account::own_aks(&store_d, &d).unwrap(), T, &mut x.rng).unwrap();
+        account::accept_manifest(&mut x.eng.live.as_mut().unwrap().store, &bytes, Some(&id), T).unwrap();
+        x.eng.refresh_contacts();
+        for n in 0..3 {
+            x.eng.live.as_mut().unwrap().send_obj(&id, ctype::TEXT, format!("text {n}").into_bytes(), T, &mut x.rng).unwrap();
+        }
+        x.eng.commit_and_release();
+        // there is no session with any of them, so what is due waits, by device
+        let waits = |x: &Pair| -> Vec<([u8; 16], i64)> {
+            let mut st = x.live().store.conn().prepare("SELECT to_device, count(*) FROM forward_out WHERE to_account = ?1 GROUP BY 1").unwrap();
+            st.query_map([&id[..]], |r| Ok((r.get::<_, Vec<u8>>(0)?.try_into().unwrap(), r.get(1)?))).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(waits(&x), [(d.device.device_id, 3)], "control");
+        let mut version = m.version;
+        let mut replaced = |x: &mut Pair, now: u64| -> [u8; 16] {
+            let new = DeviceKeys::generate(&mut x.rng, &[]);
+            let e = DeviceEntry { device_id: new.device_id, dsk_pub: Box::new(*new.dsk.verifying_key().as_bytes()), dik_pub: Box::new(*new.dik.public_key().as_bytes()), added_at: now / 1000 };
+            let next = hp_identity::manifest::build_manifest(&keys.aik, vec![e], vec![], version, now / 1000, &mut x.rng).unwrap();
+            version = hp_wire::Manifest::decode(&next).unwrap().version;
+            let live = x.eng.live.as_mut().unwrap();
+            let had: Vec<[u8; 16]> = account::load_manifest(&live.store, &id).unwrap().unwrap().0.devices.iter().map(|d| d.device_id).collect();
+            account::accept_manifest(&mut live.store, &next, Some(&id), now).unwrap();
+            live.contact_devices_gone(&id, &had, Vec::new(), now, &mut x.rng);
+            live.devices_replaced_step(now, &mut x.rng);
+            new.device_id
+        };
+        const MIN: u64 = 60_000;
+        let first = replaced(&mut x, T + MIN);
+        assert_eq!(waits(&x), [(first, 3)], "at once");
+        replaced(&mut x, T + 2 * MIN);
+        let third = replaced(&mut x, T + 3 * MIN);
+        assert!(waits(&x).is_empty(), "the hour isn't over");
+        let live = x.eng.live.as_mut().unwrap();
+        live.rule_b = super::rule_b::RuleB::load(&live.store);
+        live.devices_replaced_step(T + MIN + HOUR - 1, &mut x.rng);
+        assert!(waits(&x).is_empty());
+        x.eng.live.as_mut().unwrap().devices_replaced_step(T + MIN + HOUR, &mut x.rng);
+        assert_eq!(waits(&x), [(third, 3)], "one round, to the device that is left");
+        // nothing more comes of it, and an hour later a replacement goes at once again
+        x.live().store.conn().execute("DELETE FROM forward_out", []).unwrap();
+        x.eng.live.as_mut().unwrap().devices_replaced_step(T + MIN + 2 * HOUR, &mut x.rng);
+        assert!(waits(&x).is_empty());
+        let fourth = replaced(&mut x, T + 2 * MIN + 2 * HOUR);
+        assert_eq!(waits(&x), [(fourth, 3)]);
+        drop((store_d, vault));
+        let _ = std::fs::remove_dir_all(&dir);
         x.end();
     }
 
