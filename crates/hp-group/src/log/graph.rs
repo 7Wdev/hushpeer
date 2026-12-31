@@ -57,8 +57,10 @@ pub struct Log {
     pub(super) about: Vec<Vec<usize>>,
     /// The `Devices` that revoke a device.
     pub(super) revokes: BTreeMap<(usize, DeviceId), Vec<usize>>,
+    /// The `Devices` of each account, ascending.
+    pub(super) devices: Vec<Vec<usize>>,
     heads: BTreeSet<OpHash>,
-    /// The first `Accept` of each reign, as another device handed them on.
+    /// The first `Accept` of each reign, as another device handed them on, and then the `Devices`.
     handed: Vec<OpHash>,
     waiting: Vec<Waiting>,
 }
@@ -78,6 +80,7 @@ impl Log {
             account_numbers: BTreeMap::new(),
             about: Vec::new(),
             revokes: BTreeMap::new(),
+            devices: Vec::new(),
             heads: BTreeSet::new(),
             handed: Vec::new(),
             waiting: Vec::new(),
@@ -125,17 +128,23 @@ impl Log {
         all.filter(|p| !self.numbers.contains_key(*p) && !here.contains(p)).copied().collect()
     }
 
-    /// Which `Accept` came first in each reign, as another device tells it: an own device, or
-    /// whoever sent the state to somebody who comes to the group. They count as having come before
-    /// all others, in this order.
-    pub fn take_over(&mut self, first_accepts: Vec<OpHash>) {
+    /// Which `Accept` came first in each reign, and the order in which the `Devices` came, as
+    /// another device tells it: an own device, or whoever sent the state to somebody who comes to
+    /// the group. These count as having come before all others of their kind, in this order.
+    pub fn take_over(&mut self, first_accepts: Vec<OpHash>, devices: Vec<OpHash>) {
         self.handed = first_accepts;
+        self.handed.extend(devices);
+    }
+
+    /// The `Devices` in the order in which they came, for [`Log::take_over`] on another device.
+    pub fn devices_in_order(&self) -> Vec<OpHash> {
+        self.came(|b| matches!(b, Body::Devices { .. })).into_iter().map(|n| self.nodes[n].op.hash).collect()
     }
 
     /// Takes an operation whose signature holds. `bytes` is its length on the wire.
     ///
-    /// An `Accept` counts as having come when it joins, also if nobody knew its key then
-    /// (8205223848 on issue #1), so a log is always given everything that comes.
+    /// An `Accept` or a `Devices` counts as having come when it joins, also if nobody knew its key
+    /// then (8205223848 on issue #1), so a log is always given everything that comes.
     pub fn insert(&mut self, op: Op, bytes: usize) -> Result<Inserted, Refused> {
         if self.numbers.contains_key(&op.hash) || self.waiting.iter().any(|w| w.op.hash == op.hash) {
             return Ok(Inserted::Known);
@@ -198,20 +207,21 @@ impl Log {
         self.heads.insert(op.hash);
         self.numbers.insert(op.hash, n);
         let author = self.account(op.account);
-        for i in 0..op.body.targets().len() {
-            let x = self.account(op.body.targets()[i]);
+        for t in op.body.targets() {
+            let x = self.account(*t);
             if self.about[x].last() != Some(&n) {
                 self.about[x].push(n);
             }
         }
         match &op.body {
             Body::Leave { .. } => self.about[author].push(n),
-            Body::Devices { revoked } => {
+            Body::Devices { revoked, .. } => {
+                self.devices[author].push(n);
                 for d in revoked {
                     self.revokes.entry((author, *d)).or_default().push(n);
                 }
             }
-            Body::TransferOwner { to } => {
+            Body::TransferOwner { to, .. } => {
                 self.account(*to);
             }
             _ => {}
@@ -225,6 +235,7 @@ impl Log {
         }
         self.accounts.push(id);
         self.about.push(Vec::new());
+        self.devices.push(Vec::new());
         self.account_numbers.insert(id, self.accounts.len() - 1);
         self.accounts.len() - 1
     }
@@ -242,14 +253,10 @@ impl Log {
         a != b && !self.sees(a, b) && !self.sees(b, a)
     }
 
-    /// The `Accept`s in the order in which they came, those that were handed on first.
-    pub(super) fn accepts(&self) -> Vec<usize> {
-        let mut out: Vec<usize> = Vec::new();
-        for n in self.handed.iter().filter_map(|h| self.number(h)).chain(0..self.nodes.len()) {
-            if matches!(self.nodes[n].op.body, Body::Accept { .. }) && !out.contains(&n) {
-                out.push(n);
-            }
-        }
-        out
+    /// The operations of one kind in the order in which they came, those that were handed on first.
+    pub(super) fn came(&self, kind: impl Fn(&Body) -> bool) -> Vec<usize> {
+        let mut taken = vec![false; self.nodes.len()];
+        let handed = self.handed.iter().filter_map(|h| self.number(h));
+        handed.chain(0..self.nodes.len()).filter(|&n| kind(&self.nodes[n].op.body) && !core::mem::replace(&mut taken[n], true)).collect()
     }
 }
