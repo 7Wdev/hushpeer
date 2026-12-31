@@ -5,47 +5,47 @@
 //! kinds of lesson:
 //!
 //! - **Corrections.** The person set the direction of what they were writing by hand (the
-//!   composer's direction shortcut). The corrected paragraph is learnt until the model agrees
-//!   with it, and its typing states (each prefix ending at a word) a little.
-//! - **Sent paragraphs.** Every typing state of a sent paragraph should have shown the direction
-//!   the whole paragraph got, so the composer does not show one direction while a sentence is
-//!   typed and another once it is finished. Each state that the composer showed the other way
-//!   ([`settled_direction`]) is learnt a little; states it showed right teach nothing, so
-//!   ordinary use does not move the model.
+//!   composer's direction shortcut or button).
+//! - **Sent paragraphs.** Every typing state of a sent paragraph (each prefix ending at a word)
+//!   should have shown the direction the whole paragraph got, so the composer does not show one
+//!   direction while a sentence is typed and another once it is finished. Each state that the
+//!   composer showed the other way ([`settled_direction`]) is learnt a little; states it showed right
+//!   teach nothing, so ordinary use does not move the model.
 //!
-//! What is learnt is a number for the bias and one for every feature but the reader's, added to the shared model's bias and weights, each
-//! bounded by [`MAX_ADJUSTMENT`] (and all together by [`MAX_TOTAL_ADJUSTMENT`]) and pulled back
-//! towards zero with every lesson, so no run of lessons can take the model far from the shared one. No words, text or counts of words are kept.
+//! A lesson moves the model as far as one such observation justifies and no further
+//! ([`Personal::lesson`]), so one message that is an exception does not spoil the others; a habit is
+//! learnt because its lessons agree.
+//!
+//! What is learnt is a number for the bias and one for every feature but the reader's, added to the
+//! shared model's bias and weights, each bounded by [`MAX_ADJUSTMENT`] (and all together by
+//! [`MAX_TOTAL_ADJUSTMENT`]) and pulled back towards zero with every lesson, so no run of lessons can
+//! take the model far from the shared one. No words, text or counts of words are kept.
 //!
 //! Where the personal model and the shared one disagree on a paragraph being sent, the composer
 //! starts that paragraph with a direction mark (`bidi_intent::direction_mark`), so the receiver
 //! sees the direction the sender saw.
 
-use crate::bidi_intent::{FEATURES, Features, MODEL, Model, mixed_features, paragraph_intent_with, settled_direction};
+use crate::bidi_intent::{
+    FEATURES, Features, MODEL, Model, WRITING, mixed_evidence, mixed_features, paragraph_intent_with, settled_direction,
+};
 
 /// The largest adjustment of the bias or of any weight.
 pub const MAX_ADJUSTMENT: f32 = 1.5;
 /// The largest adjustment as a whole (the length of the vector of all of them), so that many
 /// small ones cannot add up to a different model.
 const MAX_TOTAL_ADJUSTMENT: f32 = 2.0;
-/// Learning rate and step limit of a correction: it is repeated until the model gives the
-/// corrected direction at least [`CORRECTION_MARGIN`].
-const CORRECTION_RATE: f32 = 0.4;
-const CORRECTION_STEPS: usize = 25;
-const CORRECTION_MARGIN: f32 = 0.6;
-/// Learning rate of each typing state of a corrected or of a sent paragraph. A person sends
-/// thousands of messages: at 0.08, until round 21, a model that had seen 2 000 of them read worse
-/// than the shared one, most of all for those who open in English and go on in Arabic
-/// (`docs/ui/bidi-intent.md`, section 2).
-const CORRECTION_STATE_RATE: f32 = 0.1;
-const SENT_STATE_RATE: f32 = 0.0025;
-/// How sure the model must stay of a sent paragraph's direction after learning its states, if it
-/// was that sure before.
-const FINISHED_MARGIN: f32 = 0.6;
-/// Pull of the adjustments towards zero (the shared model) with every step.
+/// How far the person's own bias and weights may be from the shared ones before any lesson: the
+/// standard deviation of what shows a habit, and the share of that variance for all else
+/// ([`Personal::lesson`]). Chosen on real messages, for people who write in all kinds of ways to lose
+/// nothing by correcting the odd one (`docs/ui/bidi-intent.md`, section 2, round 22).
+const HABIT_SPREAD: f32 = 0.4;
+const NO_HABIT: f32 = 0.1;
+/// What a typing state of a sent paragraph says, beside a correction by hand (1). A person sends
+/// thousands of messages: 30 times as much, until round 21, spoiled the model of those who open in
+/// English and go on in Arabic most of all (`docs/ui/bidi-intent.md`, section 2).
+const SENT_STATE: f32 = 0.015;
+/// Pull of the adjustments towards zero (the shared model) with every lesson.
 const DECAY: f32 = 0.002;
-/// How freely what is not a habit moves, beside what is (`step`).
-const NO_HABIT: f32 = 0.35;
 /// At most this many typing states are learnt from one paragraph.
 const MAX_STATES: usize = 40;
 
@@ -79,92 +79,79 @@ impl Personal {
     }
 
     /// The person set `paragraph`'s direction to `rtl` by hand. `prior` is the prior the
-    /// paragraph was resolved with (`bidi_intent::message_prior`).
+    /// paragraph was resolved with (`bidi_intent::message_prior`). Both readings the composer goes by
+    /// learn from it: that of the finished message and that of the unfinished one.
     pub fn learn_correction(&mut self, paragraph: &str, prior: f32, rtl: bool) {
-        if let Some(f) = mixed_features(paragraph, prior) {
-            for _ in 0..CORRECTION_STEPS {
-                let p = self.model().probability_rtl(&f);
-                if (if rtl { p } else { 1.0 - p }) >= CORRECTION_MARGIN {
-                    break;
-                }
-                self.step(&f, rtl, CORRECTION_RATE);
-            }
+        if let Some(evidence) = mixed_evidence(paragraph, prior) {
+            self.lesson(&evidence.features, &MODEL, rtl, 1.0);
+            self.lesson(&evidence.so_far, &WRITING, rtl, 1.0);
         }
-        self.learn_states(paragraph, prior, rtl, CORRECTION_STATE_RATE, true);
         self.lessons = self.lessons.saturating_add(1);
     }
 
-    /// `paragraph` was sent showing direction `rtl`. Only its typing states are learnt: the
-    /// whole paragraph got `rtl` from this model, and learning it would only confirm it. But a
-    /// lesson about half a sentence must not cost the finished one: where it did, the whole
-    /// paragraph is learnt until it reads as it did before. (Until round 21 it was learnt whenever
-    /// the model was unsure of it, so every message that can be read either way pushed the model
-    /// further to the side it had guessed.)
+    /// `paragraph` was sent showing direction `rtl`, and the person never touched it. The whole
+    /// paragraph got `rtl` from this model, so learning it would only confirm it; its typing states
+    /// that end at a word and were shown the other way are learnt.
     pub fn learn_sent(&mut self, paragraph: &str, prior: f32, rtl: bool) {
-        let finished = mixed_features(paragraph, prior);
-        let sure = |model: Model, f: &Features| {
-            let p = model.probability_rtl(f);
-            if rtl { p } else { 1.0 - p }
-        };
-        let enough = finished.as_ref().map_or(0.0, |f| sure(self.model(), f).min(FINISHED_MARGIN));
-        self.learn_states(paragraph, prior, rtl, SENT_STATE_RATE, false);
-        if let Some(f) = finished {
-            for _ in 0..CORRECTION_STEPS {
-                if sure(self.model(), &f) >= enough {
-                    break;
-                }
-                self.step(&f, rtl, SENT_STATE_RATE);
-            }
-        }
-        self.lessons = self.lessons.saturating_add(1);
-    }
-
-    /// Learns `rtl` for the typing states of `paragraph` that end at a word: with `whole` (a
-    /// correction) all of them and the whole paragraph, else those shown the other way.
-    fn learn_states(&mut self, paragraph: &str, prior: f32, rtl: bool, rate: f32, whole: bool) {
-        let ends = paragraph
-            .char_indices()
-            .filter(|&(i, c)| c == ' ' && i > 0)
-            .map(|(i, _)| i)
-            .chain(whole.then_some(paragraph.len()));
+        let ends = paragraph.char_indices().filter(|&(i, c)| c == ' ' && i > 0).map(|(i, _)| i);
         let mut shown = None;
-        for end in ends.take(MAX_STATES) {
-            let Some(state) = paragraph.get(..end) else { continue };
+        for state in ends.take(MAX_STATES).filter_map(|end| paragraph.get(..end)) {
             let model = self.model();
             let read = |text: &str| paragraph_intent_with(&model, text, prior);
             shown = Some(settled_direction(shown, state, &read(state), read));
-            if (whole || shown != Some(rtl))
+            if shown != Some(rtl)
                 && let Some(f) = mixed_features(state, prior)
             {
-                self.step(&f, rtl, rate);
+                self.lesson(&f, &MODEL, rtl, SENT_STATE);
             }
         }
+        self.lessons = self.lessons.saturating_add(1);
     }
 
-    /// One step of logistic regression towards `rtl`, with the pull towards the shared model.
-    fn step(&mut self, f: &Features, rtl: bool, rate: f32) {
-        let error = self.model().probability_rtl(f) - if rtl { 1.0 } else { 0.0 };
-        let keep = 1.0 - DECAY;
-        self.bias = (self.bias * keep - rate * error).clamp(-MAX_ADJUSTMENT, MAX_ADJUSTMENT);
+    /// Learns that a text with the features `f`, read by the shared model `by` with this person's
+    /// adjustment, is written in direction `rtl`; `says` is how much that counts.
+    ///
+    /// The step is the one Bayes' rule asks for (its most probable value): what the person wants is
+    /// taken to lie around the present adjustment with the spread [`HABIT_SPREAD`], and one
+    /// observation `y` moves it by `g` times each feature's variance and value, where
+    /// `g = says * (y - p(after the step))`. So a surprising lesson moves the model by a bounded amount
+    /// and one that says what the model already knew hardly at all. Until round 22 a correction was
+    /// repeated until the model agreed with it, whatever that cost other messages.
+    fn lesson(&mut self, f: &Features, by: &Model, rtl: bool, says: f32) {
         // A person teaches habits ("after an English opener I go on in Arabic"): they show in how
         // a message begins and ends and in the chat it is written in. What its words say of its
         // grammar moves less, and how they are read not at all.
-        let grammar = Features {
-            first: 0.0,
-            last: 0.0,
-            prior: 0.0,
-            rtl_opening: 0.0,
-            ltr_opening: 0.0,
-            rtl_first_of_quiet: 0.0,
-            ltr_first_of_quiet: 0.0,
-            quiet_prior: 0.0,
-            reader: 0.0,
-            ..*f
-        };
-        let all = Features { reader: 0.0, ..*f };
-        for ((w, x), grammar) in self.weights.iter_mut().zip(all.as_array()).zip(grammar.as_array()) {
-            let x = x - (1.0 - NO_HABIT) * grammar;
-            *w = (*w * keep - rate * error * x).clamp(-MAX_ADJUSTMENT, MAX_ADJUSTMENT);
+        let habits = Features {
+            first: 1.0,
+            last: 1.0,
+            prior: 1.0,
+            rtl_opening: 1.0,
+            ltr_opening: 1.0,
+            rtl_first_of_quiet: 1.0,
+            ltr_first_of_quiet: 1.0,
+            quiet_prior: 1.0,
+            ..Features::default()
+        }
+        .as_array();
+        let x = Features { reader: 0.0, ..*f }.as_array();
+        let variance = |habit: f32| HABIT_SPREAD * HABIT_SPREAD * if habit > 0.0 { 1.0 } else { NO_HABIT };
+        let own: f32 = self.weights.iter().zip(x).map(|(w, x)| w * x).sum();
+        let shared: f32 = by.weights.iter().zip(f.as_array()).map(|(w, x)| w * x).sum();
+        let before = by.bias + self.bias + shared + own;
+        let spread = variance(1.0) + x.iter().zip(habits).map(|(x, habit)| variance(habit) * x * x).sum::<f32>();
+        // `g` lies between 0 and what the lesson would ask for if the step changed nothing; the
+        // difference falls steadily, so halving finds it.
+        let asked = |g: f32| says * (f32::from(u8::from(rtl)) - 1.0 / (1.0 + (-(before + g * spread)).exp()));
+        let (mut low, mut high) = (asked(0.0).min(0.0), asked(0.0).max(0.0));
+        for _ in 0..24 {
+            let g = 0.5 * (low + high);
+            if asked(g) > g { low = g } else { high = g }
+        }
+        let g = 0.5 * (low + high);
+        let keep = 1.0 - DECAY;
+        self.bias = (self.bias * keep + g * variance(1.0)).clamp(-MAX_ADJUSTMENT, MAX_ADJUSTMENT);
+        for ((w, x), habit) in self.weights.iter_mut().zip(x).zip(habits) {
+            *w = (*w * keep + g * variance(habit) * x).clamp(-MAX_ADJUSTMENT, MAX_ADJUSTMENT);
         }
         let total = self.weights.iter().chain([&self.bias]).map(|w| w * w).sum::<f32>().sqrt();
         if total > MAX_TOTAL_ADJUSTMENT {

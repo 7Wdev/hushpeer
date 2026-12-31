@@ -1264,15 +1264,84 @@ pub fn settled_direction(
     if finished < turn.0 || so_far < turn.1 {
         return shown;
     }
-    let before = text.trim_end_matches(|c: char| c.is_alphanumeric() || is_combining_mark(c));
-    let letters = text[before.len()..].chars().filter(|&c| c.is_alphanumeric() && !is_combining_mark(c)).count();
-    let begun = (1..LETTERS_OF_A_WORD).contains(&letters) && finished.min(so_far) < SURE_IN_A_WORD;
+    let (before, begun) = without_begun_word(text);
+    let begun = begun && finished.min(so_far) < SURE_IN_A_WORD;
     let leaned = || {
         let intent = read(before);
         let (finished, so_far) = other(&intent);
         intent.source == DirectionSource::Model && finished.min(so_far) > 0.5
     };
     if !begun || leaned() { !shown } else { shown }
+}
+
+/// `text` without the word it ends in, and whether that word has too few letters to be one yet
+/// ([`LETTERS_OF_A_WORD`]).
+fn without_begun_word(text: &str) -> (&str, bool) {
+    let before = text.trim_end_matches(|c: char| c.is_alphanumeric() || is_combining_mark(c));
+    let letters = text[before.len()..].chars().filter(|&c| c.is_alphanumeric() && !is_combining_mark(c)).count();
+    (before, (1..LETTERS_OF_A_WORD).contains(&letters))
+}
+
+/// The lines of both directions the person sent in a conversation. Those that can be read either way,
+/// and those they turned by hand, were sent with a direction mark, and are shown so when they are written
+/// again. (The model learns a habit from many lessons, not a line from one; [`crate::bidi_learn`].)
+/// Made from the conversation's own messages and kept in memory only.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SentLines {
+    /// Newest first, as [`SentLines::plain`] gives them, with the direction of their mark. One without
+    /// a mark is read the same in every chat; it is kept because it may have been turned back.
+    lines: Vec<(String, Option<bool>)>,
+}
+
+impl SentLines {
+    /// So many are kept.
+    const MOST: usize = 64;
+
+    /// Remembers the lines of a message the person sent. The newest message comes first.
+    pub fn remember(&mut self, message: &str) {
+        for line in message.split('\n') {
+            if self.lines.len() < Self::MOST && has_both_directions(line) {
+                self.lines.push((Self::plain(line), explicit_direction(line)));
+            }
+        }
+    }
+
+    /// The direction the newest line that is, or begins with, what is written was marked with; `None` until
+    /// that has letters of both directions, more than the first one or two of a word.
+    pub fn direction(&self, written: &str) -> Option<bool> {
+        if self.lines.is_empty() || !has_both_directions(written) {
+            return None;
+        }
+        let (before, begun) = without_begun_word(written);
+        let begun = begun && !has_both_directions(before);
+        let written = Self::plain(written);
+        let known = |line: &str| if begun { line == written } else { line.starts_with(&written) };
+        self.lines.iter().find(|(line, _)| known(line)).and_then(|(_, rtl)| *rtl)
+    }
+
+    /// `line` as it is compared: without marks and isolates, in lower case, one space between words.
+    fn plain(line: &str) -> String {
+        let mut plain = String::with_capacity(line.len());
+        for c in line.chars().filter(|&c| !is_direction_control(c)).flat_map(char::to_lowercase) {
+            if !c.is_whitespace() {
+                plain.push(c);
+            } else if !plain.is_empty() && !plain.ends_with(' ') {
+                plain.push(' ');
+            }
+        }
+        plain
+    }
+}
+
+/// The invisible characters that only direct text: marks, embeddings, overrides and isolates.
+fn is_direction_control(c: char) -> bool {
+    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// True when `text` has letters of both directions.
+fn has_both_directions(text: &str) -> bool {
+    let has = |rtl: bool| text.chars().any(|c| c.is_alphanumeric() && strong_direction(c) == Some(rtl));
+    !text.is_ascii() && has(true) && has(false)
 }
 
 /// Greetings, vocatives, blessings and thanks: set phrases that open a paragraph in any language
@@ -2597,6 +2666,38 @@ mod tests {
         // One line is the whole message: it is read once, not again with itself for company.
         let text = "صور old pictures";
         assert_eq!(message_intents(text, 0.0), vec![paragraph_intent(text, 0.0)]);
+    }
+
+    #[test]
+    fn a_line_that_was_sent_before_is_written_the_same_way() {
+        let mut sent = SentLines::default();
+        // The newest first.
+        sent.remember("\u{200f}movie night فيلم");
+        sent.remember("\u{200e}Movie night فيلم\nplain English\n\u{200e}the \u{2067}ملف\u{2069}  is here\n\u{200f}كلمات فقط");
+        sent.remember("this carries no mark الجامعة");
+        for (written, direction) in [
+            ("movie night", None),            // one direction only: its letters say
+            ("movie night في", None),         // two letters may become anything
+            ("movie night فيل", Some(true)),  // the newest line that begins so
+            ("Movie  night فيلم", Some(true)),
+            ("movie night فيلم ", None),      // it goes on: another line
+            ("movie night فيلم tomorrow", None),
+            ("the ملف", Some(false)),
+            ("the ملف is", Some(false)),
+            ("this carries no mark الجامعة", None),
+        ] {
+            assert_eq!(sent.direction(written), direction, "{written}");
+        }
+        // A line that ends in a short word is known when it is all there.
+        sent = SentLines::default();
+        sent.remember("\u{200f}see you يا");
+        assert_eq!((sent.direction("see you ي"), sent.direction("see you يا")), (None, Some(true)));
+        assert_eq!(SentLines::default().direction("movie night فيلم"), None);
+        // Turned back since: the newest counts, though it needed no mark.
+        sent = SentLines::default();
+        sent.remember("send me the ملف");
+        sent.remember("\u{200f}send me the ملف");
+        assert_eq!(sent.direction("send me the ملف"), None);
     }
 
     #[test]

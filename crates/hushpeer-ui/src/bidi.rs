@@ -18,13 +18,13 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub use hushpeer_core::bidi_intent::{Isolated, display_line, isolate_line, strong_direction};
 pub use hushpeer_core::bidi_caret::Line;
 pub use hushpeer_core::bidi_islands::{Island, PhraseMemory};
 use hushpeer_core::bidi_intent::{
-    ParagraphIntent, direction_mark, explicit_direction, message_intents, message_prior, paragraph_intent,
+    ParagraphIntent, SentLines, direction_mark, explicit_direction, message_intents, message_prior, paragraph_intent,
     paragraph_intent_with, prior_of_messages, reads_two_ways, settled_directions,
 };
 pub use hushpeer_core::bidi_intent::NextLetter;
@@ -54,6 +54,18 @@ static PHRASES_FINGERPRINT: AtomicU64 = AtomicU64::new(0);
 pub fn set_conversation_phrases(memory: PhraseMemory) {
     PHRASES_FINGERPRINT.store(memory.fingerprint(), Ordering::Relaxed);
     *PHRASES.write().unwrap_or_else(|e| e.into_inner()) = Some(memory);
+}
+
+/// The lines the person sent in the conversation on screen, in memory only.
+static SENT_LINES: RwLock<Option<Arc<SentLines>>> = RwLock::new(None);
+
+/// Sets the lines the person sent in the conversation on screen.
+pub fn set_conversation_lines(lines: SentLines) {
+    *SENT_LINES.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(lines));
+}
+
+fn conversation_lines() -> Arc<SentLines> {
+    SENT_LINES.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
 }
 
 /// Runs `f` with the conversation's word pairs.
@@ -196,8 +208,9 @@ fn save_learning(personal: &Personal) {
 }
 
 /// The direction to show each paragraph of `text` in while the person writes it: `forced` when
-/// they set one by hand, else their own model's, held steady against the one each paragraph was
-/// shown in before (`shown`; `hushpeer_core::bidi_intent::settled_direction`).
+/// they set one by hand, else that of the same line sent in this conversation before
+/// ([`SentLines`]), else their own model's, held steady against the one each paragraph was shown in
+/// before (`shown`; `hushpeer_core::bidi_intent::settled_direction`).
 pub fn composer_directions(
     text: &str,
     forced: Option<bool>,
@@ -212,13 +225,14 @@ pub fn composer_directions(
         next: Option<NextLetter>,
         prior: f32,
         personal: Personal,
+        lines: Arc<SentLines>,
         directions: Vec<bool>,
     }
     thread_local! {
         static LAST: std::cell::RefCell<Option<Read>> = const { std::cell::RefCell::new(None) };
     }
     let personal = with_personal(|p| p.clone());
-    let prior = conversation_prior();
+    let (prior, lines) = (conversation_prior(), conversation_lines());
     LAST.with_borrow_mut(|last| {
         if let Some(l) = last
             && l.text == text
@@ -227,10 +241,11 @@ pub fn composer_directions(
             && l.next == next
             && l.prior == prior
             && l.personal == personal
+            && l.lines == lines
         {
             return l.directions.clone();
         }
-        let directions = directions_with(&personal, text, forced, prior, shown, next);
+        let directions = directions_with(&personal, text, forced, prior, &lines, shown, next);
         *last = Some(Read {
             text: text.to_string(),
             forced,
@@ -238,6 +253,7 @@ pub fn composer_directions(
             next,
             prior,
             personal,
+            lines,
             directions: directions.clone(),
         });
         directions
@@ -285,13 +301,21 @@ fn directions_with(
     text: &str,
     forced: Option<bool>,
     prior: f32,
+    lines: &SentLines,
     shown: &[Option<bool>],
     next: Option<NextLetter>,
 ) -> Vec<bool> {
     if let Some(rtl) = forced {
         return text.split('\n').map(|p| explicit_direction(p).unwrap_or(rtl)).collect();
     }
-    settled_directions(&personal.model(), text, prior, shown, next)
+    let mut directions = settled_directions(&personal.model(), text, prior, shown, next);
+    // A line the person sent here before, or its beginning, is shown as it was sent.
+    for (rtl, paragraph) in directions.iter_mut().zip(text.split('\n')) {
+        if let Some(sent) = lines.direction(paragraph).filter(|_| explicit_direction(paragraph).is_none()) {
+            *rtl = sent;
+        }
+    }
+    directions
 }
 
 /// `text` with its `islands` as Unicode isolates, and with those the composer showed only because
@@ -514,7 +538,39 @@ mod tests {
         // (both ways: a receiver who writes Arabic would see the times change places)
         assert_eq!(prepare_with(&mut personal, "12:30 - 14:00", None, 0.0, &[false]), "\u{200E}12:30 - 14:00");
         assert_eq!(prepare_with(&mut personal, "+962 79 555 1234", None, 0.0, &[true]), "+962 79 555 1234");
-        assert_eq!(directions_with(&fresh, "a\nب", Some(false), 0.0, &[], None), vec![false, false]);
+        assert_eq!(directions_with(&fresh, "a\nب", Some(false), 0.0, &SentLines::default(), &[], None), vec![false, false]);
+    }
+
+    #[test]
+    fn a_line_turned_by_hand_stands_so_when_it_is_written_again() {
+        // Typed letter by letter, as the composer shows it.
+        let typed = |personal: &Personal, lines: &SentLines, text: &str| {
+            let mut shown = None;
+            for (i, c) in text.char_indices() {
+                shown = directions_with(personal, &text[..i + c.len_utf8()], None, 0.0, lines, &[shown], None).first().copied();
+            }
+            shown
+        };
+        let mut personal = Personal::new();
+        let (text, other) = ("I will send you the ملف tomorrow", "I will bring you the كتاب tomorrow");
+        assert_eq!(typed(&personal, &SentLines::default(), text), Some(false));
+        // Turned over with the button and sent: one lesson is not enough to read an English sentence
+        // from right to left, and must not be ...
+        let sent = prepare_with(&mut personal, text, Some(true), 0.0, &[true]);
+        assert_eq!(typed(&personal, &SentLines::default(), text), Some(false));
+        // ... but this line is known now, and only this one.
+        let mut lines = SentLines::default();
+        lines.remember(&sent);
+        assert_eq!(typed(&personal, &lines, text), Some(true));
+        assert_eq!(typed(&personal, &lines, other), Some(false));
+        // Turned back with the button, it is sent without a mark, for nothing could turn it; it is
+        // the newest and counts.
+        assert_eq!(directions_with(&personal, text, Some(false), 0.0, &lines, &[Some(true)], None), vec![false]);
+        let back = prepare_with(&mut personal, text, Some(false), 0.0, &[false]);
+        assert_eq!(back, text);
+        let mut lines = SentLines::default();
+        [&back, &sent].map(|line| lines.remember(line));
+        assert_eq!(typed(&personal, &lines, text), Some(false));
     }
 
     /// A message that can be read either way: left to right by itself, right to left in a chat that

@@ -2886,13 +2886,19 @@ impl HushpeerApp {
         // The conversation's word pairs, for phrases that come back with an insertion
         // (`bidi_islands::PhraseMemory`; in memory only).
         let mut phrases = hushpeer_core::bidi_islands::PhraseMemory::new();
+        // And the lines the person sent here, which are written the same way again.
+        let mut lines = hushpeer_core::bidi_intent::SentLines::default();
         for m in conv.messages.iter().rev().take(300) {
             if let Some(text) = crate::bidi::message_text(&self.store, m) {
                 phrases.remember(text);
+                if m.sender_id() == self.store.me {
+                    lines.remember(text);
+                }
             }
         }
         crate::bidi::set_conversation_prior(crate::bidi::prior_of(&self.store, conv));
         crate::bidi::set_conversation_phrases(phrases);
+        crate::bidi::set_conversation_lines(lines);
     }
 }
 
