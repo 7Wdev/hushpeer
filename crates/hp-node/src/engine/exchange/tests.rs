@@ -908,6 +908,8 @@ impl Work {
             l.building_env.clear();
             l.building_direct.clear();
             l.stamping.clear();
+            // a new worker, which answers here
+            l.stamps = Arc::default();
             r
         });
         let mut w = Work(w);

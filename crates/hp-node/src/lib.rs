@@ -20,7 +20,6 @@ mod forward;
 mod gpu_gate;
 mod idpending;
 mod idsent;
-mod late;
 pub mod devlink;
 pub mod linkhistory;
 mod linkresume;
@@ -29,6 +28,7 @@ mod pastanchors;
 pub mod power;
 pub mod preview;
 mod repair;
+mod stamps;
 pub mod view;
 
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -708,7 +708,15 @@ The mobile renderer passes the surface configuration required by the locked vers
 - **With `HP_NETSIM_DHT=real`** `a_client_that_restarts_three_times_within_the_timeout_gets_its_tags_again` fails in 4 of 6 seeds, without this change too: its control wants three restarts within 30 s, and with the DHT's measured times they take longer.
 - **Not touched:** an announcement that fails waits for the next round, as before. The ports of tags that were announced before a port mapping came are right only from the next round on.
 
-**A simulated slow device mints one stamp at a time (orch's implementor, 2026-12-31, for `orch/train-6`; tests only, nothing changes on a real device).** `engine/sim_turns.rs` in `hp-node`; M4 §15.16.
+**What the user writes gets its stamps first (orch's implementor, 2026-12-31, for `orch/train-6`).** `stamps.rs` in `hp-node` (it replaces `late.rs` and `engine/sim_turns.rs`); `Minter`, `Whom`, `Revoked` in `engine.rs`; M4 §15.15, "whose postage is minted next". No wire change, no store change.
+- **What was wrong:** each step's bundles were minted by a task of their own, and tasks that overlapped shared the processor. After a restore the notices to all contacts stood between the stamps of a user's first message.
+- **Now** one queue holds all stamps, by rank: the user's own first, then what strangers cause (by turns between them), a revocation to the contacts, everything else, the notices, the backup, late stamps. A rank that waited 60 s gets one stamp.
+- **Measured** (M10's restore at the slow end of 2018, 1 251 contacts, nobody online, one run each; from 330 s on, among the notices, the device writes to five contacts without a session, one each 30 s): all bundles of the message were made after 8.0, 10.7, 10.7, 21.3 and 9.0 s, before after 25.4, 75.9, 38.2, 65.0 and 33.6 s. 20 stamps take 7.7 s by themselves, 40 take 15.4 s. The last notice was stamped after 775 s, before after 791 s.
+- **Ran (Windows, release; passed/failed/ignored):** the whole of `hp-node` 794/0/7 (one test was added after it); clippy on `hp-node`, `hp-identity`, `hp-net`, `hp-netsim`. Each of seven rules was taken out in turn, and each was caught. *Not run:* `hp-netsim`, `crash-points`, debug, Linux.
+- **A test that swaps the engine's channel (`eng.me`)** must give it a new queue too (`live.stamps = Arc::default()`): the worker lives as long as something waits, and answers on the channel it began with.
+- *Provisional, for orch:* a newcomer's link value stands with the newcomer's other papers, not with the user's; the backup stands behind the notices; a notice goes along with a message to the same contact.
+
+**A simulated slow device mints one stamp at a time (orch's implementor, 2026-12-31, for `orch/train-6`; tests only).** M4 §15.16.
 - **What was wrong:** each burst is minted by a task of its own, and `SimCpu` stretched each by itself. In M10's restore at the slow end of 2018 two batches of notices overlapped and took 16.9 M tries a second together, on a phone modelled with 10.9 M.
 - **What it touches:** results under `SimCpu` from before may be too good wherever bursts overlapped, first contacts on old phones among them (M4 §15.14 to §15.16, M4c). None was run again yet.
 

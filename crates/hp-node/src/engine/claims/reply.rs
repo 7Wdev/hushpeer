@@ -120,7 +120,7 @@ impl Joined {
     /// The mint threads' own work, which goes on beside the tests and which nobody waits for here,
     /// counts as done.
     fn made(&mut self, minted: Vec<(i64, Bundle, Vec<u64>)>) {
-        self.w.live().late = Arc::default();
+        self.w.live().stamps = Arc::default();
         self.w.eng.as_mut().unwrap().input(EngineInput::Built(minted));
         self.w.run();
     }
@@ -821,6 +821,67 @@ fn nothing_goes_again_for_a_contact_blocked_within_the_hour() {
     }
 }
 
+/// C's new key set has all that waits for C built again, and C can send sets without end. What the user writes
+/// to somebody else meanwhile doesn't stand behind it.
+#[test]
+fn what_a_new_set_has_built_again_does_not_hold_up_a_message_to_another() {
+    use crate::stamps::{Entry, Rank};
+    let mut j = Joined::settled("sets-rank");
+    let m = j.manifest();
+    let d = peer("sets-rank-d", 5);
+    let (da, now, mut rng) = (d.acc.account_id, j.w.now, TestRng::seeded(96));
+    {
+        let l = j.w.live();
+        account::accept_manifest(&mut l.store, &manifest_of(&d), Some(&da), now).unwrap();
+        account::add_contact(&mut l.store, &da, "Dee", &account::own_aks(&d.store, &d.acc).unwrap(), now, &mut rng).unwrap();
+    }
+    j.w.eng.as_mut().unwrap().refresh_contacts();
+    j.w.run();
+    j.build_all();
+    for k in 0..2 {
+        j.text(&format!("text {k}"));
+    }
+    j.build_all();
+    // the test is the worker: it is at a stamp
+    let stamps: Arc<crate::stamps::Stamps<Stamp>> = Arc::default();
+    j.w.live().stamps = stamps.clone();
+    let mut worker = stamps.push([Entry { rank: Rank::Late, who: None, needed: false, job: Stamp::Late(-1, [0; 16]) }], std::time::Instant::now()).unwrap();
+    assert!(worker.take(|_| None::<()>).is_some());
+    let waits = |j: &mut Joined| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while stamps.open() != j.w.live().building.len() {
+            assert!(std::time::Instant::now() < end, "{} of {}", stamps.open(), j.w.live().building.len());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        stamps.open()
+    };
+    let evs = {
+        let p = set_of(&j, 1, m).encode().unwrap().to_vec();
+        j.c.says(&mut j.w, ctype::ADDRESS_KEY_SET, p)
+    };
+    j.w.deliver(&evs);
+    j.w.run();
+    let again = waits(&mut j);
+    assert!(again >= 4, "control: C's texts and the manifest wait again: {again}");
+    // now the user writes to D
+    let l = j.w.live();
+    let mut row = OutRow::bare([7; ENVELOPE_LEN]);
+    (row.to_account, row.to_device, row.conv_id, row.message_id) = (Some(da), Some(d.acc.device.device_id), Some(conv_of(&da)), Some([9; 8]));
+    l.out.push(row);
+    l.dirty = true;
+    let c = l.store.conn();
+    c.execute("INSERT OR IGNORE INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![&conv_of(&da)[..], &da[..]]).unwrap();
+    let sql = "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state) VALUES (?1, ?2, ?3, zeroblob(16), ?4, ?4, ?5, x'00', 1)";
+    c.execute(sql, params![&conv_of(&da)[..], &[9u8; 8][..], &l.account.account_id[..], now as i64, ctype::TEXT]).unwrap();
+    j.w.run();
+    assert_eq!(waits(&mut j), again + 1);
+    let Some((Stamp::Bundle { row, .. }, _)) = worker.take(|_| None::<()>) else { panic!("a bundle") };
+    let to: Vec<u8> = j.w.live().store.conn().query_row("SELECT to_account FROM outbox WHERE out_id = ?1", [row], |r| r.get(0)).unwrap();
+    assert_eq!(to, da, "D's is next");
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&d.dir);
+}
+
 /// What is built again for C comes after what waits for somebody else, though its rows are older.
 /// Among C's own, what the user wrote doesn't wait behind control objects, and each group keeps its
 /// order (M1b §6.7).
@@ -845,6 +906,7 @@ fn what_goes_again_for_a_contact_comes_after_what_waits_for_others() {
     // in the step in which C's set comes, the user writes to D and to C
     let (tx, mut rx) = mpsc::unbounded_channel();
     j.w.eng.as_mut().unwrap().me = tx;
+    j.w.live().stamps = Arc::default();
     let evs = {
         let p = set_of(&j, 1, m).encode().unwrap().to_vec();
         j.c.says(&mut j.w, ctype::ADDRESS_KEY_SET, p)
@@ -855,8 +917,12 @@ fn what_goes_again_for_a_contact_comes_after_what_waits_for_others() {
     l.send_obj(&ca, ctype::TEXT, b"text 2".to_vec(), now, &mut rng).unwrap();
     // (a row as a text to D's device has it; there is no session with D here)
     let mut row = l.out.iter().rfind(|r| r.to_account == Some(ca)).cloned().unwrap();
-    (row.to_account, row.to_device, row.message_id, row.envelope) = (Some(da), Some(d.acc.device.device_id), None, [7; ENVELOPE_LEN]);
+    (row.to_account, row.to_device, row.conv_id, row.message_id, row.envelope) = (Some(da), Some(d.acc.device.device_id), Some(conv_of(&da)), Some([9; 8]), [7; ENVELOPE_LEN]);
     l.out.push(row);
+    let c = l.store.conn();
+    c.execute("INSERT OR IGNORE INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![&conv_of(&da)[..], &da[..]]).unwrap();
+    let sql = "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state) VALUES (?1, ?2, ?3, zeroblob(16), ?4, ?4, ?5, x'00', 1)";
+    c.execute(sql, params![&conv_of(&da)[..], &[9u8; 8][..], &l.account.account_id[..], now as i64, ctype::TEXT]).unwrap();
     j.w.run();
     let wait = j.w.live().building.len();
     let to = |j: &mut Joined, row: i64| j.w.live().store.conn().query_row("SELECT to_account FROM outbox WHERE out_id = ?1", [row], |r| r.get::<_, Vec<u8>>(0)).unwrap();

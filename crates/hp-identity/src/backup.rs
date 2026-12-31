@@ -363,6 +363,15 @@ fn arr32(v: &[u8], what: &'static str) -> Result<[u8; 32]> {
 /// own key set goes to every contact at once. So how active a chat is hangs on these rows alone.
 pub const SHOWN_ROW: &str = "(content_type IN (1, 2, 11) OR stand_in_for IS NOT NULL)";
 
+/// The final contacts, newest-active first: the order of [`contents_v2`].
+pub fn by_activity(store: &Store) -> Result<Vec<[u8; 32]>> {
+    let sql = format!(
+        "SELECT c.account_id FROM contact c WHERE c.provisional = 0 ORDER BY coalesce((SELECT max(m.received_ms) FROM message m JOIN conversation v ON m.conv_id = v.conv_id \
+         WHERE v.peer_account_id = c.account_id AND {SHOWN_ROW}), c.added_ms) DESC, c.account_id"
+    );
+    rows(store, &sql, |r| r.get::<_, Vec<u8>>(0))?.iter().map(|a| arr32(a, "contact account_id")).collect()
+}
+
 /// The account-state backup, version 2, as the store holds it now (M5a §6.2), for a post whose
 /// order is `(seq, seq_device)` (its own `BackupPosted` op) made at `now_ms`. Only what §6.2
 /// lists:

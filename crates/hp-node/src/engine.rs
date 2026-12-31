@@ -35,7 +35,7 @@ use tokio::sync::mpsc;
 use crate::backup_post::{HandOver, Mailboxes, Poster};
 use crate::api::{self, Command, CommandId, ConvId, ConversationItem, ErrorKind, Event, MessageId};
 use crate::cover::Covers;
-use crate::late::LateStamps;
+use crate::stamps::{Entry, Hold, Rank, Stamps, Worker};
 use crate::outbound;
 use crate::power::{contribution, router_level, Clock, PowerState};
 use crate::view::{self, Effect};
@@ -55,7 +55,6 @@ mod push;
 mod reopened;
 mod restoring;
 mod serving;
-mod sim_turns;
 
 /// Node configuration.
 pub struct Config {
@@ -98,8 +97,7 @@ pub struct Config {
 /// times as long. The difference is slept, so the wall time of that work scales without taking
 /// more of the machine. Work on the runtime's tasks (QUIC, the DHT) is not slowed.
 ///
-/// All minting of one device goes one stamp at a time (`sim_turns`), so that tasks which mint side by side
-/// share the phone, as they would there.
+/// A device mints one stamp at a time (`stamps`), so what overlaps shares the modelled phone.
 ///
 /// Minting has its own factor because the vectorized minter (spec §15.16) gains more on this
 /// machine than on a phone: one factor for both would make a phone's minting too fast.
@@ -224,7 +222,7 @@ pub(crate) enum EngineInput {
     RequestBuilt([u8; 32], Vec<u8>, u8),
     /// M4 §6.3: a first request built off the engine thread (inviter, build number, request;
     /// `None` when the build failed).
-    FirstRequestBuilt([u8; 32], u64, Option<Vec<u8>>, crate::late::FirstPostage),
+    FirstRequestBuilt([u8; 32], u64, Option<Vec<u8>>, Hold<Stamp>),
     Net(hp_net::node::NetEvent),
     /// M5a §3.2, R1: a revoking manifest signed off the engine thread, for the command that asked.
     RevocationSigned(CommandId, RevokeSigned),
@@ -338,7 +336,7 @@ struct PendingRequest {
 
 /// What the build thread gets: the inputs of `build_request_on` only. The setup message is the
 /// request's own public part; no secret leaves the engine thread.
-struct RequestJob {
+pub(crate) struct RequestJob {
     inviter: [u8; 32],
     build: u64,
     kind: InviteKind,
@@ -713,10 +711,11 @@ struct Live {
     /// Rows whose postage is being minted later.
     stamping: BTreeSet<i64>,
     /// Their queue, which gives way to bundles that were never sent (`late`).
-    late: Arc<LateStamps>,
+    stamps: Arc<Stamps<Stamp>>,
     /// First requests whose own proof is done and whose fragments aren't being minted yet: the late
     /// stamps wait over that gap too (`build_pending` lets them go).
-    request_first: Vec<crate::late::FirstPostage>,
+    request_first: Vec<Hold<Stamp>>,
+    revoked: Revoked,
     /// Link bindings received this iteration.
     bindings_in: Vec<BindingIn>,
     /// §15.34: links newly bound to a contact device this iteration, for the internet node.
@@ -1114,8 +1113,6 @@ pub(crate) struct Engine {
     sim_t0: Option<std::time::Instant>,
     sim_done: std::time::Duration,
     sim_slept: std::time::Duration,
-    /// Tests only (`SimCpu`): this device's minting takes turns.
-    sim_turns: sim_turns::Turns,
     /// M5a step 6c: device linking (`engine/linking.rs`).
     linking: linking::Linking,
     pairing: pairing::Pairing,
@@ -1258,7 +1255,7 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, left: false, crash_n: [0; 11], crashed: false, busy_us: 0, heard_to: None, sim_t0: None, sim_turns: Default::default(), sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default(), steps: Default::default() }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, left: false, crash_n: [0; 11], crashed: false, busy_us: 0, heard_to: None, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default(), steps: Default::default() }
     }
 
     pub(crate) fn steps(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
@@ -1608,7 +1605,8 @@ impl Engine {
             bound_share: Arc::default(),
             relay_hint,
             stamping: BTreeSet::new(),
-            late: Arc::default(),
+            stamps: Arc::default(),
+            revoked: Revoked::default(),
             request_first: Vec::new(),
             bindings_in: Vec::new(),
             contact_bound: Vec::new(),
@@ -1708,6 +1706,10 @@ impl Engine {
             flooded: Vec::new(),
             handed_over: Vec::new(),
         });
+        if let Some(live) = self.live.as_mut() {
+            let unsent = live.own_change_unsent();
+            live.revoked = Revoked::stored(&live.store, &live.account.account_id, unsent);
+        }
         self.refresh_contacts();
         self.refresh_extra_tags();
         // M5a §7.7: identity ops that a stop left between the main commit and their own
@@ -4006,6 +4008,7 @@ impl Engine {
             Ok(()) => {
                 // answered by the commit that queues the manifest (R1)
                 live.revoke_answer = Some((Some(id), s.device));
+                live.revoked.at_ms = Some(now);
                 if live.disk_full() {
                     live.tell_held(&self.ev);
                 }
@@ -4086,31 +4089,16 @@ impl Engine {
             return;
         }
         let jobs = std::mem::take(&mut live.request_jobs);
-        let threads = live.mint_threads;
-        let sim = self.cfg.sim_cpu;
-        for j in jobs {
-            let me = self.me.clone();
-            let turns = self.sim_turns.clone();
-            let first = live.late.first_postage(1);
-            self.rt.spawn_blocking(move || {
-                let turn = turns.take(sim);
-                let t = std::time::Instant::now();
-                let built = build_request_on(j.kind, j.invite_tag, j.work, j.setup, threads).ok().map(|(req, _)| req);
-                if let (Some(c), Some(req)) = (sim, built.as_ref())
-                    && let Ok(r) = hp_wire::ContactRequest::decode(req)
-                {
-                    std::thread::sleep(c.mint_extra(t.elapsed(), r.postage_nonce.saturating_add(1)));
-                }
-                drop(turn);
-                let _ = me.send(EngineInput::FirstRequestBuilt(j.inviter, j.build, built, first));
-            });
-        }
+        let entries: Vec<_> = jobs.into_iter().map(|j| Entry { rank: Rank::User, who: Some(j.inviter), needed: false, job: Stamp::Request(j, live.stamps.hold()) }).collect();
+        let Some(worker) = live.stamps.push(entries, std::time::Instant::now()) else { return };
+        let minter = Minter::of(live, &self.me, self.cfg.sim_cpu);
+        self.rt.spawn_blocking(move || minter.run(worker));
     }
 
     /// M4 §15.15: own bundles sent without postage whose bound link went down, or that were not
     /// acknowledged within `STAMP_LATER_MS`: their postage is minted off the engine thread, in
     /// row order, and they are then routed as any own bundle. They give way to bundles that were
-    /// never sent (`LateStamps`).
+    /// never sent (`Rank::Late`).
     fn stamp_later(&mut self, now: u64) {
         let Some(live) = self.live.as_mut() else { return };
         if live.direct_rows.is_empty() {
@@ -4149,7 +4137,7 @@ impl Engine {
             if !live.router.is_direct(b.bundle_id()) || !live.stamping.insert(row) {
                 continue;
             }
-            jobs.push((row, *b.bundle_id()));
+            jobs.push(Entry { rank: Rank::Late, who: None, needed: false, job: Stamp::Late(row, *b.bundle_id()) });
             if let Some(l) = on {
                 live.exchange.quiet_stamped(l, 1);
                 left.entry(l).and_modify(|n| *n -= 1);
@@ -4159,31 +4147,15 @@ impl Engine {
             return;
         }
         trace(format_args!("stamping {} bundles sent without postage", jobs.len()));
-        let sim = self.cfg.sim_cpu;
-        let threads = sim.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |c| c.mint_threads.max(1));
-        let me = self.me.clone();
-        let Some(worker) = live.late.push(jobs, std::time::Instant::now()) else { return };
-        let turns = self.sim_turns.clone();
-        self.rt.spawn_blocking(move || {
-            for (row, id) in worker {
-                let turn = turns.take(sim);
-                let t = std::time::Instant::now();
-                let Ok(nonce) = hp_crypto::postage_mint_parallel(&id, POSTAGE_BITS_MSG, threads) else { continue };
-                if let Some(c) = sim {
-                    std::thread::sleep(c.mint_extra(t.elapsed(), u64::from_be_bytes(nonce).saturating_add(1)));
-                }
-                drop(turn);
-                if me.send(EngineInput::Stamped(row, id, nonce)).is_err() {
-                    return;
-                }
-            }
-        });
+        let Some(worker) = live.stamps.push(jobs, std::time::Instant::now()) else { return };
+        let minter = Minter::of(live, &self.me, self.cfg.sim_cpu);
+        self.rt.spawn_blocking(move || minter.run(worker));
     }
 
     /// Outbox rows without a bundle: compute the address, mint postage off the engine thread.
     fn build_pending(&mut self, now: u64) {
         let Some(live) = self.live.as_mut() else { return };
-        type R = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64, u8, bool, u8);
+        type R = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64, u8, bool, u8, Option<u8>);
         // M1a §5.4: the own identity that goes to a contact's device again (`again`) comes last
         let rows: Vec<R> = {
             // not the rows that wait for an own device behind the own set (`address_of` gives them no
@@ -4193,12 +4165,12 @@ impl Engine {
                        CASE WHEN o.kind = ?2 THEN 0 \
                        WHEN o.kind = ?3 OR m.content_type = ?4 AND EXISTS (SELECT 1 FROM identity_sent s WHERE s.account_id = o.to_account AND s.ctype = ?4 \
                        AND s.message_id = o.message_id AND (o.to_device IS NULL OR s.device_id = o.to_device)) THEN 1 \
-                       WHEN m.content_type < ?4 AND m.content_type NOT IN (?5, ?6) THEN 2 ELSE 3 END \
+                       WHEN m.content_type < ?4 AND m.content_type NOT IN (?5, ?6) THEN 2 ELSE 3 END, m.content_type \
                        FROM outbox o LEFT JOIN message m ON m.conv_id = o.conv_id AND m.message_id = o.message_id WHERE o.bundle IS NULL \
                        AND NOT (o.tag0 IS NULL AND o.to_account = ?1 AND o.to_device IN (SELECT device_id FROM own_aks_lag)) ORDER BY again, o.out_id";
             let Ok(mut st) = live.store.conn().prepare_cached(sql) else { return };
             let values = params![&live.account.account_id[..], KIND_SETUP, push::KIND_NOTICE, ctype::MANIFEST, ctype::DELIVERED, ctype::READ];
-            st.query_map(values, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+            st.query_map(values, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?))).map(|it| it.flatten().collect()).unwrap_or_default()
         };
         // M1b §6.7: what goes again under a contact's new set keeps its number, so it would come
         // before all that was written since. It goes after what waits for others, and with it all
@@ -4211,16 +4183,33 @@ impl Engine {
             // one whose first bundle is still being built comes when that is done
             live.behind = rows.iter().filter(|r| live.building_old.contains(&r.0)).filter_map(to).collect();
         }
+        // whose stamp is next (`stamps`). A setup, a manifest that the device lacks, or the notice that
+        // leads it to one goes no later than what it is needed for
+        let mut whom = if rows.is_empty() { Whom::default() } else { live.whom() };
+        let mut ranks: BTreeMap<i64, Rank> = BTreeMap::new();
+        let mut best: BTreeMap<[u8; 32], Rank> = BTreeMap::new();
+        for r in &rows {
+            let to = r.2.as_deref().and_then(|a| <[u8; 32]>::try_from(a).ok());
+            let rank = whom.rank(live, to.as_ref(), r.8, r.11, r.9, r.7.max(0) as u64, live.must_stamp.contains(&h16(&r.1)));
+            // what a contact's new set has built again, that contact has caused, and it can send sets
+            // without end: it doesn't hold up what the user writes to others
+            let rank = if to.is_some_and(|a| behind.contains(&a)) { rank.max(Rank::Newcomer) } else { rank };
+            ranks.insert(r.0, rank);
+            if let Some(a) = to.filter(|_| r.10 > 1) {
+                best.entry(a).and_modify(|b| *b = rank.min(*b)).or_insert(rank);
+            }
+        }
+        whom.done(live, now);
         // the keys of the covers, by tag: a burst goes to a few tags
         let mut covers: HashMap<([u8; 8], bool), Option<Arc<CoverKey>>> = HashMap::new();
         let mut no_way: Vec<i64> = Vec::new();
         let talking = live.talking();
         // one bundle of it at a time, and only while nothing else is built or waits for postage. The
         // next one comes with the commit that stores this one
-        let mut free = live.building.is_empty() && live.stamping.is_empty() && live.late.idle();
+        let mut free = live.building.is_empty() && live.stamping.is_empty() && live.stamps.idle();
         let mut jobs = Vec::new();
         let mut bindings = std::collections::BTreeSet::new();
-        for (row, env, to_acc, to_dev, tag0, ack, expiry, created, kind, again, _) in rows {
+        for (row, env, to_acc, to_dev, tag0, ack, expiry, created, kind, again, group, _) in rows {
             if live.building.contains(&row) {
                 continue;
             }
@@ -4230,6 +4219,10 @@ impl Engine {
             }
             let Ok(env) = <[u8; ENVELOPE_LEN]>::try_from(env.as_slice()) else { continue };
             let to_acc_id = to_acc.as_deref().and_then(|a| <[u8; 32]>::try_from(a).ok());
+            let needed = group < 2;
+            let own = ranks.get(&row).copied().unwrap_or(Rank::Soon);
+            let rank = to_acc_id.and_then(|a| best.get(&a).copied()).filter(|_| needed).map_or(own, |b| own.min(b));
+            let place = Place { rank, who: to_acc_id, needed, binding: live.must_stamp.contains(&h16(&env)) };
             let addressed = tag0.is_none();
             let tag0 = match tag0.and_then(|t| <[u8; 8]>::try_from(t.as_slice()).ok()) {
                 Some(t) => Some(t),
@@ -4245,7 +4238,7 @@ impl Engine {
             {
                 live.building.insert(row);
                 live.building_env.insert(row, Box::new(env));
-                jobs.push((row, env, Made::Whole(b), Vec::new(), None, 0, Vec::new(), Vec::new()));
+                jobs.push((row, env, Made::Whole(b), Vec::new(), None, 0, Vec::new(), Vec::new(), place));
                 continue;
             }
             let mut key = |tag0: &[u8; 8]| covers.entry((*tag0, kind == KIND_SETUP)).or_insert_with(|| live.cover_for(tag0, kind, to_acc_id.as_ref(), dev_id.as_ref(), now).map(Arc::new)).clone();
@@ -4316,7 +4309,7 @@ impl Engine {
             live.building.insert(row);
             live.building_tag.insert(row, tag0);
             live.building_env.insert(row, Box::new(env));
-            jobs.push((row, env, Made::Under(tag0, cover), mbox, ack, expiry, direct, keys));
+            jobs.push((row, env, Made::Under(tag0, cover), mbox, ack, expiry, direct, keys, place));
         }
         for row in no_way {
             let _ = live.store.conn().execute("DELETE FROM outbox WHERE out_id = ?1", [row]);
@@ -4340,87 +4333,276 @@ impl Engine {
         // contacts). The cost is the binding's one mint before the identity goes. Only the order
         // changes: every bundle is checked, and stamped or not, as before.
         jobs.sort_by_key(|j| (!bindings.contains(&j.0), j.6.is_empty()));
+        // a revocation goes to the most active contacts first
+        if jobs.iter().any(|j| j.8.rank == Rank::Revocation) {
+            let order: BTreeMap<[u8; 32], usize> = hp_identity::backup::by_activity(&live.store).unwrap_or_default().into_iter().zip(0..).collect();
+            let place = |p: &Place| if p.rank == Rank::Revocation { p.who.and_then(|a| order.get(&a).copied()).unwrap_or(usize::MAX) } else { 0 };
+            jobs.sort_by_key(|j| (!bindings.contains(&j.0), j.6.is_empty(), place(&j.8)));
+        }
         // postage is CPU-bound (about 0.3 s per bundle on one core at 22 bits, and random: a
-        // geometric number of tries). M4 latency pass (stand-in 2026-12-03; provisional for orch):
-        // the burst is minted in outbox order with every core on one bundle at a time, each bundle
-        // going to the router as soon as it is done. One task per bundle (before) waited for the
-        // unluckiest bundle of the burst: 13 request fragments took 1.1 s on 24 cores, the work of
-        // 0.16 s. A later burst gets its own task, so an ack is not queued behind a long burst.
-        let sim = self.cfg.sim_cpu;
-        let threads = sim.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |c| c.mint_threads.max(1));
-        let me = self.me.clone();
-        let share = live.bound_share.clone();
-        let mut first = live.late.first_postage(jobs.len());
-        let turns = self.sim_turns.clone();
+        // geometric number of tries), so every core is on one bundle at a time (M4 latency pass, stand-in
+        // 2026-12-03), and each goes to the router as soon as it is done. Which one is next, over all steps
+        // of the engine: `stamps`.
+        let minter = Minter::of(live, &self.me, self.cfg.sim_cpu);
+        let hold = live.stamps.hold();
         self.rt.spawn_blocking(move || {
             let mut rng = hp_link::rng::OsRng;
             // M4c speed-up g+j (the stand-in's plan, 2026-12-12; the owner's acceptance): every
             // bundle of the burst is built first, without its postage (a bundle id does not cover
             // the nonce), so each mint knows the next bundle to be stamped and the mint helper
-            // (the GPU) starts on it while the CPU finishes this one. A first contact's 24 request
-            // fragments are one such burst. Each nonce is still `postage_mint`'s, checked with the
-            // `blake3` crate; nothing is minted before the outbox row exists; the burst's helper
-            // stream ends when the burst is dropped at the end of this task.
-            let mut jobs: Vec<_> = jobs
-                .into_iter()
-                .map(|(row, env, made, mbox, ack, expiry, direct, keys)| {
-                    let b = match made {
-                        Made::Under(tag0, cover) => outbound::unstamped_with(&env, tag0, &cover, &mbox, ack.as_ref(), expiry, &mut rng),
-                        Made::Whole(b) => Some(b),
-                    };
-                    (row, b, direct, keys)
-                })
-                .collect();
-            let bound_now = |keys: &[DevKey]| share.lock().map(|m| links_to_all(&m, keys)).unwrap_or_default();
-            let mut burst = hp_crypto::PostageBurst::new(POSTAGE_BITS_MSG, threads).ok();
-            for k in 0..jobs.len() {
-                let (row, b, mut direct) = (jobs[k].0, jobs[k].1.take(), std::mem::take(&mut jobs[k].2));
-                // M4 §15.16 (the stall fix): a contact device that got a bound link while this job
-                // minted the bundles before this one gets this one without postage, on that link;
-                // a chunk goes so once every listed device of the account has a bound link
+            // (the GPU) starts on it while the CPU finishes this one. Each nonce is still
+            // `postage_mint`'s, checked with the `blake3` crate; nothing is minted before the outbox row
+            // exists; the helper's stream ends with the worker.
+            let mut entries: Vec<Entry<Stamp>> = Vec::new();
+            let mut binding_at: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+            let mut at_once = Vec::new();
+            for (row, env, made, mbox, ack, expiry, direct, keys, place) in jobs {
+                let bundle = match made {
+                    Made::Under(tag0, cover) => outbound::unstamped_with(&env, tag0, &cover, &mbox, ack.as_ref(), expiry, &mut rng),
+                    Made::Whole(b) => Some(b),
+                };
+                let Some(bundle) = bundle else { continue };
                 if direct.is_empty() {
-                    direct = bound_now(&jobs[k].3);
-                    if !direct.is_empty() {
-                        trace(format_args!("a bundle to be minted goes without postage: its contact has a bound link now"));
+                    if let Some(a) = place.who.filter(|_| place.binding) {
+                        binding_at.insert(a, entries.len());
+                    }
+                    entries.push(Entry { rank: place.rank, who: place.who, needed: place.needed, job: Stamp::Bundle { row, bundle, keys, binding: place.binding, then: Vec::new() } });
+                    continue;
+                }
+                // behind this end's binding of the link, if that still needs its stamp: before it, the peer
+                // refuses what has none (M4c A6)
+                let mut waits = Some((row, bundle, direct));
+                if let Some(a) = place.who {
+                    if let Some(Stamp::Bundle { then, .. }) = binding_at.get(&a).and_then(|i| entries.get_mut(*i)).map(|e| &mut e.job) {
+                        then.extend(waits.take());
+                    } else {
+                        minter.stamps.with_waiting(&a, |s| match s {
+                            Stamp::Bundle { binding: true, then, .. } => {
+                                then.extend(waits.take());
+                                true
+                            }
+                            _ => false,
+                        });
                     }
                 }
-                let turn = if direct.is_empty() { turns.take(sim) } else { None };
-                let t = std::time::Instant::now();
-                let out: Vec<(i64, Bundle, Vec<u64>)> = b
-                    .and_then(|mut b| {
-                        let n = match (direct.is_empty(), burst.as_mut()) {
-                            (true, Some(burst)) => {
-                                // the next bundle to be stamped, as far as known now (one that
-                                // goes without postage after all only costs the helper's start)
-                                let next = jobs[k + 1..].iter().find(|j| j.1.is_some() && j.2.is_empty() && bound_now(&j.3).is_empty()).and_then(|j| j.1.as_ref()).map(|b| *b.bundle_id());
-                                burst.mint(b.bundle_id(), next.as_ref())
-                            }
-                            (true, None) => hp_crypto::postage_mint_parallel(b.bundle_id(), POSTAGE_BITS_MSG, threads).ok()?,
-                            (false, _) => hp_crypto::postage_mint_parallel(b.bundle_id(), 0, threads).ok()?,
-                        };
-                        b.set_postage_nonce(n);
-                        Some(b)
-                    })
-                    .map(|b| (row, b, direct.clone()))
-                    .into_iter()
-                    .collect();
-                // tests only: minting as on the modelled device, a bundle without postage at its
-                // CPU's speed
-                if let Some(c) = sim {
-                    let spent = t.elapsed();
-                    let extra = match (direct.is_empty(), out.first()) {
-                        (true, Some((_, b, _))) => c.mint_extra(spent, u64::from_be_bytes(*b.postage_nonce()).saturating_add(1)),
-                        _ => spent.mul_f64((c.slowdown - 1.0).max(0.0)),
-                    };
-                    std::thread::sleep(extra);
-                }
-                drop(turn);
-                first.one_done();
-                if me.send(EngineInput::Built(out)).is_err() {
+                at_once.extend(waits);
+            }
+            let worker = minter.stamps.push(entries, std::time::Instant::now());
+            drop(hold);
+            for (row, b, links) in at_once {
+                if !minter.unstamped(row, b, links) {
                     return;
                 }
             }
+            if let Some(w) = worker {
+                minter.run(w);
+            }
         });
+    }
+}
+
+/// A bundle that needs its stamp, or what else is minted ([`Stamps`]).
+pub(crate) enum Stamp {
+    /// Of outbox row `row`. `keys`: the devices that each need a bound link for it to go without one after
+    /// all. `binding`: it is this end's value of a link, and `then` goes right behind it, without a stamp.
+    Bundle { row: i64, bundle: Bundle, keys: Vec<DevKey>, binding: bool, then: Vec<(i64, Bundle, Vec<u64>)> },
+    /// A first contact request's own proof of work.
+    Request(RequestJob, Hold<Stamp>),
+    /// Of a bundle that went out without one: its row and its id.
+    Late(i64, [u8; 16]),
+}
+
+/// This device has revoked another one of its account: who hears of it first ([`Rank`]).
+#[derive(Default)]
+struct Revoked {
+    at_ms: Option<u64>,
+    /// Some of it has been in the outbox: once none is any more, it is over.
+    begun: bool,
+}
+
+impl Revoked {
+    /// After a start: a revocation writes the own manifest and the own key set in one transaction, with the
+    /// same time, and nothing else does so but a new account and a restore. Any later manifest or set of this
+    /// device ends that.
+    ///
+    /// `unsent`: some of it isn't in the outbox yet.
+    fn stored(store: &Store, own: &[u8; 32], unsent: bool) -> Self {
+        let sql = "SELECT m.received_ms FROM manifest m WHERE m.account_id = ?1 AND m.received_ms = (SELECT a.received_ms FROM address_key_set a WHERE a.account_id = ?1 ORDER BY a.aks_version DESC LIMIT 1)";
+        let at: Option<i64> = store.conn().query_row(sql, [&own[..]], |r| r.get(0)).ok();
+        let any = account::load_manifest(store, own).ok().flatten().is_some_and(|(m, _)| !m.revoked.is_empty());
+        Self { at_ms: at.filter(|_| any).and_then(|t| u64::try_from(t).ok()), begun: !unsent }
+    }
+}
+
+/// A revocation lasts so long at least: the new address key set follows its manifest a tick later.
+const REVOKED_MS: u64 = 60_000;
+
+/// What `Engine::build_pending` asks of the accounts that its rows go to.
+#[derive(Default)]
+struct Whom {
+    /// The inviter of a join not yet done: the user has asked for it.
+    asked: BTreeSet<[u8; 32]>,
+    /// Provisional contacts: they have asked this device.
+    newcomers: BTreeSet<[u8; 32]>,
+    /// The accounts whose mailboxes this one uses, while a revocation is under way.
+    mailboxes: BTreeSet<[u8; 32]>,
+    revoked: bool,
+}
+
+impl Whom {
+    /// The rank of an outbox row to account `to`, of `kind` and content type `ct`, made at `created`.
+    /// `again`: an identity that goes once more; `binding`: this end's value of a link.
+    #[allow(clippy::too_many_arguments)]
+    fn rank(&mut self, live: &Live, to: Option<&[u8; 32]>, kind: u8, ct: Option<u8>, again: bool, created: u64, binding: bool) -> Rank {
+        let own = to == Some(&live.account.account_id);
+        if to.is_some_and(|a| self.newcomers.contains(a)) && !(kind == 0 && users(ct)) {
+            return Rank::Newcomer;
+        }
+        // a request, and an invite's bundle
+        if kind == 2 || kind == 3 {
+            return Rank::User;
+        }
+        if binding {
+            return Rank::Binding;
+        }
+        if matches!(ct, Some(ctype::MAILBOX_BACKUP | ctype::MAILBOX_BACKUP_RETAG)) {
+            return Rank::Backup;
+        }
+        if kind == push::KIND_NOTICE || again {
+            return Rank::Upkeep;
+        }
+        let shuts_out = kind == KIND_AKS_UPDATE || matches!(ct, Some(ctype::MANIFEST | ctype::ADDRESS_KEY_SET));
+        if shuts_out && live.revoked.at_ms.is_some_and(|t| created >= t) {
+            self.revoked = true;
+            return if own || to.is_some_and(|a| self.mailboxes.contains(a)) { Rank::User } else { Rank::Revocation };
+        }
+        if to.is_some_and(|a| self.asked.contains(a)) || !own && kind == 0 && users(ct) {
+            return Rank::User;
+        }
+        Rank::Soon
+    }
+
+    fn done(self, live: &mut Live, now: u64) {
+        if self.revoked {
+            live.revoked.begun = true;
+        } else if live.revoked.begun && live.revoked.at_ms.is_none_or(|t| now >= t.saturating_add(REVOKED_MS) || now < t) {
+            live.revoked = Revoked::default();
+        }
+    }
+}
+
+/// Whether a content object is the user's own doing: not a receipt, nor what the device sends by itself.
+fn users(ct: Option<u8>) -> bool {
+    ct.is_some_and(|c| c < ctype::MANIFEST && c != ctype::DELIVERED && c != ctype::READ)
+}
+
+/// How a bundle of `Engine::build_pending` waits for its stamp.
+struct Place {
+    rank: Rank,
+    who: Option<[u8; 32]>,
+    needed: bool,
+    binding: bool,
+}
+
+/// Mints on a thread of its own.
+#[derive(Clone)]
+struct Minter {
+    me: mpsc::UnboundedSender<EngineInput>,
+    sim: Option<SimCpu>,
+    threads: usize,
+    share: BoundShare,
+    stamps: Arc<Stamps<Stamp>>,
+}
+
+impl Minter {
+    fn of(live: &Live, me: &mpsc::UnboundedSender<EngineInput>, sim: Option<SimCpu>) -> Self {
+        let threads = sim.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |c| c.mint_threads.max(1));
+        Self { me: me.clone(), sim, threads, share: live.bound_share.clone(), stamps: live.stamps.clone() }
+    }
+
+    /// The links on which a bundle for `keys` may go without a stamp now (`links_to_all`).
+    fn bound_now(&self, keys: &[DevKey]) -> Option<Vec<u64>> {
+        if keys.is_empty() {
+            return None;
+        }
+        self.share.lock().map(|m| links_to_all(&m, keys)).ok().filter(|l| !l.is_empty())
+    }
+
+    /// Sends a bundle to the engine that goes without a stamp, on `links`. Whether the engine is there.
+    fn unstamped(&self, row: i64, mut b: Bundle, links: Vec<u64>) -> bool {
+        let t = std::time::Instant::now();
+        let Ok(n) = hp_crypto::postage_mint_parallel(b.bundle_id(), 0, self.threads) else { return true };
+        b.set_postage_nonce(n);
+        if let Some(c) = self.sim {
+            std::thread::sleep(t.elapsed().mul_f64((c.slowdown - 1.0).max(0.0)));
+        }
+        self.me.send(EngineInput::Built(vec![(row, b, links)])).is_ok()
+    }
+
+    /// Tests only: minting takes as long as on the modelled device.
+    fn as_modelled(&self, began: std::time::Instant, nonce: u64) {
+        if let Some(c) = self.sim {
+            std::thread::sleep(c.mint_extra(began.elapsed(), nonce.saturating_add(1)));
+        }
+    }
+
+    /// Mints until nothing waits any more, or the engine is gone.
+    fn run(&self, mut worker: Worker<Stamp>) {
+        let mut burst = hp_crypto::PostageBurst::new(POSTAGE_BITS_MSG, self.threads).ok();
+        loop {
+            // M4 §15.16 (the stall fix): a contact device that got a bound link while its bundles waited
+            // gets them without postage, on that link; a chunk goes so once every listed device of the
+            // account has a bound link
+            for (s, links) in worker.free(|s| if let Stamp::Bundle { keys, .. } = s { self.bound_now(keys) } else { None }) {
+                if let Stamp::Bundle { row, bundle, .. } = s {
+                    trace(format_args!("a bundle to be minted goes without postage: its contact has a bound link now"));
+                    if !self.unstamped(row, bundle, links) {
+                        return;
+                    }
+                }
+            }
+            // the next one, as far as known now (another that comes meanwhile only costs the helper's start)
+            let next = |s: &Stamp| if let Stamp::Bundle { bundle, .. } = s { Some(*bundle.bundle_id()) } else { None };
+            let Some((s, next)) = worker.take(next) else { return };
+            let t = std::time::Instant::now();
+            match s {
+                Stamp::Bundle { row, mut bundle, then, .. } => {
+                    let n = match burst.as_mut() {
+                        Some(b) => b.mint(bundle.bundle_id(), next.as_ref()),
+                        None => {
+                            let Ok(n) = hp_crypto::postage_mint_parallel(bundle.bundle_id(), POSTAGE_BITS_MSG, self.threads) else { continue };
+                            n
+                        }
+                    };
+                    bundle.set_postage_nonce(n);
+                    self.as_modelled(t, u64::from_be_bytes(n));
+                    if self.me.send(EngineInput::Built(vec![(row, bundle, Vec::new())])).is_err() {
+                        return;
+                    }
+                    for (row, b, links) in then {
+                        if !self.unstamped(row, b, links) {
+                            return;
+                        }
+                    }
+                }
+                Stamp::Request(j, hold) => {
+                    let built = build_request_on(j.kind, j.invite_tag, j.work, j.setup, self.threads).ok().map(|(req, _)| req);
+                    if let Some(r) = built.as_ref().and_then(|req| hp_wire::ContactRequest::decode(req).ok()) {
+                        self.as_modelled(t, r.postage_nonce);
+                    }
+                    if self.me.send(EngineInput::FirstRequestBuilt(j.inviter, j.build, built, hold)).is_err() {
+                        return;
+                    }
+                }
+                Stamp::Late(row, id) => {
+                    let Ok(n) = hp_crypto::postage_mint_parallel(&id, POSTAGE_BITS_MSG, self.threads) else { continue };
+                    self.as_modelled(t, u64::from_be_bytes(n));
+                    if self.me.send(EngineInput::Stamped(row, id, n)).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -5525,6 +5707,16 @@ impl Live {
             self.must_stamp.insert(h16(&r.envelope));
         }
         trace(format_args!("link binding sent ({n} envelopes)"));
+    }
+
+    /// See [`Whom`].
+    fn whom(&self) -> Whom {
+        let ids = |sql: &str| -> BTreeSet<[u8; 32]> {
+            let Ok(mut st) = self.store.conn().prepare_cached(sql) else { return BTreeSet::new() };
+            st.query_map([], |r| r.get::<_, Vec<u8>>(0)).map(|it| it.flatten().filter_map(|a| a.try_into().ok()).collect()).unwrap_or_default()
+        };
+        let mailboxes = if self.revoked.at_ms.is_some() { account::current_mailboxes(&self.store).unwrap_or_default().into_iter().map(|m| m.account_id).collect() } else { BTreeSet::new() };
+        Whom { asked: ids("SELECT inviter_account FROM joining WHERE state < 4"), newcomers: ids("SELECT account_id FROM contact WHERE provisional != 0"), mailboxes, revoked: false }
     }
 
     /// Whether `peer` is in a first contact with this device: the inviter of a join not yet done,
@@ -13165,7 +13357,7 @@ mod forget_hold_tests {
         eng.command(1, Command::OpenInvite { link: link.to_link().unwrap() });
         eng.live.as_mut().unwrap().identity.push(IdOp::Bundle(sealed));
         eng.live.as_mut().unwrap().dirty = true;
-        let late = eng.live.as_ref().unwrap().late.clone();
+        let late = eng.live.as_ref().unwrap().stamps.clone();
         assert_eq!(late.open(), 0);
         eng.commit_and_release();
         assert!(late.open() > 0, "the request's own proof is being made");
@@ -15515,6 +15707,7 @@ mod duty_tests {
     fn built(m: &mut Eng, to: &[[u8; 32]]) -> Vec<Bundle> {
         let (me, mut from_worker) = mpsc::unbounded_channel();
         m.e.me = me;
+        m.e.live.as_mut().unwrap().stamps = Arc::default();
         m.e.refresh_contacts();
         let live = m.e.live.as_ref().unwrap();
         for (i, a) in to.iter().enumerate() {
@@ -15575,6 +15768,7 @@ mod duty_tests {
             let (me, mut from_worker) = mpsc::unbounded_channel();
             m.e.me = me;
             let live = m.e.live.as_mut().unwrap();
+            live.stamps = Arc::default();
             live.building.clear();
             live.store.conn().execute_batch("DELETE FROM outbox; DELETE FROM identity_sent").unwrap();
             if sends > 0 {
@@ -17012,6 +17206,7 @@ mod revoke_step_tests {
         eng.commit_and_release();
         assert!(run_until(&mut eng, &mut mer, &mut evr, 900, |e| matches!(e, Event::DeviceRevoked { .. })), "revoked");
         let rows_a = outbox(&eng.live.as_ref().unwrap().store);
+        assert_eq!(eng.live.as_ref().unwrap().revoked.at_ms, Some(now), "its rows go ahead of other manifests");
         // the stop: the set's step never ran
         let vault = kill(eng);
         drop(rt);
@@ -17021,8 +17216,10 @@ mod revoke_step_tests {
         // the next start: the first tick sends the set by its mark, and not the manifest again
         let now2 = now + 60_000;
         let (mut eng, rt, _mer, _evr) = start(&dirs[0], vault, now2, 5);
+        assert_eq!(eng.live.as_ref().unwrap().revoked.at_ms, Some(now), "the store says so");
         eng.tick(now2);
         eng.commit_and_release();
+        assert_eq!(eng.live.as_ref().unwrap().revoked.at_ms, Some(now), "and the set goes with it");
         let rows_b = outbox(&eng.live.as_ref().unwrap().store);
         let (got, _) = at_b(&rows_b[rows_a.len()..], &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now2);
         assert!(!got.iter().any(|(c, _)| *c == ctype::MANIFEST), "the manifest is not sent again");
@@ -20867,7 +21064,7 @@ mod identity_receipt_tests {
 
         /// What the workers still mint counts no more: the tests don't wait for it.
         fn no_worker(&mut self) {
-            self.eng.live.as_mut().unwrap().late = std::sync::Arc::default();
+            self.eng.live.as_mut().unwrap().stamps = std::sync::Arc::default();
         }
 
         /// All that is being built comes back from the worker, and is committed.
@@ -20925,6 +21122,90 @@ mod identity_receipt_tests {
         x.end();
     }
 
+    /// Whose stamp goes first, by what an outbox row is and to whom it goes.
+    #[test]
+    fn each_outbox_row_has_its_rank() {
+        use super::{push::KIND_NOTICE, Whom, KIND_AKS_UPDATE, KIND_SETUP};
+        use crate::stamps::Rank::{self, *};
+        let mut x = Pair::new("rank-rows", 111);
+        let (p, own) = (x.p.account, x.live().account.account_id);
+        let ask = |x: &Pair, whom: &mut Whom, to: Option<&[u8; 32]>, kind: u8, ct: Option<u8>| -> Rank { whom.rank(x.live(), to, kind, ct, false, T, false) };
+        let mut w = x.live().whom();
+        for (ct, rank) in [(ctype::TEXT, User), (ctype::EDIT, User), (ctype::DISAPPEARING, User), (ctype::GAP_REQUEST, User), (ctype::DELIVERED, Soon), (ctype::READ, Soon), (ctype::MANIFEST, Soon), (ctype::PREKEY, Soon), (ctype::ADDRESS_KEY_SET, Soon), (ctype::MAILBOX_ASK, Soon), (ctype::MAILBOX_BACKUP, Backup), (ctype::MAILBOX_BACKUP_RETAG, Backup)] {
+            assert_eq!(ask(&x, &mut w, Some(&p), 0, Some(ct)), rank, "{ct:#04x} to a contact");
+        }
+        assert_eq!(ask(&x, &mut w, Some(&own), 0, Some(ctype::SYNC)), Soon);
+        assert_eq!(ask(&x, &mut w, Some(&own), KIND_AKS_UPDATE, None), Soon);
+        assert_eq!([2, 3].map(|k| ask(&x, &mut w, None, k, None)), [User; 2], "a request, and an invite's bundle");
+        assert_eq!(ask(&x, &mut w, Some(&p), KIND_NOTICE, None), Upkeep);
+        assert_eq!(ask(&x, &mut w, None, 0, None), Soon, "a receipt for a device that left");
+        assert_eq!(w.rank(x.live(), Some(&p), 0, Some(ctype::PREKEY), true, T, false), Upkeep, "once more");
+        assert_eq!(w.rank(x.live(), Some(&p), 0, Some(ctype::LINK_BINDING), false, T, true), Binding);
+        // a device was revoked at T
+        x.eng.live.as_mut().unwrap().revoked.at_ms = Some(T);
+        for ct in [ctype::MANIFEST, ctype::ADDRESS_KEY_SET] {
+            assert_eq!(ask(&x, &mut w, Some(&p), 0, Some(ct)), Revocation);
+            assert_eq!(w.rank(x.live(), Some(&p), 0, Some(ct), false, T - 1, false), Soon, "it was there before");
+        }
+        assert_eq!(ask(&x, &mut w, Some(&own), 0, Some(ctype::MANIFEST)), User);
+        assert_eq!(ask(&x, &mut w, Some(&own), KIND_AKS_UPDATE, None), User);
+        assert_eq!(ask(&x, &mut w, Some(&p), 0, Some(ctype::TEXT)), User);
+        w.mailboxes.insert(p);
+        assert_eq!(ask(&x, &mut w, Some(&p), 0, Some(ctype::MANIFEST)), User, "to a mailbox");
+        // P has asked for the contact, and is owed this device's papers
+        x.eng.live.as_mut().unwrap().revoked = super::Revoked::default();
+        x.live().store.conn().execute("UPDATE contact SET provisional = 1", []).unwrap();
+        let mut w = x.live().whom();
+        for (kind, ct) in [(0, Some(ctype::MANIFEST)), (0, Some(ctype::ADDRESS_KEY_SET)), (0, Some(ctype::DELIVERED)), (KIND_SETUP, None)] {
+            assert_eq!(ask(&x, &mut w, Some(&p), kind, ct), Newcomer);
+        }
+        assert_eq!(w.rank(x.live(), Some(&p), 0, Some(ctype::LINK_BINDING), false, T, true), Newcomer);
+        assert_eq!(ask(&x, &mut w, Some(&p), 0, Some(ctype::TEXT)), User, "what the user writes to them");
+        // the user has asked P
+        x.live().store.conn().execute("UPDATE contact SET provisional = 0", []).unwrap();
+        x.live().store.conn().execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, created_ms) VALUES (?1, x'00', zeroblob(8), 2, 0)", [&p[..]]).unwrap();
+        let mut w = x.live().whom();
+        assert_eq!(ask(&x, &mut w, Some(&p), 0, Some(ctype::MANIFEST)), User);
+        x.end();
+    }
+
+    /// While 20 bundles of a prekey record wait for their stamps, the user writes: the message is next.
+    #[test]
+    fn a_message_goes_ahead_of_what_waits_for_its_stamp() {
+        use super::Stamp;
+        use crate::stamps::{Entry, Rank};
+        let mut x = Pair::new("rank-text", 112);
+        let peer = x.p.account;
+        x.expired();
+        // the test is the worker: it is at the first one
+        let stamps = x.live().stamps.clone();
+        let mut worker = stamps.push([Entry { rank: Rank::Late, who: None, needed: false, job: Stamp::Late(-1, [0; 16]) }], std::time::Instant::now()).unwrap();
+        assert!(matches!(worker.take(|_| None::<()>), Some((Stamp::Late(-1, _), None))));
+        let waits_for = |x: &Pair| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while stamps.open() != x.live().building.len() {
+                assert!(std::time::Instant::now() < end, "{} of {}", stamps.open(), x.live().building.len());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            x.live().building.len()
+        };
+        let record = x.rotated();
+        let n = waits_for(&x);
+        assert!(n >= 20, "control: the record waits");
+        let text = x.eng.live.as_mut().unwrap().send_obj(&peer, ctype::TEXT, b"hello".to_vec(), T, &mut x.rng).unwrap();
+        x.eng.commit_and_release();
+        assert!(waits_for(&x) > n);
+        let next = |worker: &mut crate::stamps::Worker<Stamp>| -> Option<Vec<u8>> {
+            let Some((Stamp::Bundle { row, .. }, _)) = worker.take(|_| None::<()>) else { panic!("a bundle") };
+            x.live().store.conn().query_row("SELECT message_id FROM outbox WHERE out_id = ?1", [row], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(next(&mut worker), Some(text.to_vec()));
+        let rest: Vec<_> = (0..n).map(|_| next(&mut worker)).collect();
+        assert!(rest.contains(&Some(record.to_vec())), "control: then the record");
+        drop(worker);
+        x.end();
+    }
+
     /// What goes again goes after everything else: one bundle at a time, none while a message is
     /// being built, waits for its postage or is stamped late. The first sending goes at once.
     #[test]
@@ -20962,7 +21243,7 @@ mod identity_receipt_tests {
         assert!(x.building().is_empty());
         let live = x.eng.live.as_mut().unwrap();
         live.stamping.clear();
-        let first = live.late.first_postage(1);
+        let first = live.stamps.hold();
         live.dirty = true;
         x.eng.commit_and_release();
         assert!(x.building().is_empty());
