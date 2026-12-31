@@ -202,9 +202,7 @@ def chatter(count):
         by = PHRASES["chat"][
             rng.choice(["ar", "ar", "ar", "ar", "he", "he", "fa", "ur"] if side else ["en", "en", "en", "xx"])
         ]
-        other = PHRASES["chat"][
-            rng.choice(["en", "en", "en", "xx"] if side else ["ar", "ar", "ar", "he", "fa", "ur"])
-        ]
+        other = PHRASES["chat"][rng.choice(["en", "en", "en", "xx"] if side else ["ar", "ar", "ar", "he", "fa", "ur"])]
         between = rng.choice([" ", " ", " ", ", "])
         k = rng.random()
         if k < 0.4:
@@ -231,7 +229,9 @@ def structures(count):
     what a bot announces. The part around it decides."""
     rng = random.Random(71)
     of = passages(rng)
-    short = {side: [s for s in v if len(s.split()) <= 5 and not re.search(r"[=<>{}\"'`;:]", s)] for side, v in of.items()}
+    short = {
+        side: [s for s in v if len(s.split()) <= 5 and not re.search(r"[=<>{}\"'`;:]", s)] for side, v in of.items()
+    }
     word = {side: [s for s in v if len(s.split()) <= 2] for side, v in short.items()}
     lines = PHRASES["structures"]
     out = []
@@ -416,9 +416,7 @@ elif WHAT == "join":
     # Real messages it is sure of, for the evidence beside the reader; every tenth line is kept from
     # both (`train.py` leaves out the same) to score them with.
     sure = [
-        (i, (k, q > 0.5, t))
-        for i, ((k, _, t), q) in enumerate(zip(ask, odds))
-        if k in SOURCES and abs(q - 0.5) > 0.4
+        (i, (k, q > 0.5, t)) for i, ((k, _, t), q) in enumerate(zip(ask, odds)) if k in SOURCES and abs(q - 0.5) > 0.4
     ]
     write(f"{T}/held.tsv", [r for i, r in sure if i % 10 == 0])
     write(f"{T}/talk.tsv", [r for i, r in sure if i % 10])

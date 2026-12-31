@@ -61,6 +61,13 @@ impl S {
 
     fn asks(&mut self) {
         for (h, t) in self.s.asks(&self.k, self.now) {
+            // a further piece is asked for by its set's first tag, a first one by itself
+            let first = self.s.first_of(&self.k, h, &t);
+            assert_eq!(first.is_none(), t.iter().all(|t| self.s.firsts().contains(t)));
+            if let Some(f) = first {
+                let week = self.s.v2[&f];
+                assert!(t.iter().all(|t| (1..=255).any(|i| self.k.piece_tag(week, i) == *t)));
+            }
             self.asked.entry(h).or_default().extend(t);
         }
     }
@@ -943,4 +950,32 @@ fn new_rubbish_each_time_costs_less_than_a_share() {
     }
     assert!(s.s.record(1).bad >= 7);
     assert!(s.s.pieces_in < PIECES_IN_MAX / SHARES as usize, "{}", s.s.pieces_in);
+}
+
+/// A slow device is a minute behind: the honest holder's pieces lie in its queue, while its first piece came
+/// once more and others wait. It keeps its place, and its set isn't begun anew. Once all has been told, and
+/// nothing came of it, it gives way as ever.
+#[test]
+fn a_busy_engine_takes_no_place_from_an_honest_holder() {
+    let p = post(9, W, 0);
+    for told in [false, true] {
+        let mut s = S::new();
+        for h in 1..=3 {
+            s.offer(h, W, &post(h, W, 0));
+        }
+        s.offer(9, W, &p);
+        assert!(s.has_place(9));
+        s.s.heard(s.now + 1_000);
+        s.now += 60_000;
+        if told {
+            s.s.heard(s.now);
+        }
+        for h in 20..24 {
+            s.offer(h, W, &post(h, W, 0));
+        }
+        assert_eq!(s.has_place(9), !told);
+        if !told {
+            assert_eq!(seq(s.serve(9, W, &p, 99)), Some(9));
+        }
+    }
 }

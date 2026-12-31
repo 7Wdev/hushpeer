@@ -23,7 +23,7 @@ async fn a_held_piece_is_asked_of_the_engine_and_no_other_tag() {
     for (tag, asked) in [(FIRST, true), (SECOND, true), (OTHER, false)] {
         let before = sent(&a, 2);
         a.on_net_msg(2, NetMsg::FetchBundle { invite_tag: tag });
-        let told = events(&mut keep).iter().any(|e| matches!(e, NetEvent::PieceAsked { link: 2, tag: t } if t.0 == tag));
+        let told = events(&mut keep).iter().any(|e| matches!(e, NetEvent::PieceAsked { link: 2, ask: None, tag: t } if t.0 == tag));
         assert_eq!((told, sent(&a, 2) - before), (asked, u16::from(!asked)));
     }
     // a backup that went, with its owner or by its time
@@ -62,8 +62,8 @@ async fn a_relay_announces_the_first_pieces_only() {
 /// What the engine says of a link or its state shows no tag (they are identifiers).
 #[test]
 fn no_tag_is_shown() {
-    let e = NetEvent::PieceAsked { link: 1, tag: Tag([0xAB; 8]) };
-    assert_eq!(format!("{e:?}"), "PieceAsked { link: 1, tag: Tag(..) }");
+    let e = NetEvent::PieceAsked { link: 1, ask: None, tag: Tag([0xAB; 8]) };
+    assert_eq!(format!("{e:?}"), "PieceAsked { link: 1, ask: None, tag: Tag(..) }");
 }
 
 fn answers(keep: &mut Keep) -> Vec<(LinkId, u8, Option<usize>)> {
@@ -85,7 +85,7 @@ async fn answers_of_the_search_come_with_their_link() {
     let reply = |t: [u8; 8], n: Option<usize>| NetMsg::BundleReply { invite_tag: t, bundle: n.map(|n| vec![0; n]) };
     a.fetch_recovery(vec![FIRST], &[], &[]);
     a.relay_peers.insert(1);
-    a.anchors.push(AnchorLink { link: 2, relay_node_key: [2; 32], addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1), full: false });
+    a.anchors.push(AnchorLink { link: 2, relay_node_key: [2; 32], addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1), full: false, kept: Vec::new() });
     events(&mut keep);
     for l in 1..=3 {
         a.on_net_msg(l, reply(FIRST, Some(5)));
@@ -95,8 +95,11 @@ async fn answers_of_the_search_come_with_their_link() {
     assert_eq!(answers(&mut keep), vec![(1, 1, Some(5)), (2, 1, Some(5)), (1, 1, None)], "link 3 showed no relay's hello; nobody was asked for the second piece");
     // the further pieces, of one holder; each answer once
     let before = [sent(&a, 1), sent(&a, 2)];
-    a.ask_pieces(1, vec![SECOND, OTHER]);
-    a.ask_pieces(9, vec![SECOND]);
+    a.ask_pieces(1, Some(FIRST), vec![SECOND, OTHER]);
+    let how: Vec<_> = std::mem::take(&mut a.said).into_iter().rev().take(2).map(|(_, m)| m).collect();
+    assert_eq!(how, [OTHER, SECOND].map(|tag| NetMsg::FetchPiece { first: FIRST, tag }));
+    a.ask_pieces(1, None, vec![]);
+    a.ask_pieces(9, Some(FIRST), vec![SECOND]);
     assert!(!a.pieces_asked.iter().any(|(l, _)| *l == 9), "there is no such link");
     assert_eq!([sent(&a, 1) - before[0], sent(&a, 2) - before[1]], [2, 0]);
     a.on_net_msg(2, reply(SECOND, Some(7)));
@@ -105,11 +108,11 @@ async fn answers_of_the_search_come_with_their_link() {
     a.on_net_msg(1, reply(OTHER, None));
     assert_eq!(answers(&mut keep), vec![(1, 2, Some(8)), (1, 3, None)]);
     // the search is over
-    a.ask_pieces(1, vec![SECOND]);
+    a.ask_pieces(1, Some(FIRST), vec![SECOND]);
     a.fetch_recovery(vec![], &[], &[]);
     a.on_net_msg(1, reply(SECOND, Some(8)));
     a.on_net_msg(1, reply(FIRST, Some(5)));
-    a.ask_pieces(1, vec![OTHER]);
+    a.ask_pieces(1, Some(FIRST), vec![OTHER]);
     a.on_net_msg(1, reply(OTHER, Some(5)));
     assert_eq!(answers(&mut keep), vec![]);
 }
@@ -127,7 +130,7 @@ async fn a_held_backup_and_a_cached_bundle_under_one_tag_take_turns() {
     let mut held = |a: &mut Actor<Quiet>, link: LinkId, tag: [u8; 8]| {
         let before = sent(a, link);
         a.on_net_msg(link, NetMsg::FetchBundle { invite_tag: tag });
-        let told = events(&mut keep).iter().any(|e| matches!(e, NetEvent::PieceAsked { link: l, tag: t } if *l == link && t.0 == tag));
+        let told = events(&mut keep).iter().any(|e| matches!(e, NetEvent::PieceAsked { link: l, ask: None, tag: t } if *l == link && t.0 == tag));
         assert_eq!(sent(a, link) - before, u16::from(!told), "one answer");
         told
     };

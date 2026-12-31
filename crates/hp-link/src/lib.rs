@@ -18,7 +18,7 @@ pub mod tap;
 pub mod tls;
 
 pub use identity::{instance_name, NodeId, NodeIdentity};
-pub use manager::{LinkEvent, LinkId, LinkManager, ManagerConfig, ManagerHandle};
+pub use manager::{DeviceKey, LinkEvent, LinkId, LinkManager, ManagerConfig, ManagerHandle};
 pub use quic::{CloseReason, LinkError, QuicLink, QuicNode};
 
 /// Link kinds (HLD §7.1). M3 builds `Lan`; M4 adds the internet kinds (spec N8): a direct QUIC

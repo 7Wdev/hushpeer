@@ -78,6 +78,8 @@ pub(crate) struct Step {
     /// What an own device's `ContactAdded` took from what this device had of a contact
     /// (`Answer::contact`): the sessions, rows and bundles this run holds of it go too.
     pub contacts: Vec<ContactNews>,
+    /// The outbox rows that own devices' `Block`s took (`Answer::waiting`, M5a §5.3).
+    pub waiting: hp_identity::own_again::Dropped,
     /// M5a §6.1: an own device's `SYNC` was heard that can matter to the backup's posting (a
     /// change of its contents, or a post).
     pub backup: bool,
@@ -547,6 +549,8 @@ impl Repair {
             out.effects.extend(a.effects);
             out.mailbox.push(a.mailbox);
             out.contacts.extend(a.contact);
+            out.waiting.rows.extend(a.waiting.rows);
+            out.waiting.bundles.extend(a.waiting.bundles);
             if a.confirm {
                 self.confirm.insert(peer);
             }

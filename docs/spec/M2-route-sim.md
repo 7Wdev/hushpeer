@@ -378,7 +378,7 @@ H  hold      otherwise
 
 - **Terminal copies** *(E2, corrected by F1)*: before its case-G transfers on a link, the sender queues `GatewayIds` listing their `bundle_id`s (at plan time in chunks of 64; a G decided later without an announcement gets its own `GatewayIds` first). The receiver flags only listed bundles `via_gateway`. Such a copy takes part only in the oracle exchange (§12.6) and in case D; L, G, R and F never apply to it. Unlisted copies are ordinary. A listed id that never arrives is ignored. The frame `flags` byte stays reserved.
 - **P with gossip** *(E1)*: case P and admission also refuse a bundle whose commit is in the gossip table.
-- **`hops_left`**: a transfer by D, L, G, R or F sends `hops_left − 1`. A bundle with `hops_left = 0` is sent only by D and D'.
+- **`hops_left`** *(since 2026-12-30, `docs/reports/spec-audit.md`, fault 5)*: a transfer by D, L, G, R or F sends `hops_left − 1`, but not while the value is `BUNDLE_HOPS_INITIAL`. The author sends that value as it is, and whoever hands it on takes one off in one case of `FIRST_HOP_ONE_IN` = 16 (`hp-route` `params.rs`, node-local, provisional), drawn from the injected `Rng`. Until then each transfer took one off, so the author sent 31 and nobody else did: every neighbour could read who wrote a bundle (HLD §9.1). A bundle with `hops_left = 0` is sent only by D and D'.
 - **Effect timing.** A case's effect on `copies`, deletion and flags happens when the bundle frame is sent within the budget (§6.5). A transfer still queued when the link drops has no effect.
 
 ### 7.3 Case D first
@@ -624,7 +624,7 @@ hp-sim scale     [--devices 2000]
 | bytes per contact | sealed bytes per contact (both directions), mean and 95th percentile, split by message type |
 | sizes | encoded `Interest`, `SketchReply` and `Reach` sizes, mean and maximum; sketch fill per bucket |
 | store fill | the maximum of `used / quota` per store kind, over all nodes and steps |
-| hops used | `hops_initial − hops_left` of each delivered bundle: the distribution and its maximum (check 10) |
+| hops used | `hops_initial − hops_left` of each delivered bundle: the distribution and its maximum (check 10). Since 2026-12-30 the hand-overs of the first value mostly don't count (§7.2, `hops_left`), so it's less than the way was long |
 | probes | `PathProbe`s sent, dead ends, dead-end rate (check 2) |
 | ack rule comparison | the whole table rerun with the spike's gossip acks (full ack-set exchange at every contact, ideal verification) beside the production rule (answer B) |
 

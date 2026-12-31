@@ -123,3 +123,44 @@ async fn symmetric_to_symmetric_connects_through_the_relay() {
         n.shutdown();
     }
 }
+
+/// A device that starts publishes a record without anchors, and one with them once it has some. Its contact,
+/// which found the first, goes by the anchor as soon as it finds the second: not only when its race begins its next
+/// round, a minute after the last one failed.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_record_that_names_an_anchor_at_last_is_used_at_once() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 200), None);
+    let sym = |pubip| world.add_nat(NatCfg::new(Mapping::AddressPortDependent, Filtering::AddressPortDependent), pubip, None);
+    let ha = world.add_host(Ipv4Addr::new(10, 0, 0, 2), Some(sym(Ipv4Addr::new(192, 0, 2, 11))));
+    let hb = world.add_host(Ipv4Addr::new(10, 0, 0, 2), Some(sym(Ipv4Addr::new(192, 0, 2, 12))));
+    let cfg = |relay| {
+        let mut c = NetConfig::new(false);
+        c.relay = relay;
+        c.pow_bits = 4;
+        c
+    };
+    world.block(hb, hr);
+    let mut r = SimNode::start(&world, &store, hr, cfg(true), 9);
+    let mut na = SimNode::start(&world, &store, ha, cfg(false), 1);
+    let mut nb = SimNode::start(&world, &store, hb, cfg(false), 2);
+    for (n, s) in [(&r, 9), (&na, 1), (&nb, 2)] {
+        n.net.send(NetCmd::SetOwn(own(s)));
+    }
+    assert!(ev(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await);
+    assert!(ev(&mut na.events, 120, |e| matches!(e, NetEvent::Anchored { .. })).await, "A anchored");
+    assert!(ev(&mut nb.events, 60, |e| matches!(e, NetEvent::Published { ok: true, .. })).await);
+    let t0 = tokio::time::Instant::now();
+    na.net.send(NetCmd::SetContacts(vec![contact(2)]));
+    assert!(ev(&mut na.events, 10, |e| matches!(e, NetEvent::Looked { found: true, .. })).await, "the record without anchors");
+    world.unblock(hb, hr);
+    assert!(ev(&mut nb.events, 40, |e| matches!(e, NetEvent::Anchored { .. })).await, "B anchored");
+    let anchored = t0.elapsed().as_secs_f64();
+    let up = relayed_up(&mut na.link_events, 200).await;
+    eprintln!("B anchored after {anchored:.1} s, the relayed leg after {:.1} s (simulated)", t0.elapsed().as_secs_f64());
+    assert!(up.is_some() && t0.elapsed() < Duration::from_secs(45));
+    for n in [&r, &na, &nb] {
+        n.shutdown();
+    }
+}

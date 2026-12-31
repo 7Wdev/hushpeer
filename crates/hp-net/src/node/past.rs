@@ -111,6 +111,11 @@ impl Past {
         AnchorsHad(v)
     }
 
+    /// Whether an anchor was at `addr` before.
+    pub(super) fn had_at(&self, addr: &SocketAddrV4) -> bool {
+        self.at.contains_key(addr)
+    }
+
     /// `peer` answered at `addr`. Whether an anchor was there before, so that its hello matters.
     pub(super) fn answered(&mut self, addr: SocketAddrV4, peer: NodeId) -> bool {
         self.at.contains_key(&addr) && !self.peers.contains(&peer) && self.unproven.insert(peer)
@@ -156,17 +161,37 @@ impl<D: DhtApi> Actor<D> {
         if let Some(had) = tell {
             let _ = self.events.send(NetEvent::AnchorsHad(had));
         }
-        self.dial_holders(due);
+        self.dial_holders(due, None);
+    }
+
+    /// The hello of `peer` that came before it was known whether it matters.
+    pub(super) fn early_hello(&mut self, peer: &NodeId) -> Option<RelayHello> {
+        let links: Vec<LinkId> = self.netlinks.iter().filter(|(_, n)| n.peer == *peer).map(|(id, _)| *id).collect();
+        links.iter().find_map(|l| self.past.early.remove(l))
     }
 
     /// `peer` answered where an anchor was before: its hello, if it is here already, is checked now.
     pub(super) fn past_answered(&mut self, peer: NodeId) {
-        let links: Vec<LinkId> = self.netlinks.iter().filter(|(_, n)| n.peer == peer).map(|(id, _)| *id).collect();
-        if let Some(h) = links.iter().find_map(|l| self.past.early.remove(l)) {
+        if let Some(h) = self.early_hello(&peer) {
             let valid = relay_id::verify_hello(&h, &peer, relay_id::week_of(now_ms() / 1000), self.cfg.pow_bits);
             if self.past.checked(&peer, valid) {
-                self.tell_anchor_links();
+                self.back_at(&peer);
             }
+        }
+    }
+
+    /// `peer`, an anchor of before, is on a link and has shown that it is a relay. What waits there is for
+    /// the clients of its tags, and since its last start this device has another node key. So it
+    /// registers there at once, and doesn't wait until its search for anchors is over.
+    pub(super) fn back_at(&mut self, peer: &NodeId) {
+        self.tell_anchor_links();
+        let links: Vec<LinkId> = self.netlinks.iter().filter(|(id, n)| n.peer == *peer && !self.anchors.iter().any(|a| a.link == **id)).map(|(id, _)| *id).collect();
+        // (one link to it is enough: the anchor knows its clients by their node key)
+        if self.wants_anchors()
+            && !self.anchors.iter().any(|a| a.relay_node_key == *peer)
+            && let Some(l) = links.first()
+        {
+            self.register(*l);
         }
     }
 

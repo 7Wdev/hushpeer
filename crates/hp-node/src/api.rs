@@ -4,7 +4,7 @@
 use std::fmt;
 
 /// The API version (M3 spec §7.1): a changed field bumps it; new commands and events do not.
-pub const API_VERSION: u32 = 2;
+pub const API_VERSION: u32 = 3;
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -195,8 +195,10 @@ pub enum Command {
     /// it is over. Until then it backs nothing up itself and `LinkDevice` is refused
     /// (`ErrorKind::Restoring`).
     RestoreAccount { words: Phrase, display_name: String },
-    /// The account's 24 words (`Event::Phrase`; needs user authentication on a real device).
-    ShowPhrase,
+    /// The account's 24 words (`Event::Phrase`). `auth` unlocks the account slot for this command
+    /// alone (M3 §7.3), as for `ConfirmLink`: a minute with the unlocked app shows no words. A wrong
+    /// one gives `Error { NotAllowed }` and changes nothing.
+    ShowPhrase { auth: Secret },
     CreateInvite { reusable: bool },
     RevokeInvite { id: i64 },
     OpenInvite { link: String },
@@ -231,6 +233,18 @@ pub enum Command {
     /// (`excluded`), or lets it in again. If it is one now, the next check releases it. Whom this
     /// device serves stays as it is. Answered by an event only if it fails.
     ExcludeMailbox { conv: ConvId, excluded: bool },
+    /// HLD §5.3, M1a §10: the safety code of the contact of `conv` (`Event::SafetyCode`), for the two
+    /// users to compare outside this app. `NotYet` while nothing has proven that the contact's
+    /// device is of that account (M1a §6.9): an equal code would say nothing of who writes.
+    ShowSafetyCode { conv: ConvId },
+    /// M1a §10: the user compared the safety code (`verified`), or takes that back. The own other
+    /// devices get it. Answered by `Event::ContactChanged`; asking for what is so already does nothing.
+    /// `NotYet` as for `ShowSafetyCode`.
+    SetVerified { conv: ConvId, verified: bool },
+    /// M1a §9: this account's own name for the contact of `conv`, which the contact never hears of;
+    /// empty takes it away. As every name it is normalised, and at most 64 bytes. The own other
+    /// devices get it. Answered by `Event::ContactChanged`.
+    SetNickname { conv: ConvId, nickname: String },
     /// M5a §3.4: ends a leave under way at once (after `LeaveWaiting`): the keys here go without
     /// waiting any longer, and `Left` follows. **No other device may know that this one left:** the
     /// own other devices and the contacts then still list it, until one of the own devices removes
@@ -250,9 +264,10 @@ pub enum Command {
     JoinWithCode { code: Secret, label: String },
     /// M5a §2.4 (N): accept or decline the account shown (`Event::LinkAccount`).
     ConfirmJoin { accept: bool },
-    /// M5a §2.4 (E): the six digits shown on the new device, typed on this one; the user
-    /// authentication is the platform's, as for `ShowPhrase`.
-    ConfirmLink { digits: u32, copy_history: bool },
+    /// M5a §2.4 (E): the six digits shown on the new device, typed on this one. `auth` unlocks the
+    /// account slot for this command alone (§3.5): a minute with the unlocked app links no device.
+    /// A wrong one gives `Error { NotAllowed }` and changes nothing, so no try of the digits either.
+    ConfirmLink { digits: u32, copy_history: bool, auth: Secret },
     /// M5a §2.6 (either side): stop a link before its commit point.
     CancelLink,
     /// Tests only (`sim`, the simulator's step 8 tests): closes the link the device link runs on,
@@ -314,7 +329,12 @@ pub struct MessageItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConversationItem {
     pub conv: ConvId,
+    /// The name the contact gives itself.
     pub display_name: String,
+    /// The user's own name for the contact (`Command::SetNickname`), to show in place of the other.
+    pub nickname: Option<String>,
+    /// The user compared the safety code (`Command::SetVerified`).
+    pub verified: bool,
     pub disappear_s: u32,
     pub last_ms: u64,
 }
@@ -404,6 +424,13 @@ pub enum Event {
     /// the contact, if there is one, is as it was.
     ClaimSettled { conv: ConvId, proven: bool },
     ContactAdded { conv: ConvId, display_name: String },
+    /// The user's own name for a contact or its verified mark changed, here or on an own other
+    /// device: both, as they are now.
+    ContactChanged { conv: ConvId, nickname: Option<String>, verified: bool },
+    /// The answer to `ShowSafetyCode` (M1a §10): the same 12 words, and the same 40 digits in groups
+    /// of 4, on both sides. The app shows one of the two forms. If the other side's differ,
+    /// somebody is in between, and the app says so before it offers anything else.
+    SafetyCode { conv: ConvId, words: Vec<String>, digits: String, verified: bool },
     /// M4 §15.21: an invite was opened; `conv` is the inviter's conversation. Messages sent to it
     /// before the contact exists are first messages: queued until the request goes, then sent in
     /// the new session right after it (HLD §5.3). The inviter sees them once it accepts.
@@ -417,7 +444,8 @@ pub enum Event {
     /// The answer to `ShowPhrase`.
     Phrase(Phrase),
     /// M5a §3.2, §3.3: an own device was revoked. A device whose vault was open to someone can
-    /// still sign a newer manifest (`root_exposed_if_unlocked`, always true): the UI says so.
+    /// still sign a newer manifest (`root_exposed_if_unlocked`, always true): the UI says so. Every
+    /// other own device says it too, when it takes the manifest without the device.
     DeviceRevoked { device: DeviceId, root_exposed_if_unlocked: bool },
     /// M5a §3.4: this device is leaving its account and waits. Sent when what it waits for changes,
     /// and at every start until it ends. The app says so and offers `EraseNow`.
@@ -501,7 +529,9 @@ pub enum Event {
     /// M5a §2.4 (N, orch 2026-12-17): the account offered, after E's user typed the digits.
     LinkAccount { account_name: String, existing_label: String, device_count: u8 },
     LinkProgress { stage: LinkStage },
-    /// M5a §2.5 (E, the commit point): the new device is in the account, published.
+    /// M5a §2.5 (E, the commit point): the new device is in the account, published. Every other own
+    /// device says it too, when it takes the manifest that adds the device (§8). There `label` can be
+    /// empty: it comes by the sync, and `ListOwnDevices` shows it then.
     DeviceAdded { device: DeviceId, label: String },
     /// E: the new device confirmed. N: its store is in place and the account opened (then
     /// `AccountReady`).

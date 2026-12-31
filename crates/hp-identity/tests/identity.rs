@@ -195,6 +195,30 @@ fn single_use_first_valid_request_wins() {
     assert_eq!(account::contact_state(&inv.store, &r1.account.account_id).unwrap(), Some(false));
 }
 
+/// §6.5 step 5: whoever has the link can write any account into the request, the inviter's own too.
+/// Nothing is stored of that, and the link stays open for an honest one.
+#[test]
+fn a_request_in_the_inviters_own_name_is_dropped() {
+    for kind in [InviteKind::SingleUse, InviteKind::Reusable] {
+        let mut a = Node::new(&format!("own-name-{kind:?}"), 40);
+        let b = Node::new(&format!("own-name-r-{kind:?}"), 41);
+        let mut rng = TestRng::seeded(50);
+        let mut opener = StubOpener { opened: 0 };
+        let (_, link, bundle) = invite(&mut a, kind, None);
+        let rows = |a: &Node| ["request", "contact", "invite_used"].map(|t| a.store.conn().query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap());
+        let before = rows(&a);
+        let own = Req { requester_id: a.account.account_id, ..Req::from_node(&b, "Alice") };
+        let req = make_request(&link, &bundle, &own, &mut rng);
+        let r = account::process_request(&mut a.store, &a.account, &req, &mut opener, T0, &mut a.rng).unwrap();
+        assert!(matches!(r, (RequestOutcome::Dropped("own account"), None)), "{kind:?}: {r:?}");
+        assert_eq!(opener.opened, 1, "{kind:?}: control: everything before that step held");
+        assert_eq!(rows(&a), before, "{kind:?}: nothing is stored");
+        let req = make_request(&link, &bundle, &Req::from_node(&b, "Bob"), &mut rng);
+        let r = account::process_request(&mut a.store, &a.account, &req, &mut opener, T0, &mut a.rng).unwrap();
+        assert!(matches!(r.0, RequestOutcome::AcceptedProvisional { .. } | RequestOutcome::Stored { .. }), "{kind:?}: control: an honest one: {r:?}");
+    }
+}
+
 #[test]
 fn single_use_requires_postage_and_respects_expiry() {
     let mut inv = Node::new("su-postage", 14);

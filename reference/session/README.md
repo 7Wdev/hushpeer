@@ -217,11 +217,11 @@ From `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (§4.4, §7.4–§7.7) and 
   - §4.2's receive rules with the widened sender rule;
   - Block and Unblock with the named id, removals and `sync_gone`, the kind 7 order;
   - pace, the quiet stop and the end-of-hour digest.
-- **`sync_tests.py`:** 59 rejection and rule tests.
+- **`sync_tests.py`:** rejection and rule tests, 16 of them on "a block closes what was before it" (§4.3, 2026-12-30).
 - **`sync_fuzz.py`:** the Stand-in's convergence fuzz (issue #1), with the orphan rule built into `sync_sm.py`. Run it as `python sync_fuzz.py 400 -`, `… 400 - small` or `… 400 - long`.
   - It uses BLAKE2b in place of BLAKE3 for speed, so it tests convergence, not bytes.
   - 400 seeds × 3 lengths: 0 of 1,200 runs fail to converge, in both the normal and the small-page setting.
-  - Each run also checks that the end block state is the one the ops made say (Q-S17).
+  - Each run also checks that the end block state is the one the ops made say (Q-S17), and that a contact is who has a row, isn't blocked, and was added after the last block of the account.
   - `long` shows only digest-only residue: the known kinds 4 and 11, and kind 5 after a lone Unblock (Q-S20). The block state agrees on every device (Q-S19: "blocks wrong" 0 of 1,200).
   - `python sync_fuzz.py orders 1000`: the random-order block property (Q-S17), 1,000 op sets, the Cloud helper's case first; 0 failures.
 - **`sync_vectors.py`** writes `../vectors/m5a-sync.kat` (2.4 MB, deterministic):

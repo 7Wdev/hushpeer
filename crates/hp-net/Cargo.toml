@@ -22,3 +22,5 @@ subtle = { workspace = true }
 
 [dev-dependencies]
 hp-crypto = { workspace = true, features = ["test-rng"] }
+# a paused clock for the tests of lookups that take seconds
+tokio = { workspace = true, features = ["test-util"] }

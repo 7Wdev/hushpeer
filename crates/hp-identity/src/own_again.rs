@@ -76,8 +76,8 @@ impl OwnRef {
     }
 }
 
-/// What [`reseal`] dropped.
-#[derive(Default)]
+/// Outbox rows that were dropped: by [`reseal`], or for an account that was blocked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Dropped {
     /// The outbox rows, those not built yet included (one may be building now).
     pub rows: Vec<i64>,

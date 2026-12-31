@@ -289,7 +289,7 @@ impl Setup {
         let code = self.a().wait(30, "code", |e| if let Event::LinkCode { code } = e { Some(code.clone()) } else { None });
         n.tx.send(Command::JoinWithCode { code, label: "phone".into() });
         let digits = n.wait(60, "digits", |e| if let Event::LinkDigits { digits } = e { Some(*digits) } else { None });
-        self.a().tx.send(Command::ConfirmLink { digits, copy_history: history });
+        self.a().tx.send(Command::ConfirmLink { digits, copy_history: history, auth: hp_node::api::Secret::new("any".into()) });
         n.wait(60, "account offered", |e| matches!(e, Event::LinkAccount { .. }).then_some(()));
         let t = Instant::now();
         n.tx.send(Command::ConfirmJoin { accept: true });

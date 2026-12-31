@@ -152,15 +152,15 @@ elif WHAT == "learn":
         batches += [some[i : i + BATCH] for i in range(0, len(some), BATCH)]
     rng.shuffle(batches)
     steps = len(batches)
-    rate = optax.warmup_cosine_decay_schedule(0, 6e-5 if table.shape[1] < 768 else 3e-5, min(100, steps // 10), steps, 3e-6)
+    rate = optax.warmup_cosine_decay_schedule(
+        0, 6e-5 if table.shape[1] < 768 else 3e-5, min(100, steps // 10), steps, 3e-6
+    )
     optimiser = optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(rate, weight_decay=0.01))
     learns = dict(top=jax.tree.map(lambda a: a[FROZEN:], p["layers"]), head=p["head"])
     stays = dict(low=jax.tree.map(lambda a: a[:FROZEN], p["layers"]), emb=p["emb"])
 
     def join(learns, stays):
-        layers = jax.tree.map(
-            lambda a, b: jnp.concatenate([jax.lax.stop_gradient(a), b]), stays["low"], learns["top"]
-        )
+        layers = jax.tree.map(lambda a, b: jnp.concatenate([jax.lax.stop_gradient(a), b]), stays["low"], learns["top"])
         return dict(emb=stays["emb"], layers=layers, head=learns["head"])
 
     @jax.jit

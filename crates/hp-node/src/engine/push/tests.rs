@@ -341,9 +341,16 @@ fn false_claims_cost_little_and_keep_nobody_out() {
         }
         w.r.e.commit_and_release();
     };
-    // R's own beacon is not due while this runs
-    w.later(4 * 60_000);
-    w.net.step(R, &mut w.r, w.t);
+    // R reads M by itself too, since it was not found: after the last of these the next is an hour off.
+    // And R's own beacon is not due while this runs
+    for wait in [restore::RESTORE_SEARCH_MS, 5 * 60_000, 15 * 60_000] {
+        w.later(wait);
+        w.net.reads.clear();
+        w.net.step(R, &mut w.r, w.t);
+        assert_eq!(w.net.reads.get(&R), Some(&2), "control: M's turn, {wait} ms on");
+    }
+    // a claim that comes in the same instant as that read ends is taken to be answered by it
+    w.later(1_000);
     let mut reads = Vec::new();
     for n in 0..9u8 {
         claim(&mut w, if n == 0 { mk.1 } else { [n; 16] }, 100 + n);
@@ -845,19 +852,19 @@ fn a_notice_waits_for_the_pull_the_beacon_and_the_race() {
     let t = w.t;
     let live = w.r.live();
     live.push.looked_ms = 0;
-    live.push_work(t, &mut rng);
-    live.push_work(t + RACE_MS - 1, &mut rng);
+    live.push_work(t, t, &mut rng);
+    live.push_work(t + RACE_MS - 1, t + RACE_MS - 1, &mut rng);
     assert_eq!(live.out.iter().filter(|r| r.kind == KIND_NOTICE).count(), 0, "the race goes on");
     // another contact's beacon is still to be read
     live.beacon.restored([[9; 32]].into_iter());
-    live.push_work(t + RACE_MS + LOOK_MS, &mut rng);
+    live.push_work(t + RACE_MS + LOOK_MS, t + RACE_MS + LOOK_MS, &mut rng);
     assert_eq!(live.out.iter().filter(|r| r.kind == KIND_NOTICE).count(), 0, "the pull goes on");
     live.beacon.restored(std::iter::empty());
     live.beacon.heard(&hp_net::node::NetEvent::Anchors(hp_net::node::Anchors(vec![])), t);
-    live.push_work(t + RACE_MS + 2 * LOOK_MS, &mut rng);
+    live.push_work(t + RACE_MS + 2 * LOOK_MS, t + RACE_MS + 2 * LOOK_MS, &mut rng);
     assert_eq!(live.out.iter().filter(|r| r.kind == KIND_NOTICE).count(), 0, "no anchor");
     live.beacon.heard(&hp_net::node::NetEvent::Anchors(hp_net::node::Anchors(anchors)), t);
-    live.push_work(t + RACE_MS + 3 * LOOK_MS, &mut rng);
+    live.push_work(t + RACE_MS + 3 * LOOK_MS, t + RACE_MS + 3 * LOOK_MS, &mut rng);
     assert_eq!(live.out.iter().filter(|r| r.kind == KIND_NOTICE).count(), 1);
     assert_eq!(restore::restored_accounts(&live.store).unwrap(), [mk], "until that is written");
     live.out.clear();
@@ -897,7 +904,7 @@ fn notices_go_in_the_backups_order_some_at_a_time() {
     for i in 1..=6 {
         let now = t + i * LOOK_MS;
         let live = w.r.live();
-        live.push_work(now, &mut rng);
+        live.push_work(now, now, &mut rng);
         let n: Vec<[u8; 32]> = live.out.iter().filter(|r| r.kind == KIND_NOTICE).filter_map(|r| r.to_account).collect();
         assert!(n.len() <= NOTICES_MAX);
         to.extend(n);

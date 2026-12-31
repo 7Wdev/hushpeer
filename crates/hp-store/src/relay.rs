@@ -733,7 +733,8 @@ impl RelayStore {
         Ok(n == 0)
     }
 
-    /// Deletes every item whose `expires_ms` has passed; returns the count.
+    /// Deletes every item whose `expires_ms` has passed; returns the count. No product code calls
+    /// it: the router drops what it holds itself, and [`Self::expire_sets`] the backups.
     pub fn expire(&mut self, now_ms: u64) -> Result<u32> {
         let tx = self.conn.transaction()?;
         let rows: Vec<(i64, i64)> = {
@@ -749,6 +750,23 @@ impl RelayStore {
         tx.execute("DELETE FROM item WHERE expires_ms <= ?1", [now_ms as i64])?;
         tx.commit()?;
         Ok(rows.len() as u32)
+    }
+
+    /// Deletes what is held of backups whose time is over (M5a §6.1: 90 days after their week), and says
+    /// how many pieces. The items of the other buckets are the router's to drop, which counts them too.
+    pub fn expire_sets(&mut self, now_ms: u64) -> Result<u32> {
+        let rows: Vec<(i64, Vec<u8>)> = {
+            let mut st = self.conn.prepare_cached("SELECT i.bucket_id, i.item_id FROM item i CROSS JOIN bucket b ON b.bucket_id = i.bucket_id WHERE b.kind = ?1 AND i.expires_ms <= ?2")?;
+            let it = st.query_map(params![BucketKind::Recovery as i64, now_ms as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            it.collect::<core::result::Result<_, _>>()?
+        };
+        let ids: Vec<(i64, [u8; 16])> = rows.iter().filter_map(|(b, id)| Some((*b, id.as_slice().try_into().ok()?))).collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let ops: Vec<RelayOp<'_>> = ids.iter().map(|(bucket, item_id)| RelayOp::Remove { bucket: *bucket, item_id }).collect();
+        self.apply(&ops)?;
+        Ok(ids.len() as u32)
     }
 
     /// Bytes charged to a bucket.
@@ -1110,7 +1128,11 @@ mod set_tests {
         r.check_invariant().unwrap();
         // a new post is taken, however old: nothing is held
         assert!(put(&mut r, A, (W - 9, at(W - 9), D1), 1, 1));
-        assert_eq!(r.expire(NOW + HOLD).unwrap(), 4);
+        assert_eq!(r.expire_sets(NOW + HOLD - 1).unwrap(), 0);
+        let old = r.used(m).unwrap();
+        assert_eq!(r.expire_sets(NOW + HOLD).unwrap(), 3);
+        assert_eq!((r.recovery_tags(0).unwrap(), r.used(m).unwrap()), (vec![], old), "the mailbox is the router's");
+        assert_eq!(r.expire(NOW + HOLD).unwrap(), 1);
         assert_eq!(r.held_set(B, NOW).unwrap(), None);
         r.check_invariant().unwrap();
     }
