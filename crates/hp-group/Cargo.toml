@@ -10,6 +10,7 @@ publish = false
 hp-crypto = { workspace = true }
 hp-wire = { workspace = true }
 rand_core = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 hp-crypto = { workspace = true, features = ["test-rng"] }

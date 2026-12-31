@@ -5,9 +5,11 @@
 
 use zeroize::Zeroize;
 
+use crate::aead::{RandomNonceAead, RANDOM_NONCE_OVERHEAD};
 use crate::error::CryptoError;
 use crate::kdf::{derive_key, hash, keyed_hash};
 use crate::labels::{self, external, Label};
+use crate::params::{AEAD_TAG_LEN, XNONCE_LEN};
 use crate::secret::SecretBytes;
 use crate::sig::{bound_message, Ed25519PublicKey, Ed25519Signature, Ed25519SigningKey, HybridSigningKey};
 
@@ -119,6 +121,33 @@ pub fn message_key(ck: &SecretBytes<32>) -> (SecretBytes<32>, [u8; 24]) {
     mk.as_mut().copy_from_slice(a);
     nonce.copy_from_slice(b);
     (mk, nonce)
+}
+
+/// Seals what an envelope `0x17` carries: `out` is 16 B longer than `plain`. **The nonce comes with
+/// the key** ([`message_key`]), so each chain key may seal one plaintext and never a second.
+pub fn seal_message(mk: &SecretBytes<32>, nonce: &[u8; XNONCE_LEN], ad: &[u8], plain: &[u8], out: &mut [u8]) -> Result<(), CryptoError> {
+    if out.len() != plain.len() + AEAD_TAG_LEN {
+        return Err(CryptoError::InvalidLength);
+    }
+    let mut buf = vec![0u8; plain.len() + RANDOM_NONCE_OVERHEAD];
+    aead(mk).seal_with_nonce(nonce, ad, plain, &mut buf)?;
+    out.copy_from_slice(&buf[XNONCE_LEN..]);
+    Ok(())
+}
+
+/// Opens it again. Nothing of it is anybody's before its signature holds ([`verify_message`]). On a
+/// failure `out` is zeroed.
+pub fn open_message(mk: &SecretBytes<32>, nonce: &[u8; XNONCE_LEN], ad: &[u8], sealed: &[u8], out: &mut [u8]) -> Result<(), CryptoError> {
+    let mut buf = Vec::with_capacity(XNONCE_LEN + sealed.len());
+    buf.extend_from_slice(nonce);
+    buf.extend_from_slice(sealed);
+    aead(mk).open(ad, &buf, out).map(|_| ())
+}
+
+fn aead(mk: &SecretBytes<32>) -> RandomNonceAead {
+    let mut k = SecretBytes::<32>::zero();
+    k.as_mut().copy_from_slice(mk.expose_secret());
+    RandomNonceAead::new(k)
 }
 
 /// The next chain key. The one before is to be wiped once this is stored.
@@ -317,6 +346,24 @@ mod tests {
         assert_ne!(place(&e, &[1; 32], &[3; 16]), place(&e, &[2; 32], &[3; 16]));
         assert_ne!(ack_key(&s(1), &[7; 32], &[1; 32], &[3; 16]).expose_secret(), ack_key(&s(1), &[7; 32], &[2; 32], &[3; 16]).expose_secret());
         assert_ne!(cut_id(&[0; 8], &[1; 32], &[3; 16]), cut_id(&[0; 8], &[2; 32], &[3; 16]));
+    }
+
+    #[test]
+    fn what_is_sealed_opens_under_its_key_nonce_and_place_alone() {
+        let (mk, nonce) = message_key(&s(1));
+        let mut sealed = [0u8; 21];
+        seal_message(&mk, &nonce, b"ad", b"hello", &mut sealed).unwrap();
+        let mut out = [0u8; 5];
+        open_message(&mk, &nonce, b"ad", &sealed, &mut out).unwrap();
+        assert_eq!(&out, b"hello");
+        let (other, n2) = message_key(&s(2));
+        for (k, n, ad) in [(&other, &nonce, &b"ad"[..]), (&mk, &n2, b"ad"), (&mk, &nonce, b"da")] {
+            assert!(open_message(k, n, ad, &sealed, &mut out).is_err());
+            assert_eq!(out, [0; 5]);
+        }
+        sealed[3] ^= 1;
+        assert!(open_message(&mk, &nonce, b"ad", &sealed, &mut out).is_err());
+        assert!(seal_message(&mk, &nonce, b"ad", b"hello", &mut [0; 20]).is_err());
     }
 
     #[test]
