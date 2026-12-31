@@ -2214,6 +2214,8 @@ impl Engine {
         // (g) invite bundles are for every opener: a consumed one is carried on for the others
         let outs = live.router.step(RIn::SetSharedTags(shared), now, &mut *self.plat.rng);
         live.handle_router(outs, now, &mut *self.plat.rng);
+        // a contact's key set may have changed, and the day
+        live.router_near(now, &mut *self.plat.rng);
         // M4: open invites and joins changed, so do their invite knocks
         self.net_sync();
     }
@@ -5864,6 +5866,32 @@ impl Live {
         // contact's on a LAN (M4 §15.15)
         outs.extend(self.router.step(RIn::SetBucketed(self.bound.iter().filter(|(l, k)| k.0 == own || !self.link_node.contains_key(l)).map(|(l, _)| *l).collect()), now, rng));
         outs.extend(self.router.step(RIn::SetBoundLinks(self.bound.keys().copied().collect()), now, rng));
+        self.handle_router(outs, now, rng);
+        self.router_near(now, rng);
+    }
+
+    /// M6 §7.4 rule 2: the router learns the tags of the contact device at the other end of each bound
+    /// LAN link, by the key set that this device has of it. Where that set was replaced over there, the
+    /// tags are in no filter that comes here, and what is written under them, a contact's first answer
+    /// after it was taken back too, would wait on the link that ends at its recipient.
+    fn router_near(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        let near: Vec<(u64, DevKey)> = self.bound.iter().filter(|(l, _)| !self.link_node.contains_key(l)).map(|(l, k)| (*l, *k)).collect();
+        let epoch = outbound::epoch_of(now);
+        let days = epoch.saturating_sub(u64::from(hp_wire::consts::TAG_LISTEN_EPOCHS) - 1)..=epoch;
+        let mut known = BTreeMap::new();
+        for (l, (acc, dev)) in near {
+            let own;
+            let key = if acc == self.account.account_id {
+                own = account::own_aks(&self.store, &self.account).ok().map(|s| SecretBytes::from_array(*s.tag_key.expose_secret()));
+                own.as_ref()
+            } else {
+                self.contacts.get(&acc).and_then(|c| c.tag_key.as_ref())
+            };
+            let Some(key) = key else { continue };
+            let tags = days.clone().flat_map(|e| [hp_crypto::TagKind::Device(&dev), hp_crypto::TagKind::Account].map(|t| hp_crypto::tag(key, t, e))).collect();
+            known.insert(l, tags);
+        }
+        let outs = self.router.step(RIn::SetNearKnown(known), now, rng);
         self.handle_router(outs, now, rng);
     }
 

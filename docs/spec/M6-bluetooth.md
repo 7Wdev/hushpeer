@@ -284,7 +284,7 @@ Anybody can: a changed app, or a small device in a doorway.
 
 **After a block (form A; the Stand-in, 8219597625).** The new key set gives new tags, but the old ones are listened on for `AKS_OLD_LISTEN`, 4 days, and the blocked person knows them. So:
 1. **The tags of a replaced set are in no filter that goes over a radio or LAN link,** from the step on that replaces it. That goes for each set that somebody knows who is out: by a block, by a removal, or by a revoked device, since a thief has the set as well. If anything else ever replaces a set, its old tags may stay (orch).
-2. **A neighbour whose link is bound to one of the user's devices needs no filter for it.** It holds the set, the old or the new one, and works out that device's tags itself: they count for case D on that link as if they stood in the filter. No new message. They never go into `R1` or the heard sketch: from those the blocked person could read that the user stands one phone further.
+2. **A neighbour whose link is bound to one of the user's devices needs no filter for it.** It holds the set, the old or the new one, and works out that device's tags itself: they count for case D on that link as if they stood in the filter. No new message. (Built for the LAN, 2026-12-31: `Input::SetNearKnown`.) They never go into `R1` or the heard sketch: from those the blocked person could read that the user stands one phone further.
 3. **What comes all the same is taken as ever:** a stranger who sprays a copy, or a mailbox. The device knows its old tags. A bundle that its session doesn't open is carried on like any other, so a made one tells nothing.
 4. The anchors on the internet keep the old tags for the 4 days, as today.
 

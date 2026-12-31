@@ -2690,6 +2690,42 @@ fn a_tag_shown_again_reaches_a_neighbour_who_is_there_already() {
     assert!(at(&a, 1));
 }
 
+/// Rule 2 of M6 §7.4: a writer who has the replaced key set of the one at the other end of a link knows
+/// that device's tags itself. What it writes under them goes there by case D, on that link only.
+#[test]
+fn what_a_contact_writes_under_a_hidden_tag_goes_to_it_on_the_link_that_ends_there() {
+    let mut rng = TestRng::seeded(64);
+    let (t, other) = (rand_tag(&mut rng), rand_tag(&mut rng));
+    let hides = |rng: &mut TestRng| {
+        let mut a = node(1, vec![]);
+        a.step(Input::NearLink(1), T0, rng);
+        a.step(Input::SetNearTags { hidden: vec![t, other], quiet: vec![] }, T0, rng);
+        a.step(Input::SetExtraTags(vec![t, other]), T0, rng);
+        a
+    };
+    // (the link is near for the writer too, the link that is known to end there, case D)
+    for (near, known, d) in [(true, Some(1), true), (true, Some(2), false), (true, None, false), (false, Some(1), false)] {
+        let (mut a, mut x) = (hides(&mut rng), node(9, vec![]));
+        let (id, no) = (own_under(&mut x, t, 1, T0, &mut rng), own_under(&mut x, other, 2, T0, &mut rng));
+        if near {
+            x.step(Input::NearLink(1), T0, &mut rng);
+        }
+        x.step(Input::SetNearKnown(known.map(|l| (l, vec![t])).into_iter().collect()), T0, &mut rng);
+        let s = contact(&mut [&mut x, &mut a], 1, T0, &mut rng, &|_, _| None);
+        assert_eq!(case_of(&s, id) == Some(Case::D), d, "near {near}, known {known:?}: {:?}", s.transfers);
+        assert!(!d || s.to_session.iter().any(|ts| ts.0 == 1 && ts.1 == id), "and is taken: {:?}", s.to_session);
+        assert_ne!(case_of(&s, no), Some(Case::D), "a tag that it doesn't know as that device's");
+    }
+    // the number of a link that is down may be anybody's next time
+    let (mut a, mut x) = (hides(&mut rng), node(9, vec![]));
+    let id = own_under(&mut x, t, 1, T0, &mut rng);
+    x.step(Input::SetNearKnown([(1, vec![t])].into_iter().collect()), T0, &mut rng);
+    x.step(Input::LinkDown { link: 1 }, T0, &mut rng);
+    x.step(Input::NearLink(1), T0, &mut rng);
+    let s = contact(&mut [&mut x, &mut a], 1, T0, &mut rng, &|_, _| None);
+    assert_ne!(case_of(&s, id), Some(Case::D));
+}
+
 /// Whoever has a link knows the tag of its bundle's pieces. A neighbour who asks for them gets none from the
 /// link's owner while it isn't shown, and doesn't see them listed; a carrier who has them gives them.
 #[test]

@@ -214,6 +214,11 @@ pub enum Input {
     /// this device's own bundles aren't listed on a near link and don't go over it, either: whoever asked for them
     /// by the tag would have them from the link's owner. Replaces both sets.
     SetNearTags { hidden: Vec<[u8; 8]>, quiet: Vec<[u8; 8]> },
+    /// M6 §7.4 rule 2: near links with the tags of the contact device each is proven to be to, by the
+    /// key set that this device has of it. That may be a replaced one, whose tags are in no filter for a
+    /// neighbour (`SetNearTags` over there). On that link they count as if they stood in its filter, and
+    /// nowhere else: not in `R1`, nor in the heard sketch. Replaces the set.
+    SetNearKnown(BTreeMap<LinkId, Vec<[u8; 8]>>),
     /// M4 §6.1, sender: the links to this device's anchors, which take its bundles to the recipients'
     /// anchors. Such a link gets an own bundle whose recipient is on no link also when its copies are
     /// spent (case T): the anchor may be a new one. Replaces the set.
@@ -546,6 +551,8 @@ pub struct Router {
     /// Own bundles on a quiet tag that a neighbour offered here: this device has them as any carrier
     /// would then, and lists and gives them as one.
     near_had: BTreeSet<[u8; 16]>,
+    /// M6 §7.4: see `Input::SetNearKnown`.
+    near_known: BTreeMap<LinkId, Vec<[u8; 8]>>,
     /// M4 §6.2: own bundles on a private tag that arrived over a non-private link. They are
     /// treated as foreign relay copies (carried like any carrier would) and reach this device's
     /// session only when handed over a private link, so the sender cannot tie the delivery (the
@@ -754,6 +761,7 @@ impl Router {
             near_quiet: BTreeSet::new(),
             interest_near: BitFilter::new(15),
             near_had: BTreeSet::new(),
+            near_known: BTreeMap::new(),
             cloaked: BTreeSet::new(),
             shared: BTreeSet::new(),
             arrived: Vec::new(),
@@ -1273,7 +1281,12 @@ impl Router {
     pub fn tags_on_link(&self, link: LinkId, tags: &[[u8; 8]]) -> Vec<[u8; 8]> {
         let Some((p, f)) = self.links.get(&link).and_then(|k| k.peer.interest.as_ref()) else { return Vec::new() };
         let s = salt_key(*p);
-        tags.iter().copied().filter(|t| f.contains(&positions_with(&s, t))).collect()
+        tags.iter().copied().filter(|t| self.known_on(link, t) || f.contains(&positions_with(&s, t))).collect()
+    }
+
+    /// M6 §7.4 rule 2: `t` is a tag of the contact device that near link `link` is proven to be to.
+    fn known_on(&self, link: LinkId, t: &[u8; 8]) -> bool {
+        self.near.contains(&link) && self.near_known.get(&link).is_some_and(|k| k.contains(t))
     }
 
     /// Queued transfers on a link: (contact-step-4 D queue, own plan, others' plan). Diagnostics.
@@ -1963,6 +1976,15 @@ impl Router {
                     }
                 }
             }
+            Input::SetNearKnown(known) => {
+                for (l, tags) in &known {
+                    // decided again there: what waited for one of these tags goes
+                    if self.near_known.get(l) != Some(tags) && self.links.get(l).is_some_and(|k| k.peer.summary.is_some()) {
+                        self.plan_needed.insert(*l);
+                    }
+                }
+                self.near_known = known;
+            }
             Input::SetCouriers(links) => {
                 if links != self.couriers {
                     // decided again there: what waited for an anchor goes to it
@@ -2036,6 +2058,7 @@ impl Router {
                 self.bucketed.remove(&link);
                 self.link_dev.remove(&link);
                 self.near.remove(&link);
+                self.near_known.remove(&link);
                 self.parked.retain(|(l, _, _)| *l != link);
                 // M4 deferred delete: the contact ended before a newer summary confirmed them
                 let back = self.take_handed(|h| h.link == link);
@@ -3646,7 +3669,7 @@ impl Router {
     fn peer_has(&mut self, link: LinkId, tags: &[[u8; 8]]) -> bool {
         let Some((period, f)) = self.links.get(&link).and_then(|k| k.peer.interest.as_ref()).map(|(p, f)| (*p, f.clone())) else { return false };
         let salt = self.salt(period);
-        tags.iter().any(|t| f.contains(&positions_with(&salt, t)))
+        tags.iter().any(|t| self.known_on(link, t) || f.contains(&positions_with(&salt, t)))
     }
 
     /// The case that applies to `id` on `link` now (spec §7.2), without effects. `d_only`: the
@@ -3709,7 +3732,7 @@ impl Router {
         let peer_i = |ts: &[[u8; 8]]| -> bool {
             let Some(f) = pi else { return false };
             let salt = salt_key(period);
-            ts.iter().any(|t| f.contains(&positions_with(&salt, t)))
+            ts.iter().any(|t| self.known_on(link, t) || f.contains(&positions_with(&salt, t)))
         };
         let for_peer = mine.is_none() && peer_i(&tags) && !from_here;
         // M5a §5.3 rule 1 (Q5): an own bundle the peer takes only in a mailbox-tag slot (slots
@@ -3833,13 +3856,12 @@ impl Router {
             let any_local = self.links.iter().any(|(l, kk)| {
                 let di = kk.peer.interest.as_ref().is_some_and(|(p, f)| {
                     let s = salt_key(*p);
-                    tags.iter().any(|t| f.contains(&positions_with(&s, t)))
+                    tags.iter().any(|t| self.known_on(*l, t) || f.contains(&positions_with(&s, t)))
                 });
                 let li = kk.peer.reach.as_ref().is_some_and(|r| {
                     let s = salt_key(self.period);
                     r.fill_pct() <= self.p.reach_saturation_pct && tags.iter().any(|t| r.contains(&positions_with(&s, t)))
                 });
-                let _ = l;
                 di || li
             });
             let metered = k.peer.hello.as_ref().is_some_and(|hh| hh.metered);
