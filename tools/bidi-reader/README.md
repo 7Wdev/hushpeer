@@ -125,3 +125,10 @@ In round 20 `fetch.py` read every collection of the table afresh. The two group 
 `measured` in `labels.tsv`), `ManBib/Discord-Unveiled-Extracted` and `asce3/algerian-chat-messages` (an Algerian Telegram group, MIT),
 are read by hand and kept outside `$T/chats` while anything is trained, so that nothing learns from them; `chat/bench.py $T sealed20` looks for
 them there as `discord.txt` and `telegram.txt`.
+
+Two programs measure what a score of whole messages does not show. Both take files of lines `kind TAB 1 for right to left TAB message`:
+
+```
+target/release/turns TEXTS...               # each message typed letter by letter, in five kinds of chat
+target/release/habits SENT PEOPLE TEXTS...  # what a person's own model has become after SENT messages
+```

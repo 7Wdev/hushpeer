@@ -61,7 +61,7 @@ Features (`Features`, each in [-1, 1], positive meaning right to left):
 | phrase ratio | the word ratio, with a stretch of Latin-script words that has no clause word counted as one: "Sara and Omar" or "my new phone" is one thing in the sentence (round 14) |
 | governed | where one language gives way to the other, the direction of the word in front when it is a grammatical word ("my صندوق", "في san francisco"): what is brought in from another language is a thing with a name, and the word it hangs on belongs to the sentence (round 15) |
 | first word of a quiet message, each way | the first word, when no word tells whose sentence it is: "افتح angry birds", "play فيروز" (round 15) |
-| conversation prior | direction of the conversation's last 30 messages (`HushpeerApp::refresh_direction_prior`); its weight is set, not learnt (`CHAT_WEIGHT`, below, "What the chat says"; round 20) |
+| conversation prior | direction of the conversation's last messages, the person's own above all (`prior_of_messages`, `HushpeerApp::refresh_direction_prior`); its weight is set, not learnt (`CHAT_WEIGHT`, below, "What the chat says"; rounds 20 and 21) |
 | conversation prior of a quiet message | the same again, for a message no word of which tells whose sentence it is (round 15) |
 | order | the message begins with an order in a left-to-right language and has no right-to-left verb: "delete الصورة please" (`gives_order`, round 18) |
 | reader | the word reader's score ("The reader" below; round 18) |
@@ -125,12 +125,19 @@ direction ("eعديb") counts as one word of its outer direction, as it is displ
 **A line does not turn back and forth while it is typed** (`settled_direction`, round 13).
 `paragraph_intent` reads a text as finished. Halfway through a sentence that is a guess, so the
 composer remembers the direction each paragraph is shown in and turns it only when the model
-is sure of the other one (`TURN_CONFIDENCE`: 0.62 for the finished reading, 0.68 for the unfinished one; 0.66 and 0.7 until round 20, the same points on the scale used then). Since round 14 two readings must be that
+is sure of the other one (`TURN_CONFIDENCE`: 0.7 for the finished reading, 0.6 for the unfinished one since round 21; 0.62 and 0.68 in round 20). Since round 14 two readings must be that
 sure: the finished one (`MODEL`), and one of unfinished text (`WRITING`), the same features with
 weights learnt from the beginnings of messages, each labelled with the direction of the whole
 message. A word the text ends in may be half a word ("he" of "hello"), so that reading does not
-take it for a grammatical one. What was shown is what is sent: a paragraph the receiver would read
-the other way starts with a direction mark.
+take it for a grammatical one. What was shown is what is sent: a paragraph that would be read the other
+way in any chat (one all right to left, or all left to right) starts with a direction mark. Until round 21 only the
+sender's chat and none at all were tried, so an open message could turn over later, or at the receiver, when the
+language of the chat had changed.
+
+**The first letters of a word do not turn a line** (round 21). Most needless turns came at the first one or two letters of
+a word: "ال" may become anything. While a word has fewer than three letters (`LETTERS_OF_A_WORD`; vowel marks do not
+count) the line turns only if the text before it leaned that way already, or if both readings are at least 0.8
+sure (`SURE_IN_A_WORD`).
 
 **Greetings do not turn the line** (`only_greetings_yet`, round 18). Set phrases go with a sentence in
 either language, so a line being written stays as it began
@@ -251,6 +258,43 @@ language of the chat. `CHAT_WEIGHT` is 0.7 now (0.15 before): 26 of the 138 foll
 (`the_chat_decides_what_the_words_leave_open`). A chat of both languages alike has no say. The price is paid by a message in the language
 the chat is *not* in, as the tables below show; the direction button turns it. A message of one line was also read twice, the
 second time with its own direction for company as if that were a chat (`message_intents`); it is read once now.
+
+**Whose chat it is** (round 21). That price was too high (next heading), so the chat says less, and says it better.
+
+- *What the person writes counts most* (`prior_of_messages`). On a server of two languages, a writer's own last message in a chat
+  tells the direction of their next one far better than the last message of anybody: it changes the odds 12 times against 2 times
+  (751 right-to-left messages). So of the last messages the person's own count four times as much as the others', each side's newest ones most, and
+  few messages say little. Where only others have written the chat says at most 0.38, where the person has too at most 0.76, of the 1 it could say before.
+- *`CHAT_WEIGHT` is 0.45* (0.7 in round 20, 0.15 in round 19). Of the 138 messages that can be read either way 15 still
+  follow such a chat while they are typed (25 in round 20). No other rule did better than this one number: whether the message is
+  quiet, how long it is, and whether the word lists and the reader agree were all tried as signs of an open message. What is won in
+  the chat's own language is lost in the other.
+
+**What round 21 mended.** Sealed messages, typed letter by letter, each round in the chat as strongly as its own app would say it:
+
+| | 1 212 real messages: end right | read right | needless turns | 16 830 requests: end right | read right | needless turns |
+|---|---|---|---|---|---|---|
+| Chat of the message's language: round 19 | 1 178 | 1 177 | 57 | 16 559 | 16 597 | 343 |
+| round 20 | 1 187 | 1 190 | 58 | 16 647 | 16 679 | 293 |
+| **round 21** | 1 183 | 1 183 | **38** | 16 613 | 16 642 | **211** |
+| No chat: round 19 | 1 177 | 1 175 | 51 | 16 544 | 16 575 | 400 |
+| round 20 | 1 176 | 1 178 | 66 | 16 555 | 16 588 | 521 |
+| **round 21** | 1 176 | 1 178 | **42** | 16 561 | 16 588 | **314** |
+| Chat of the other language: round 19 | 1 173 | 1 171 | 60 | 16 525 | 16 544 | 406 |
+| round 20 | 1 157 | 1 155 | 101 | 16 458 | 16 449 | 822 |
+| **round 21**, the person writes there too | 1 167 | 1 171 | 64 | 16 492 | 16 530 | 419 |
+| **round 21**, only others have written | 1 170 | 1 174 | 57 | 16 524 | 16 560 | 380 |
+
+- Needless turns are fewer than in both rounds before, or, in a chat of the other language, back at round 19's level.
+- In a chat of the other language messages are read as well as in round 19 (requests: 14 fewer of 16 830), but typed lines end right a little
+  less often: 1 167 to 1 173, 16 492 to 16 525. Most of what round 20 lost is back, not all.
+- The price: about half of what round 20 had won in a chat of the message's own language, and the line turns later, so a larger
+  share of the letters is shown while it still stands the other way (own chat 3.8 %, round 20 3.0 %, round 19 4.0 %; no chat 4.5, 4.2, 4.1 %;
+  other chat 5.3, 6.0, 4.5 %).
+- By itself a message is read exactly as in round 20 (1 246 of 1 282): that reading was not touched.
+
+`sealed20` was scored a second time for this table and the requests once more, after the engine was final (commit `b9f7d71`); nothing was changed for it
+afterwards. The learning on the device (section 2) was mended later; these numbers are of the shared model and do not hang on it.
 
 **Text of others** (round 15). `tools/intent-texts.py <directory>` downloads and builds it; none of
 it is in the repository. It holds sentences with letters of both directions, in Arabic, Hebrew,
@@ -468,6 +512,13 @@ location" of `ROUND_17` was wrong and is now left to right.
   line may still stand the other way after a long pasted passage in the other language with an order
   typed after it; the direction button turns it, and the message is sent as it was shown.
 
+**What round 21 tried** and left out, all judged on the studied halves: a chat that says more of quiet messages (own chat 5 to 10 requests more right
+of 11 794, other chat 5 to 19 fewer), of short ones, or of those on which the lists and the reader disagree; a running average of the readings;
+more confidence to turn back than to turn; a least distance between two turns; turning at the ends of words only (loses right endings); another share of the
+reader while a message is written (the best of 1 500 settings on one half of the messages was no better on the other); and the average of two
+readers with different seeds, twice the size, which was within luck of one (held-back messages 3 746 and 3 740, requests 11 679 and 11 673, Telegram 266 and
+268).
+
 **What round 20 tried.** Judged on the studied halves alone: 280 public messages, 284 and 321 of the two group chats, 11 825 requests and
 Wikipedia sentences, 3 975 real messages held back from the reader, and orders beside passages of three lengths (3 000, 3 000 and 2 906).
 
@@ -505,8 +556,27 @@ person types is laid out with their own adjustment of it (`Personal`), learnt on
   25 steps of rate 0.4) and its typing states a little (rate 0.1).
 - **Sent messages.** Every typing state of a sent paragraph (each prefix ending at a word) should
   have shown the direction the whole paragraph got; those the composer showed the wrong way are
-  learnt with rate 0.08. If that costs the finished message its direction (below 0.6), the
-  finished message is learnt again (round 13).
+  learnt with rate 0.0025 (0.08 until round 21). If that makes the model less sure of the finished message than it was
+  (and than 0.6), the finished message is learnt until it is as sure again.
+
+**Sent messages used to spoil the model** (found in round 21, in the app since round 13). There were two faults. The finished message was learnt whenever
+the model was unsure of it, not only when the lesson before had cost it something: so each message that can be read either way pushed the model further
+to the side it had just guessed, and the next one of that kind was read so too. And the rate was meant for a few lessons, not for the thousands of messages
+people send. `tools/bidi-reader/src/bin/habits.rs` measures it: made-up people send real messages of their kind and never touch the
+direction; then they type others of that kind. Lines that end in the right direction (studied messages):
+
+| Messages | Shared model | after 100 sent, before | now | Shared model | after 2 000 sent, before | now |
+|---|---|---|---|---|---|---|
+| of every kind | 3 908 of 4 000 | 3 879 | 3 909 | 1 181 of 1 200 | 1 108 | 1 182 |
+| begin left to right, written right to left | 3 769 | 3 223 | 3 805 | 1 132 | 311 | 1 183 |
+| begin right to left, written left to right | 3 722 | 2 106 | 3 816 | 1 104 | 126 | 1 166 |
+| written right to left | 3 946 | 3 930 | 3 950 | 1 177 | 1 163 | 1 186 |
+| written left to right | 3 905 | 3 925 | 3 905 | 1 169 | 1 158 | 1 173 |
+
+The second and third kind have only 234 and 81 different messages, and a real person would press the button before it came so far; the direction of the
+result does not hang on that. The rate was chosen on these messages (0.08, 0.03, 0.02, 0.01, 0.005 and 0.0025 were tried; the higher ones read worse after 500 or
+2 000 messages) and held on the requests, where the second kind went from 3 797 to 3 247 of 4 000 before, and stays at 3 797 now. The price: a habit is learnt
+from hundreds of messages, not from a hundred. Corrections by hand teach as fast as ever.
 
 A correction teaches a habit ("after an English opener I go on in Arabic"), not grammar and not
 reading. So since round 18 the features that show habits (how a message begins and ends, the
@@ -516,9 +586,9 @@ What is learnt is 24 numbers added to the shared bias and weights, each bounded 
 and all together by 2.0, and pulled back towards zero with every step (0.2 %); no words or text
 are kept. They are stored in `direction.hpdir` beside the app's state (magic `HPDIR1`, version,
 lesson count, bias, weights, CRC-32; any other length, magic, version, checksum or an
-out-of-bounds value is rejected and learning starts afresh). The version is 5 since round 18;
-records of versions 1 to 4 (ten, sixteen, eighteen and twenty-two weights) are read and keep what
-they learnt.
+out-of-bounds value is rejected and learning starts afresh). The version is 6 since round 21. Records of
+versions 1 to 5 start afresh: what sent messages taught them was wrong, and it cannot be told from what was corrected by hand,
+so those corrections are forgotten too.
 
 Where the person's model and the shared one disagree on a paragraph being sent, that paragraph
 starts with a direction mark, so every receiver sees the direction the sender saw. Editing a sent
@@ -975,8 +1045,10 @@ message.
 - Of the studied messages, still wrong: "صارلي ساعة waiting for the bus", "رقمي الجديد 0790000000 save
   it", "just landed, الحمد لله على كل شي" and "good game guys, يعطيكم العافية".
 - In a chat of the other language a message is read wrong a little more often than by itself, and its line turns
-  needlessly about twice as often while it is typed as in round 19 (822 to 406 in 16 830). How often people write so in private chats is not known;
+  needlessly more often while it is typed (419 to 314 in 16 830; round 20 822, round 19 406). How often people write so in private chats is not known;
   in two public groups it was 1 and 6 of 100.
+- The chat turns few of the messages that can be read either way (15 of 138): "old photos الجامعة" and "movie night فيلم" stay left to
+  right in an Arabic chat too. The direction button turns them, and that is learnt.
 - The reader learnt from Arabic, Hebrew, Persian and Urdu only; other right-to-left languages gain
   nothing from it. Its judge for real messages was a larger network, which is wrong at times too.
 - After a long pasted passage in the other language with an order typed after it, the line may still stand
