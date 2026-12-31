@@ -299,7 +299,7 @@ impl Own {
             _ => return Err(Unreadable),
         };
         let leave = r.u8()? != 0;
-        let leave_ms = Some(r.u64()?).filter(|_| leave);
+        let leave_ms = leave.then_some(r.u64()?);
         let members = get_devices(&mut r)?;
         let has = get_devices(&mut r)?;
         let chain = if r.u8()? != 0 { 1 } else { 0 };

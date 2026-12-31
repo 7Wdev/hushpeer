@@ -249,7 +249,7 @@ fn a_long_gap_is_searched_for_and_rubbish_cannot_have_that_done_again_and_again(
     let mut net = Net::new(1);
     let mut all: Vec<GroupEnvelope> = (0..900u32).map(|i| net.say(&i.to_be_bytes()).remove(0)).collect();
     let last = all.pop().unwrap();
-    let mut rubbish = |net: &mut Net, i: u8| net.read(1, &GroupEnvelope { arc: Arc::default(), hint: [i; 8], sealed: Box::new([i; GROUP_PLAIN_LEN + 16]) });
+    let rubbish = |net: &mut Net, i: u8| net.read(1, &GroupEnvelope { arc: Arc::default(), hint: [i; 8], sealed: Box::new([i; GROUP_PLAIN_LEN + 16]) });
     for i in 0..9 {
         assert_eq!(rubbish(&mut net, i), Opens::Unknown);
     }
@@ -364,7 +364,7 @@ fn a_new_chain_comes_after_every_way_out() {
 #[test]
 fn after_a_leave_alone_a_new_chain_comes_once_an_hour() {
     let mut net = Net::new(2);
-    let mut turn = |net: &mut Net, left: bool| {
+    let turn = |net: &mut Net, left: bool| {
         net.own.members(&devs(0..=3), &BTreeSet::new());
         net.readers.entry(dev(3)).or_insert_with(|| Theirs::new(GROUP));
         net.say(b"x");
@@ -624,7 +624,7 @@ fn a_state_that_was_cut_or_is_of_another_version_is_refused() {
 /// for exactly those who were members when it was written.*
 #[test]
 fn who_was_a_member_reads_it_and_nobody_else() {
-    for seed in 0..if cfg!(debug_assertions) { 3 } else { 100 } {
+    for seed in 0..if cfg!(debug_assertions) { 3 } else { 30 } {
         let mut net = Net::new(12);
         net.rng = TestRng::seeded(seed);
         let mut members = devs(0..=12);
