@@ -202,7 +202,7 @@ The base rate is the share of the bundles a mailbox receives that came first-han
 | 40 (two devices) | 65.0 s | **21.3 s** |
 | 20 | 33.6 s | **9.0 s** |
 
-**The limit under load:** 32 first messages at once took 1 392 stamps, and the last had left after 22.7 min (before the stamps' order, with stamps a third too long). No case from life. Of the contacts whose keys were there at the first look, 15 had their setup made twice, 41 stamps for a device instead of 22, and came last. That fault is open.
+**The limit under load:** 32 first messages at once took 1 392 stamps, and the last had left after 22.7 min (before the stamps' order, with stamps a third too long). No case from life. Every message that had left within 10 min took 22 stamps for each device. The 15 that hadn't took 41: a setup that nobody has answered after 10 min goes once more (M1b §3.7 rule 4), and here the first copy was still waiting for its stamps.
 
 **Not looked into:** in one of the three first runs with nobody online a contact that came back had its message at the restored device only after 62.4 s, the others after 5 to 37 s.
 
