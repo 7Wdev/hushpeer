@@ -192,6 +192,10 @@ class Group:
         """Rule 6(c) of the eighth draft: is the Leave l kept beside the remaining promotion p?"""
         return True
 
+    def _drops_leave(self, o):
+        """Rule 6(c): the remaining operations about X beside which a Leave may be dropped."""
+        return is_promotion(o)
+
     def _revoked_seen(self, h):
         """Has op h seen a Devices that revokes its own device?"""
         L, o = self.log, self.log.ops[h]
@@ -522,7 +526,7 @@ class Group:
         proms = [h for h in ops if is_promotion(L.ops[h])]
         ops = [h for h in ops if not (lv[h] == 2 and L.ops[h].kind in ("Remove", "Mute")
                                       and any(self.beside(h, q) for q in proms))]
-        proms = [h for h in ops if is_promotion(L.ops[h])]
+        proms = [h for h in ops if self._drops_leave(L.ops[h])]
         ops = [h for h in ops if not (L.ops[h].kind == "Leave" and any(
             self.beside(h, q) and not self._leave_kept(h, q) for q in proms))]
         return ops, start_in, start_admin

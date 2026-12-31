@@ -331,7 +331,10 @@ def k_leave_beside_promotion():
     S2, _, _ = one(ops + [a, fake, real, lv, p, lv2], quiet=True)
     print("    X's own Leave beside as well, no session (M's Devices came first, X2 has no voice):",
           describe(S2))
-    assert S2.roles.get("X") == "admin"
+    if KC.leave_beside_list:               # (v): X2's key follows from O's promotion beside it
+        assert "X" not in S2.roles
+    else:
+        assert S2.roles.get("X") == "admin"
     sess = {("X", "X1"): T("X1"), ("X", "X2"): T("X2")}
     S3, _, _ = one(ops + [a, fake, real, lv, p, lv2], sessions=sess,
                    kcfg=replace(KC, session="add"), quiet=True)
@@ -526,11 +529,197 @@ def k_thief_revokes_first():
     assert "D" in S3.roles, "found: O3's acts are void, too"
 
 
+def _crossed(leaves=("X", "B")):
+    """Orch's history (2026-12-31): A, an admin, adds X and B, each with a false first Devices;
+    X1 and B1 name X2 and B2 in a Devices; A promotes both, listing X1 and B1; then beside each
+    other X1 promotes B listing B2, B1 promotes X listing X2; X2 has seen B's promotion of X but not
+    A's, and leaves; B2 the same."""
+    ops, last = base(members=("A",), admins=("A",))
+    aX = op("A", "A1", "Add", [last], member="X", join="j:X")
+    fX = op("X", "X9", "Devices", [aX], key="k:fake", keys=(("X9", "k:fake"),), revoke=None, join="j:X")
+    aB = op("A", "A1", "Add", [fX], member="B", join="j:B")
+    fB = op("B", "B9", "Devices", [aB], key="k:fake", keys=(("B9", "k:fake"),), revoke=None, join="j:B")
+    pX = op("A", "A1", "SetRole", [fB], member="X", role="admin", keys=lst("X1"))
+    pB = op("A", "A1", "SetRole", [fB], member="B", role="admin", keys=lst("B1"))
+    dX = op("X", "X1", "Devices", [fB], keys=lst("X1", "X2"), revoke=None, join=None)
+    dB = op("B", "B1", "Devices", [fB], keys=lst("B1", "B2"), revoke=None, join=None)
+    qB = op("X", "X1", "SetRole", [pX, dX], member="B", role="admin", keys=lst("B2"))
+    qX = op("B", "B1", "SetRole", [pB, dB], member="X", role="admin", keys=lst("X2"))
+    lv = {"X": op("X", "X2", "Leave", [qX, dX]), "B": op("B", "B2", "Leave", [qB, dB])}
+    return ops + [aX, fX, aB, fB, pX, pB, dX, dB, qB, qX] + [lv[x] for x in leaves]
+
+
+@case
+def k_crossed_promotions():
+    """Orch's history: under V11 two states with both Leaves, and with one of them the order of
+    work contradicts itself; under V12 (off and on) one state, the same from the walk, in which
+    the two crossed promotions are void by the other's Leave (5(b), (i)) and the Leaves have no
+    effect: X and B stay admins by A's promotions. X1 or B1 can still leave."""
+    for leaves in (("X", "B"), ("X",), ("B",)):
+        ops = _crossed(leaves)
+        for name, kc in (("V11", K.V11), ("V12", K.V12), ("V12 on", K.V12_ON)):
+            states, g = run(ops, kcfg=kc, quiet=True)
+            g2 = K.KeyGroup(ops, TEXT, [o.h for o in ops], kcfg=kc)
+            sol, ok = g2.walk()
+            print(f"    leaves {'+'.join(leaves)}, {name}: {len(states)} state(s) "
+                  + " | ".join(describe(S) for S, _ in states) + f"; walk {'agrees' if ok else 'contradicts itself'}")
+            if name != "V11":
+                assert len(states) == 1 and ok and g2.final(sol).key() == states[0][0].key()
+            elif leaves == ("X", "B"):
+                assert len(states) == 2, "V11 should give two states"
+
+
+@case
+def k_c6_demote():
+    """(iv), 6(c) with a SetRole to member WITH keys, off and on. (a) honest: O demotes admin X,
+    listing X1 and X2; beside it X2 leaves. (b) honest: X1 has linked X3, which O hadn't heard of;
+    X3 leaves beside O's demotion. (c) orch's reason: B, a lying adder, added X with a false first
+    Devices (X1 with B's key) and signs a Leave as X1 with it; beside it O writes X's true keys in a
+    SetRole to member, the only word on X's keys in an app without a session with X. (d) the other way: admin A writes a SetRole to member of
+    plain member X with a key of A's own, beside X's Leave: no right, so nothing; with a promotion
+    instead (today's lever, the same with (iv) off and on) X stays in as an admin."""
+    def show(tag, ops, want_off, want_on, sess=None):
+        got = []
+        for name, kc in (("off", K.V12), ("on", K.V12_ON)):
+            st, g = run(ops, kcfg=kc, sessions=sess, quiet=True)
+            assert len(st) == 1, f"{tag} {name}: {len(st)} states"
+            got.append("X" in st[0][0].roles)
+        print(f"    ({tag}) X in: off {got[0]}, on {got[1]}")
+        assert got == [want_off, want_on], tag
+    # (a)
+    ops, last = base(admins=("A", "X"))
+    dm = op("O", "O1", "SetRole", [last], member="X", role="member", keys=lst("X1", "X2"))
+    lv = op("X", "X2", "Leave", [last])
+    show("a", ops + [dm, lv], False, False)
+    # (b)
+    ops, last = base(admins=("A", "X"))
+    ln = op("X", "X1", "Devices", [last], keys=lst("X3"), revoke=None, join=None)
+    dm = op("O", "O1", "SetRole", [last], member="X", role="member", keys=lst("X1", "X2"))
+    lv = op("X", "X3", "Leave", [ln])
+    show("b", ops + [ln, dm, lv], False, False)
+    # (c)
+    ops, last = base(members=("A", "B", "M", "D"), admins=("A",), members_add=True)
+    ax = op("B", "B1", "Add", [last], member="X", join="j:X")
+    fx = op("X", "X1", "Devices", [ax], key="k:B1", keys=(("X1", "k:B1"),), revoke=None, join="j:X")
+    lf = op("X", "X1", "Leave", [fx], key="k:B1")
+    sr = op("O", "O1", "SetRole", [fx], member="X", role="member", keys=lst("X1", "X2"))
+    show("c", ops + [ax, fx, lf, sr], False, True)
+    # (d)
+    ops, last = base(members=("A", "B", "M", "X", "D"), admins=("A",))
+    lv = op("X", "X1", "Leave", [last])
+    dmA = op("A", "A1", "SetRole", [last], member="X", role="member", keys=(("X1", "k:A1"),))
+    show("d, a demotion by an admin (no right: only the owner sets a role to member)", ops + [lv, dmA], False, False)
+    prA = op("A", "A1", "SetRole", [last], member="X", role="admin", keys=(("X1", "k:A1"),))
+    show("d, a promotion by an admin (today)", ops + [lv, prA], True, True)
+
+
+@case
+def k_join_before_add():
+    """(iii): A adds X with join key j:X, and also signs a Devices with j:X that names a key of
+    A's own for X1, dated back to before the Add (it hasn't seen the Add) and come first. X's own
+    first Devices with j:X comes after. Before (iii) A's is "the first" of j:X, though it can't
+    count (it hasn't seen the Add), so X's own one isn't either, and X has no list: only sessions
+    say whose key it is. With (iii) X's own one is the first."""
+    ops, last = base(members=("A", "M"), admins=("A",))
+    early = op("X", "X1", "Devices", [ops[1]], key="k:A1", keys=(("X1", "k:A1"),), revoke=None, join="j:X")
+    ax = op("A", "A1", "Add", [last], member="X", join="j:X")
+    dx = op("X", "X1", "Devices", [ax], keys=lst("X1", "X2"), revoke=None, join="j:X")
+    for name, kc in (("V11", K.V11), ("V12", K.V12)):
+        st, g = run(ops + [early, ax, dx], kcfg=kc, quiet=True)
+        assert len(st) == 1
+        print(f"    {name}: X's keys {g.keys_now('X')}")
+        assert g.keys_now("X") == (() if name == "V11" else lst("X1", "X2"))
+
+
+@case
+def k_session_links():
+    """(ii): X's list is X1 and X2. X restores a new phone X3 from the 24 words, whose key only a
+    session tells; X3 links X4 (a Devices naming it), and X4 revokes X1, which a thief has; the
+    thief removes B after that. With (ii) X3's Devices follows (its key by the session), so X4's
+    revocation counts and the thief's Remove is void (5(a)). Before, X3's Devices named nothing
+    inside `follow`, X4 had no key, and the thief's Remove stood."""
+    ops, last = base(admins=("A", "X"))
+    l4 = op("X", "X3", "Devices", [last], keys=lst("X4"), revoke=None, join=None)
+    rv = op("X", "X4", "Devices", [l4], keys=(), revoke="X1", join=None)
+    th = op("X", "X1", "Remove", [rv], member="B")
+    sess = {("X", "X3"): T("X3")}
+    res = {}
+    allops = ops + [l4, rv, th]
+    man = {x: {f"{x}1", f"{x}2", f"{x}3"} for x in ("O", "A", "B", "M", "D")}
+    man["X"] = {"X1", "X2", "X3", "X4"}                       # X's manifest names X4 as well
+    for name, kc in (("V11", K.V11), ("V12", K.V12)):
+        g = K.KeyGroup(allops, TEXT, [o.h for o in allops], sessions=sess, kcfg=kc, manifests=man)
+        st = g.run()
+        assert len(st) == 1
+        res[name] = "B" in st[0][0].roles
+        print(f"    {name}: B in {res[name]}")
+    assert res == {"V11": False, "V12": True}
+
+
+@case
+def k_thief_leave_beside():
+    """(i) against the sentence it replaces. V = admin A. A1 links A3, A3 revokes A1 (stolen).
+    Before the revocation A2 adds Y. The thief writes a Leave with A1's key, dated back to
+    beside A2's Add. V10: it voids the Add (5(b)). V11: the Leave has no effect (a revoked
+    device's, beside) and so voids nothing. V12: it is judged by the Add's list, followed by what
+    the Leave has seen, and A3's revocation counts by that list: it voids nothing either.
+    Then the price that orch names: X's Leave, dated back to before X's Add (by X itself), does
+    nothing itself but voids X's Add of Z beside it, in V12; in V11 it voided nothing."""
+    ops, last = base(members=("A", "B", "M", "X", "D"), admins=("A", "X"))
+    ln = op("A", "A1", "Devices", [last], keys=lst("A3"), revoke=None, join=None)
+    ay = op("A", "A2", "Add", [last], member="Y", join="j:Y")
+    rv = op("A", "A3", "Devices", [ln, ay], keys=(), revoke="A1", join=None)
+    lf = op("A", "A1", "Leave", [ops[1]])                            # the thief, dated back
+    res = {}
+    for name, kc in (("V10", K.V10), ("V11", K.V11), ("V12", K.V12)):
+        st, g = run(ops + [ln, ay, rv, lf], kcfg=kc, quiet=True)
+        assert len(st) == 1
+        S = st[0][0]
+        res[name] = ("Y" in S.roles, "A" in S.roles)
+        print(f"    thief: {name}: Y in {res[name][0]}, A in {res[name][1]}")
+    assert res["V11"] == (True, True) and res["V12"] == (True, True)
+    # the price: X (an admin by O's promotion) leaves, dated back to before its own Add
+    az = op("X", "X1", "Add", [last], member="Z", join="j:Z")
+    lx = op("X", "X2", "Leave", [ops[1]])
+    for name, kc in (("V11", K.V11), ("V12", K.V12)):
+        st, g = run(ops + [az, lx], kcfg=kc, quiet=True)
+        assert len(st) == 1
+        S = st[0][0]
+        print(f"    the price: {name}: Z in {'Z' in S.roles}, X in {'X' in S.roles}")
+
+
+@case
+def k_newcomer_of_void_add():
+    """Honest, two devices of B: B1 leaves; B2, not yet heard of it, adds C (5(b) voids that Add:
+    B's Leave is beside it). C joins and leaves at once; beside it O promotes C, listing C's keys.
+    C's join key hangs on the void Add, so C's Leave has no key and does nothing, and O's
+    promotion keeps C in as an admin: in V11 when B was added by O, in V12 always. With my (v)
+    (a Leave's key also counts by the list of a standing promotion of its author beside it) C is
+    out."""
+    for adder in ("O", "N"):
+        ops, last = base(members=("N",), admins=(), members_add=True)
+        aB = op(adder, f"{adder}1", "Add", [last], member="B", join="j:B")
+        dB = op("B", "B1", "Devices", [aB], keys=lst("B1", "B2"), revoke=None, join="j:B")
+        pB = op("O", "O1", "SetRole", [dB], member="B", role="admin", keys=lst("B1", "B2"))
+        lB = op("B", "B1", "Leave", [dB])
+        aC = op("B", "B2", "Add", [pB], member="C", join="j:C")
+        dC = op("C", "C1", "Devices", [aC], keys=lst("C1", "C2"), revoke=None, join="j:C")
+        lC = op("C", "C1", "Leave", [dC])
+        pC = op("O", "O1", "SetRole", [dC], member="C", role="admin", keys=lst("C1", "C2"))
+        got = {}
+        for name, kc in (("V11", K.V11), ("V12", K.V12), ("V12 on", K.V12_ON), ("V12 v", K.V12_V)):
+            st, g = run(ops + [aB, dB, pB, lB, aC, dC, lC, pC], kcfg=kc, quiet=True)
+            assert len(st) == 1
+            got[name] = "C" in st[0][0].roles
+        print(f"    B added by {adder}: C in: {got}")
+        assert got["V12"] and not got["V12 v"]
+
+
 def main():
     global KC
     args = sys.argv[1:]
-    if args and args[0] in ("--v9", "--v10", "--v11"):
-        KC = {"--v9": K.V9, "--v10": K.V10, "--v11": K.V11}[args[0]]
+    if args and args[0] in ("--v9", "--v10", "--v11", "--v12", "--v12on", "--v12v"):
+        KC = {"--v9": K.V9, "--v10": K.V10, "--v11": K.V11, "--v12": K.V12, "--v12on": K.V12_ON, "--v12v": K.V12_V}[args[0]]
         args = args[1:]
     names = args or list(CASES)
     fails = 0

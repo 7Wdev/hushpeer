@@ -324,8 +324,8 @@ def main():
     global KCFG, THIEF
     places = ("last",)
     for kv in sys.argv[4:]:                       # readings, e.g. devices=seen; v9; v10; thief
-        if kv in ("v9", "v10", "v11"):
-            KCFG = {"v9": K.V9, "v10": K.V10, "v11": K.V11}[kv]
+        if kv in ("v9", "v10", "v11", "v12", "v12on"):
+            KCFG = {"v9": K.V9, "v10": K.V10, "v11": K.V11, "v12": K.V12, "v12on": K.V12_ON}[kv]
             continue
         if kv == "thief":
             THIEF = True

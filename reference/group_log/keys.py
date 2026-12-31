@@ -71,12 +71,32 @@ class KeyReadings:
     # has seen, or it is a revoked device's) makes nothing void either, in 5(b) (True). Not for a
     # Devices: the ninth draft judges a revocation by the operation's list on purpose.
     against_effect: bool = False
+    # V12 (orch, 2026-12-31): (i) 5(b): a Leave counts against an operation if its key follows from
+    # the list that counts for the operation, by what the Leave has seen, and no Devices that counts
+    # by that list revokes its device; its own effect isn't asked ("v12"), or as before ("v11").
+    leave_against: str = "v11"
+    # (ii) a key told in a session counts inside `follow`, too: what such a device lists or revokes
+    # follows (rule 3, "in every row").
+    follow_sessions: bool = False
+    # (iii) a Devices signed with a join key that hasn't seen an Add with that join key is never
+    # "the first" of it.
+    join_first_seen_add: bool = False
+    # (iv) 6(c): a Leave is also dropped by a remaining SetRole to member WITH keys beside it, if
+    # its key doesn't follow from that one's list.
+    c6_demote: bool = False
+    # (v), mine: a Leave's key counts also if it follows from the list of a standing SetRole of
+    # its author beside it that gives a list (6(c)'s), by what the Leave has seen. Else a newcomer
+    # whose Add is void by 5(b) can't leave, and a promotion beside its Leave keeps it in.
+    leave_beside_list: bool = False
 
 
 KTEXT = KeyReadings()
 V9 = KeyReadings(session="add", devices="seen", manifest=True, reset="orch", demote_keys=True)
 V10 = replace(V9, against="itself", join_seen="neednt")
 V11 = replace(V10, l3="narrow", leave_revoked="beside", against_effect=True)
+V12 = replace(V11, against_effect=False, leave_against="v12", follow_sessions=True, join_first_seen_add=True)
+V12_ON = replace(V12, c6_demote=True)
+V12_V = replace(V12_ON, leave_beside_list=True)       # with my (v), on top of (iv) on
 
 
 class VDict(dict):
@@ -145,9 +165,9 @@ class KeyGroup(D2.Group):
             o = L.ops[d]
             if self.kcfg.devices == "seen":
                 m_d, _ = self.follow(base, x, L.anc[d])
-                if m_d.get(o.device) != o.arg("key"):
+                if self._key_in(x, m_d, o.device) != o.arg("key"):
                     continue
-            elif m.get(o.device) != o.arg("key"):
+            elif self._key_in(x, m, o.device) != o.arg("key"):
                 continue
             # "A Devices that has seen a revocation of its own device names nothing."
             if any(L.ops[r].arg("revoke") == o.device and r in L.anc[d] for r in counted):
@@ -158,6 +178,15 @@ class KeyGroup(D2.Group):
             if o.arg("revoke"):
                 revoked.add(o.arg("revoke"))
         return m, revoked
+
+    def _key_in(self, x, m, dev):
+        """The key that counts for dev inside `follow`: the list's, or with (ii) a session's."""
+        if not self.kcfg.follow_sessions:
+            return m.get(dev)
+        k = self.sessions.get((x, dev), m.get(dev))
+        if self.kcfg.manifest and dev not in self.manifest_of(x):
+            return None
+        return k
 
     def with_sessions(self, x, m, join_base=None):
         """§4.3 rule 3: what a device says of itself takes the place of what is listed."""
@@ -294,6 +323,10 @@ class KeyGroup(D2.Group):
         # "A join key signs this one and no other": the first that came of each join key.
         firsts = {}
         for d in sorted(self._all_join_signed(x), key=lambda d: self.arrival[d]):
+            if self.kcfg.join_first_seen_add and not any(
+                    L.ops[a].kind == "Add" and L.ops[a].arg("member") == x
+                    and L.ops[a].arg("join") == L.ops[d].arg("join") for a in L.anc[d]):
+                continue                           # (iii): it hasn't seen the Add
             firsts.setdefault(self.log.ops[d].arg("join"), d)
         cands = [d for d in cands if firsts.get(L.ops[d].arg("join")) == d]
         if not cands:
@@ -362,7 +395,22 @@ class KeyGroup(D2.Group):
         if o.kind == "Accept":
             return True                            # judged in rule 1 (good, starts)
         m, _, _ = self.list_for(o.author, L.anc[h], self.reign[h], o.kind == "Leave")
-        return m.get(o.device) == o.arg("key")
+        if m.get(o.device) == o.arg("key"):
+            return True
+        if o.kind == "Leave" and self.kcfg.leave_beside_list:
+            for p in L.order:
+                if self._gives_list(L.ops[p], o.author) and self.beside(p, h) and self.stands(p) \
+                        and self._leave_kept(h, p) and not self._revoked_by_list(keys_of(L.ops[p]), h):
+                    return True
+        return False
+
+    def _revoked_by_list(self, base, l):
+        """A Devices of the Leave l's author that revokes its device, hasn't seen l, and counts by
+        `base` (by what it has seen itself)."""
+        L, o = self.log, self.log.ops[l]
+        return any(L.ops[r].kind == "Devices" and L.ops[r].author == o.author and L.ops[r].arg("revoke") == o.device
+                   and r not in self.inert and l not in L.anc[r] and self._counts_by_itself(base, None, r)
+                   for r in L.order)
 
     # -- the hooks of draft2 --------------------------------------------------------------------
     def _no_effect(self, h):
@@ -404,6 +452,18 @@ class KeyGroup(D2.Group):
             return False
         if self._building:
             return False                           # rule 1 asks _revoked_seen, below
+        if do.kind == "Leave" and self.kcfg.leave_against == "v12":
+            # (i): by the operation's list, followed by what the Leave has seen, and no Devices
+            # that counts by that list revokes its device; the Leave's own effect isn't asked
+            base, _, jb = self.base_for(o.author, L.anc[h], self.reign[h], True)
+            if not self._counts_by_itself(base, jb, d):
+                return False
+            for r in L.order:
+                ro = L.ops[r]
+                if ro.kind == "Devices" and ro.author == do.author and ro.arg("revoke") == do.device \
+                        and r not in self.inert and d not in L.anc[r] and self._counts_by_itself(base, jb, r):
+                    return False
+            return True
         if do.kind == "Leave" and self.kcfg.leave_revoked != "none" and self._leave_revoked(d):
             return False                           # a Leave without effect makes nothing void
         if self.kcfg.against_effect and do.kind == "Leave" and self._no_effect(d):
@@ -487,6 +547,11 @@ class KeyGroup(D2.Group):
                 if self.with_sessions(x, m).get(o.device) != o.arg("key"):
                     return "f"
         return None
+
+    def _drops_leave(self, o):
+        if D2.is_promotion(o):
+            return True
+        return self.kcfg.c6_demote and o.kind == "SetRole" and o.arg("role") == "member" and bool(o.arg("keys"))
 
     def _leave_kept(self, l, p):
         L = self.log
