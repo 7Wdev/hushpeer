@@ -708,6 +708,10 @@ The mobile renderer passes the surface configuration required by the locked vers
 - **With `HP_NETSIM_DHT=real`** `a_client_that_restarts_three_times_within_the_timeout_gets_its_tags_again` fails in 4 of 6 seeds, without this change too: its control wants three restarts within 30 s, and with the DHT's measured times they take longer.
 - **Not touched:** an announcement that fails waits for the next round, as before. The ports of tags that were announced before a port mapping came are right only from the next round on.
 
+**A simulated slow device mints one stamp at a time (orch's implementor, 2026-12-31, for `orch/train-6`; tests only, nothing changes on a real device).** `engine/sim_turns.rs` in `hp-node`; M4 §15.16.
+- **What was wrong:** each burst is minted by a task of its own, and `SimCpu` stretched each by itself. In M10's restore at the slow end of 2018 two batches of notices overlapped and took 16.9 M tries a second together, on a phone modelled with 10.9 M.
+- **What it touches:** results under `SimCpu` from before may be too good wherever bursts overlapped, first contacts on old phones among them (M4 §15.14 to §15.16, M4c). None was run again yet.
+
 **M10's speed runs: the first full one is through, clock 1 is met on the PC (orch's implementor, 2026-12-29).** With train 4's engine (0f2e5d8d) and nobody online the restored device had the keys of the 32 most active contacts after 8.0 s and of all 1 251 after 62.8 s; the last of 1 250 notices was stamped after 104.9 s. `main` gave 8.2, 61.2 and 103.6 s. One run each. `crates/hp-netsim/tests/app/restore_speed.rs`, the ignored test `m10_restore_speed` (command and settings in its comment). The table is in `docs/reports/M5a.md`, "M10".
 - **What fits:** a full backup holds about 1 250 contacts, not 1 300 (spec §6.1, corrected). The test runs with 1 250 and the mailbox.
 - **The setup is checked by itself** (`HP_M10_SETUP_ONLY=1`): seven checks, all reported, and the clock doesn't start unless all are met.

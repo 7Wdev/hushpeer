@@ -55,6 +55,7 @@ mod push;
 mod reopened;
 mod restoring;
 mod serving;
+mod sim_turns;
 
 /// Node configuration.
 pub struct Config {
@@ -96,6 +97,9 @@ pub struct Config {
 /// on the machine running the test, and the rest of the engine thread's work takes `slowdown`
 /// times as long. The difference is slept, so the wall time of that work scales without taking
 /// more of the machine. Work on the runtime's tasks (QUIC, the DHT) is not slowed.
+///
+/// All minting of one device goes one stamp at a time (`sim_turns`), so that tasks which mint side by side
+/// share the phone, as they would there.
 ///
 /// Minting has its own factor because the vectorized minter (spec §15.16) gains more on this
 /// machine than on a phone: one factor for both would make a phone's minting too fast.
@@ -1110,6 +1114,8 @@ pub(crate) struct Engine {
     sim_t0: Option<std::time::Instant>,
     sim_done: std::time::Duration,
     sim_slept: std::time::Duration,
+    /// Tests only (`SimCpu`): this device's minting takes turns.
+    sim_turns: sim_turns::Turns,
     /// M5a step 6c: device linking (`engine/linking.rs`).
     linking: linking::Linking,
     pairing: pairing::Pairing,
@@ -1252,7 +1258,7 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, left: false, crash_n: [0; 11], crashed: false, busy_us: 0, heard_to: None, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default(), steps: Default::default() }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, left: false, crash_n: [0; 11], crashed: false, busy_us: 0, heard_to: None, sim_t0: None, sim_turns: Default::default(), sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default(), steps: Default::default() }
     }
 
     pub(crate) fn steps(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
@@ -4084,8 +4090,10 @@ impl Engine {
         let sim = self.cfg.sim_cpu;
         for j in jobs {
             let me = self.me.clone();
+            let turns = self.sim_turns.clone();
             let first = live.late.first_postage(1);
             self.rt.spawn_blocking(move || {
+                let turn = turns.take(sim);
                 let t = std::time::Instant::now();
                 let built = build_request_on(j.kind, j.invite_tag, j.work, j.setup, threads).ok().map(|(req, _)| req);
                 if let (Some(c), Some(req)) = (sim, built.as_ref())
@@ -4093,6 +4101,7 @@ impl Engine {
                 {
                     std::thread::sleep(c.mint_extra(t.elapsed(), r.postage_nonce.saturating_add(1)));
                 }
+                drop(turn);
                 let _ = me.send(EngineInput::FirstRequestBuilt(j.inviter, j.build, built, first));
             });
         }
@@ -4154,13 +4163,16 @@ impl Engine {
         let threads = sim.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |c| c.mint_threads.max(1));
         let me = self.me.clone();
         let Some(worker) = live.late.push(jobs, std::time::Instant::now()) else { return };
+        let turns = self.sim_turns.clone();
         self.rt.spawn_blocking(move || {
             for (row, id) in worker {
+                let turn = turns.take(sim);
                 let t = std::time::Instant::now();
                 let Ok(nonce) = hp_crypto::postage_mint_parallel(&id, POSTAGE_BITS_MSG, threads) else { continue };
                 if let Some(c) = sim {
                     std::thread::sleep(c.mint_extra(t.elapsed(), u64::from_be_bytes(nonce).saturating_add(1)));
                 }
+                drop(turn);
                 if me.send(EngineInput::Stamped(row, id, nonce)).is_err() {
                     return;
                 }
@@ -4339,6 +4351,7 @@ impl Engine {
         let me = self.me.clone();
         let share = live.bound_share.clone();
         let mut first = live.late.first_postage(jobs.len());
+        let turns = self.sim_turns.clone();
         self.rt.spawn_blocking(move || {
             let mut rng = hp_link::rng::OsRng;
             // M4c speed-up g+j (the stand-in's plan, 2026-12-12; the owner's acceptance): every
@@ -4371,6 +4384,7 @@ impl Engine {
                         trace(format_args!("a bundle to be minted goes without postage: its contact has a bound link now"));
                     }
                 }
+                let turn = if direct.is_empty() { turns.take(sim) } else { None };
                 let t = std::time::Instant::now();
                 let out: Vec<(i64, Bundle, Vec<u64>)> = b
                     .and_then(|mut b| {
@@ -4400,6 +4414,7 @@ impl Engine {
                     };
                     std::thread::sleep(extra);
                 }
+                drop(turn);
                 first.one_done();
                 if me.send(EngineInput::Built(out)).is_err() {
                     return;
