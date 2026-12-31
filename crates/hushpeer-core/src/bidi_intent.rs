@@ -417,6 +417,12 @@ const RTL_FUNCTION: &[&str] = &[
     "علشان", "يعني", "طيب", "ال", "الـ", "بالـ", "للـ", "والـ", "بـ", "لـ", "هل", "اذا", "لو",
     "ولا", "وانا", "وانت", "فيه", "فيها", "عليه", "عليك", "منه", "منك", "معك", "معي", "اي",
     "اليوم", "الحين", "هلق", "دلوقتي", "بكره", "بكرة",
+    "لكن", "ولكن", "بل", "الا", "لان", "عند", "عندما", "بين", "بدون", "ضد", "منذ", "تحت", "فوق", "حول", "هنا", "هناك", "كما", "مثل", "جدا",
+    "دائما", "دايما", "فيك", "فيكم", "فيهم", "فينا", "عليكم", "عليها", "عليهم", "علينا", "لنا", "لكم", "لهم", "منها", "منهم", "منكم", "بيك",
+    "بيه", "بيها", "ليك", "وهو", "وهي", "وهذا", "وان", "ولو", "وما", "ومن", "وفي", "وعلي", "ومع", "اما",
+    // ... of North Africa
+    "تاع", "تع", "نتاع", "ديال", "بزاف", "باش", "بصح", "كي", "كيما", "برك", "كاش", "هادا", "هادي", "هذي", "هاذا", "هاذي", "هاذ", "هادو", "هذو",
+    "درك", "دوك", "دابا", "ديما", "قاع", "والو", "بلي", "باه",
     // Persian
     "در", "به", "از", "که", "این", "آن", "را", "با", "است", "هست", "نیست", "من", "تو", "ما",
     "شما", "برای", "هم", "یک", "اما", "ولی", "چی", "چه", "کجا", "چرا", "می", "رو", "تا",
@@ -512,6 +518,10 @@ const LTR_CLAUSE: &[&str] = &[
     "doesnt", "didnt", "cant", "wont", "isnt", "arent", "wasnt", "werent", "havent", "hasnt", "couldnt", "wouldnt", "shouldnt",
     "ive", "youre", "theyre", "whats", "wheres", "heres", "theres", "whos", "hows", "thats", "idk", "dunno", "gotta", "gimme",
     "lemme", "imma", "tryna",
+    "veux", "veut", "peux", "peut", "faut", "fais", "fait", "vais", "vas", "avez", "êtes", "était", "sais", "sait", "pourquoi", "comment",
+    // Arabic in Latin letters.
+    "ana", "enta", "inta", "enti", "nta", "nti", "howa", "heya", "rani", "raki", "wach", "wesh", "chkon", "chkoun", "kifach", "3lach", "3andi", "3ndi",
+    "endi", "bghit", "msh", "mesh", "mch", "hada", "hadi", "shu", "shou", "ezay", "bdi", "kont",
     "je", "j'ai", "tu", "il", "elle", "nous", "vous", "suis", "est", "sont", "c'est", "ai", "avons", "va",
     "ich", "wir", "ist", "sind", "nicht", "es", "soy", "estoy", "está", "yo", "ben", "sen", "değil", "var", "yok",
 ];
@@ -526,6 +536,10 @@ const RTL_CLAUSE: &[&str] = &[
     "هذا", "هذه", "هاد", "هاي", "بس", "انه", "انو",
     "ماذا", "اين", "الذي", "التي", "يكون", "تكون", "بيكون", "يمكن", "ممكن", "يمكنك", "يمكنني", "تقدر", "اقدر", "بقدر", "كانو",
     "كانوا", "صارت", "صاير", "لسه", "لسا", "لدي", "لديك", "يوجد", "اعرف", "تعرف", "بعرف",
+    // North African: I am, you are, there is, how, why, who, how much, not, I know, I have to, wanting.
+    "راني", "راك", "راكي", "راه", "راهي", "راهو", "رانا", "راكم", "راهم", "كاين", "كاينه", "كاينين", "مكاش", "كيفاش", "علاش", "علاه", "وقتاش",
+    "شكون", "شحال", "ماشي", "علابالي", "معلاباليش", "خاصني", "غادي", "حاب", "حابه", "حابين", "نتا", "نتي", "نتوما", "هوما", "عندو", "عندكم",
+    "كيفاه", "لوكان", "مازال", "مزال", "مانيش", "لماذا", "يجب", "ليست", "لست", "اني", "انك", "انها", "انهم", "لانه", "لانها", "لانو",
     // Verbs, most of them as they open a request.
     "اريد", "احتاج", "محتاج", "محتاجه", "بحتاج", "حط", "حطي", "ضع", "قل", "قول", "قولي", "افتح", "افتحي", "سكر", "اغلق", "شغل",
     "شغلي", "طفي", "اطفي", "ارسل", "ارسلي", "ابعت", "ابعتلي", "ابعث", "اتصل", "اتصلي", "سوي", "اعمل", "شوف", "شوفي", "جيب", "جيبي",
@@ -1078,22 +1092,21 @@ impl Model {
 /// phrases, log word ratio, run balance, quotation frame, RTL opening, LTR opening, clause
 /// words, log phrase ratio, governed switches, RTL and LTR first word of a quiet message, prior of a quiet message.
 pub const MODEL: Model = Model {
-    bias: 0.316,
+    bias: 0.293,
     weights: [
-        0.334, 0.099, 0.022, 0.332, 0.603, -0.212, 0.040, -0.158, 0.165, 0.148, 0.247, 0.199, 0.343, 0.154,
-        0.143, -0.611, 0.827, -0.538, 0.412, 0.465, 0.299, 0.003, -0.174, 3.584,
+        0.269, 0.147, -0.000, 0.271, 0.518, -0.091, 0.050, -0.083, -0.127, 0.450, -0.009, 0.186, 0.238, 0.231,
+        -0.181, -0.477, 0.560, -0.254, 0.475, 0.476, 0.141, -0.003, -0.189, 4.320,
     ],
 };
 
 /// The same features weighed for a message that is still being written: learnt from the beginnings
 /// of messages (cut at and inside every word), each labelled with the direction of the whole. The
 /// conversation counts as in [`MODEL`]. Printed by the same trainer.
-#[allow(clippy::approx_constant)] // -2.718 was learnt; it has nothing to do with e.
 pub const WRITING: Model = Model {
-    bias: 0.666,
+    bias: 0.998,
     weights: [
-        -0.789, 0.306, 0.337, 0.262, 1.705, 0.035, 0.767, -0.412, 0.391, 0.148, -0.616, 1.712, 0.232, 1.114,
-        1.677, -2.718, 2.387, -1.476, 1.073, 1.225, 1.087, 0.003, -0.735, 7.200,
+        -0.866, 0.446, 0.159, 0.215, 1.697, 0.272, 0.849, -0.162, -0.265, 0.450, -0.997, 1.954, 0.093, 1.335,
+        0.413, -2.926, 2.034, -0.887, 1.428, 1.392, 0.852, -0.003, -0.904, 7.200,
     ],
 };
 
@@ -1216,25 +1229,50 @@ fn begins_opening_formula(letters: &str) -> bool {
 /// How sure the two readings must be of the other direction before a line being written turns
 /// around: that of the finished message ([`MODEL`]), which the trainer makes less sure of
 /// itself (`SURE`), and that of the unfinished one ([`WRITING`]).
-const TURN_CONFIDENCE: (f32, f32) = (0.66, 0.7);
+const TURN_CONFIDENCE: (f32, f32) = (0.7, 0.6);
+
+/// How sure both must be for the first letters of a word to turn a line by themselves.
+const SURE_IN_A_WORD: f32 = 0.8;
+
+/// From how many letters on a word that is being written counts as one: "he" may become "hello".
+const LETTERS_OF_A_WORD: usize = 3;
 
 /// The direction to show a paragraph in while it is being written, given the direction it was
-/// shown in before this change (`shown`; `None` for a new paragraph).
+/// shown in before this change (`shown`; `None` for a new paragraph). `intent` is what `read`
+/// makes of `text`.
 ///
 /// [`paragraph_intent`] reads what is written as if it were finished. Halfway through a sentence
 /// that is a guess which the next word may take back, and a line that turns around and back
 /// while it is typed is worse than one that turns a word late. So a mixed paragraph keeps its
 /// direction until the model is clearly sure of the other one ([`TURN_CONFIDENCE`]), both if this
-/// is all of it and if more is coming ([`WRITING`]).
-pub fn settled_direction(shown: Option<bool>, intent: &ParagraphIntent) -> bool {
-    match (shown, intent.source) {
-        (Some(shown), DirectionSource::Model) => {
-            let other = |p_rtl: f32| if shown { 1.0 - p_rtl } else { p_rtl };
-            let (finished, so_far) = TURN_CONFIDENCE;
-            if other(intent.p_rtl) >= finished && other(intent.p_rtl_so_far) >= so_far { !shown } else { shown }
-        }
-        _ => intent.rtl,
+/// is all of it and if more is coming ([`WRITING`]). The first letters of a word say least and
+/// change most: they turn a line only if the words before them leaned that way already, or if
+/// both readings are very sure.
+pub fn settled_direction(
+    shown: Option<bool>,
+    text: &str,
+    intent: &ParagraphIntent,
+    read: impl Fn(&str) -> ParagraphIntent,
+) -> bool {
+    let (Some(shown), DirectionSource::Model) = (shown, intent.source) else { return intent.rtl };
+    // How sure both readings are of the other direction.
+    let other = |intent: &ParagraphIntent| {
+        let of = |p_rtl: f32| if shown { 1.0 - p_rtl } else { p_rtl };
+        (of(intent.p_rtl), of(intent.p_rtl_so_far))
+    };
+    let ((finished, so_far), turn) = (other(intent), TURN_CONFIDENCE);
+    if finished < turn.0 || so_far < turn.1 {
+        return shown;
     }
+    let before = text.trim_end_matches(|c: char| c.is_alphanumeric() || is_combining_mark(c));
+    let letters = text[before.len()..].chars().filter(|&c| c.is_alphanumeric() && !is_combining_mark(c)).count();
+    let begun = (1..LETTERS_OF_A_WORD).contains(&letters) && finished.min(so_far) < SURE_IN_A_WORD;
+    let leaned = || {
+        let intent = read(before);
+        let (finished, so_far) = other(&intent);
+        intent.source == DirectionSource::Model && finished.min(so_far) > 0.5
+    };
+    if !begun || leaned() { !shown } else { shown }
 }
 
 /// Greetings, vocatives, blessings and thanks: set phrases that open a paragraph in any language
@@ -1366,9 +1404,18 @@ pub fn message_intents(text: &str, prior: f32) -> Vec<ParagraphIntent> {
 
 /// [`message_intents`] with the given model.
 pub fn message_intents_with(model: &Model, text: &str, prior: f32) -> Vec<ParagraphIntent> {
-    let whole = paragraph_intent_with(model, &text.replace('\n', " "), prior);
-    let message_prior = message_prior(prior, whole.rtl);
-    text.split('\n').map(|p| paragraph_intent_with(model, p, message_prior)).collect()
+    let prior = paragraph_prior(model, text, prior);
+    text.split('\n').map(|p| paragraph_intent_with(model, p, prior)).collect()
+}
+
+/// The prior each paragraph of `text` is read with: that of the conversation, and in a message of
+/// several lines also the direction of all of it ([`message_prior`]). A single line is the whole
+/// message itself; its own direction says nothing more about it.
+fn paragraph_prior(model: &Model, text: &str, prior: f32) -> f32 {
+    if !text.contains('\n') {
+        return prior;
+    }
+    message_prior(prior, paragraph_intent_with(model, &text.replace('\n', " "), prior).rtl)
 }
 
 /// What is known of the next letter while a text is being written.
@@ -1396,16 +1443,17 @@ pub fn settled_directions(
     shown: &[Option<bool>],
     next: Option<NextLetter>,
 ) -> Vec<bool> {
-    message_intents_with(model, text, prior)
-        .iter()
+    let prior = paragraph_prior(model, text, prior);
+    let read = |paragraph: &str| paragraph_intent_with(model, paragraph, prior);
+    text.split('\n')
         .enumerate()
-        .map(|(i, intent)| {
-            let shown = shown.get(i).copied().flatten();
+        .map(|(i, paragraph)| {
+            let (intent, shown) = (read(paragraph), shown.get(i).copied().flatten());
             match next {
                 Some(next) if intent.source == DirectionSource::Prior => {
                     if next.paragraph == i { next.rtl } else { shown.filter(|_| next.sure).unwrap_or(intent.rtl) }
                 }
-                _ => settled_direction(shown, intent),
+                _ => settled_direction(shown, paragraph, &intent, read),
             }
         })
         .collect()
@@ -1441,8 +1489,29 @@ pub fn directions_after_edit(shown: &[bool], edited: usize, count: usize) -> Vec
         .collect()
 }
 
-/// The prior each paragraph of a message is resolved with: the conversation's, moved towards
-/// the direction of the message as a whole.
+/// What a conversation says about the direction of the person's next message (-1 left to right ...
+/// +1 right to left), from its last messages with words, the newest first: whether the person
+/// wrote it themselves, and whether it is right to left.
+///
+/// What the person wrote lately counts four times as much as what the others did: in a chat of
+/// two languages everyone keeps to their own. Older messages fade, and a few messages say little:
+/// others alone never bring more than 0.38, everyone together 0.76.
+pub fn prior_of_messages(messages: impl IntoIterator<Item = (bool, bool)>) -> f32 {
+    const FADE: f32 = 0.8;
+    const OWN: f32 = 4.0;
+    const CAREFUL: f32 = 8.0;
+    let (mut own, mut others, mut sum, mut all) = (OWN, 1.0f32, 0.0f32, 0.0f32);
+    for (mine, rtl) in messages {
+        let weight = if mine { &mut own } else { &mut others };
+        sum += if rtl { *weight } else { -*weight };
+        all += *weight;
+        *weight *= FADE;
+    }
+    sum / (all + CAREFUL)
+}
+
+/// The prior each paragraph of a message of several is resolved with: the conversation's, moved
+/// towards the direction of the message as a whole.
 pub fn message_prior(prior: f32, message_rtl: bool) -> f32 {
     (prior + if message_rtl { 0.6 } else { -0.6 }).clamp(-1.0, 1.0)
 }
@@ -2185,7 +2254,8 @@ mod tests {
             let mut shown = None;
             let ends = text.char_indices().map(|(i, _)| i).skip(1).chain([text.len()]);
             Vec::from_iter(ends.map(|end| {
-                shown = Some(settled_direction(shown, &paragraph_intent(&text[..end], 0.0)));
+                let read = |text: &str| paragraph_intent(text, 0.0);
+                shown = Some(settled_direction(shown, &text[..end], &read(&text[..end]), read));
                 shown == Some(true)
             }))
         };
@@ -2481,12 +2551,73 @@ mod tests {
         let mut turns: Vec<(bool, &str)> = Vec::new();
         for (i, c) in sentence.char_indices() {
             let state = &sentence[..i + c.len_utf8()];
-            let shown = settled_direction(turns.last().map(|t| t.0), &paragraph_intent(state, 0.0));
+            let read = |text: &str| paragraph_intent(text, 0.0);
+            let shown = settled_direction(turns.last().map(|t| t.0), state, &read(state), read);
             if turns.last().is_none_or(|t| t.0 != shown) {
                 turns.push((shown, state));
             }
         }
         turns
+    }
+
+    #[test]
+    fn the_chat_decides_what_the_words_leave_open() {
+        // As much as a chat ever says.
+        let read = |text: &str| [0.76, -0.76].map(|chat| paragraph_intent(text, chat).rtl);
+        // Two names of things side by side: either side is fair, and some follow the chat. (With the
+        // weight of round 20 more did, and with them weakly worded sentences of the other language.)
+        let open = ["صور old pictures", "old photos الجامعة", "ملف new project", "new project ملف", "عربي English",
+            "Yasmin خليل", "good night تصبح على خير", "movie night فيلم", "اليوم local events", "happy birthday عيد ميلاد سعيد"];
+        assert!(open.iter().filter(|text| read(text) == [true, false]).count() >= 3);
+        // Whoever's sentence it plainly is, no chat turns it.
+        for (text, rtl) in [
+            ("I will send you the ملف tomorrow morning", false),
+            ("can you call محمد when you arrive", false),
+            ("بعتلك ال file على ال email امبارح", true),
+            ("انا رايح عال meeting هلق", true),
+        ] {
+            assert_eq!(read(text), [rtl; 2], "{text}");
+        }
+        // What the person wrote here counts most, then what the others did; a little says little.
+        let (mine, theirs) = (true, false);
+        let chat = |messages: &[(bool, bool, usize)]| {
+            prior_of_messages(messages.iter().flat_map(|&(mine, rtl, n)| std::iter::repeat_n((mine, rtl), n)))
+        };
+        assert_eq!(chat(&[]), 0.0);
+        let (others, everyone) = (chat(&[(theirs, true, 30)]), chat(&[(mine, true, 15), (theirs, true, 15)]));
+        assert!((0.3..0.4).contains(&others) && (0.7..0.8).contains(&everyone), "{others} {everyone}");
+        assert!((0.0..0.15).contains(&chat(&[(theirs, true, 1)])));
+        // Each keeps to their own language, whoever wrote last.
+        assert!(chat(&[(mine, true, 15), (theirs, false, 15)]) > 0.4);
+        assert!(chat(&[(theirs, false, 15), (mine, true, 15)]) > 0.4);
+        // Every message in the other language counts at once: after three the chat says nothing, after
+        // four it has turned.
+        let after = [0, 1, 2, 3, 4].map(|n| chat(&[(mine, false, n), (mine, true, 15)]));
+        assert!(after.is_sorted_by(|a, b| a > b) && after[3].abs() < 0.05 && after[4] < 0.0, "{after:?}");
+        // One line is the whole message: it is read once, not again with itself for company.
+        let text = "صور old pictures";
+        assert_eq!(message_intents(text, 0.0), vec![paragraph_intent(text, 0.0)]);
+    }
+
+    #[test]
+    fn the_first_letters_of_a_word_do_not_turn_a_line() {
+        let read = |rtl: bool, sure: f32| {
+            let p = if rtl { sure } else { 1.0 - sure };
+            ParagraphIntent { rtl, p_rtl: p, p_rtl_so_far: p, source: DirectionSource::Model }
+        };
+        // A line shown left to right; the text reads right to left, and so sure; before its last word
+        // it read so.
+        let turns = |text: &str, sure: f32, before: ParagraphIntent| settled_direction(Some(false), text, &read(true, sure), |_| before);
+        let (against, leaning) = (read(false, 0.9), read(true, 0.55));
+        assert!(!turns("the report ال", 0.75, against), "two letters may become anything");
+        assert!(turns("the report الم", 0.75, against), "three are a word");
+        assert!(turns("the report ال ", 0.75, against), "a space ends the word");
+        assert!(turns("the report ال", 0.75, leaning), "the words before leaned there already");
+        assert!(turns("the report ال", 0.85, against), "nothing else can come of it");
+        assert!(!turns("the report اَلَ", 0.75, against), "marks on letters are no letters");
+        assert!(!turns("the report الم", 0.65, leaning), "not sure enough");
+        // Before the last word there were letters of one direction only: that is no reading.
+        assert!(!turns("the report ال", 0.75, ParagraphIntent::certain(true, DirectionSource::Uniform)));
     }
 
     #[test]

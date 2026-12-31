@@ -1,9 +1,9 @@
 """How many real messages each way of finding the direction reads right.
 
-    python -I bench.py TEXTS open|sealed [WAYS]
+    python -I bench.py TEXTS open|sealed|sealed20 [WAYS]
 
 The messages come from TEXTS/chats (`fetch.py`), what they are from `labels.tsv`. Those of `sealed`
-are never to be read, nor anything chosen by their score. WAYS is the built `ways` program.
+and `sealed20` are never to be read, nor anything chosen by their score. WAYS is the built `ways` program.
 The percentages weigh each kind of message by how often it occurs in its source and each source
 the same, with the 95 % range of 400 draws of the messages.
 """

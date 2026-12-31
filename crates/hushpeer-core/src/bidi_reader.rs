@@ -102,7 +102,7 @@ pub(crate) fn describe(text: &str, tokens: &[Token], writing: bool) -> Vec<Word>
             TokenKind::Number => gap.number = true,
             TokenKind::Space => {}
             _ => {
-                gap.pause |= piece.contains([',', '،', ';', '؛', ':', '-', '–', '—', '(', ')']);
+                gap.pause |= piece.contains([',', '،', ';', '؛', ':', '-', '–', '—', '(', ')', '=', '>', '→', '|']);
                 gap.stop |= piece.contains(['.', '!', '?', '؟', '…', '۔']);
             }
         }

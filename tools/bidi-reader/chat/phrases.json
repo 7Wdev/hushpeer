@@ -177,6 +177,26 @@
       "hola", "gracias", "danke", "guten morgen", "hallo", "merhaba", "teşekkürler", "günaydın", "ciao", "grazie"
     ]
   },
+  "begun": {
+    "rtl": [
+      "بكرا", "بكرة", "غدا", "امس", "مبارح", "الليلة", "هلق", "الآن", "الان", "هسه", "توا", "دلوقتي", "انا",
+      "أنا", "انت", "انتي", "احنا", "نحن", "هو", "هي", "وين", "فين", "متى", "امتى", "شو", "ايش", "وش", "ليش",
+      "ليه", "كيف", "شلون", "هل", "ممكن", "لازم", "عندي", "معي", "بدي", "ابي", "عايز", "اريد", "ابغى", "رح",
+      "راح", "سوف", "وصلت", "رايح", "جاي", "خلصت", "نسيت", "شفت", "سمعت", "عرفت", "بعدين", "لسا", "هذا", "هاد",
+      "هاي", "الاجتماع", "الدوام", "المدير", "فردا", "امروز", "امشب", "دیروز", "من", "تو", "ما", "چرا", "کجا",
+      "کی", "میشه", "باید", "دارم", "میام", "رسیدم", "این", "جلسه", "کل", "آج", "میں", "تم", "کہاں", "کب",
+      "کیوں", "کیا", "یہ", "مجھے", "מחר", "אתמול", "הערב", "עכשיו", "אני", "אתה", "אנחנו", "איפה", "מתי",
+      "למה", "איך", "אפשר", "צריך", "יש", "הגעתי", "שכחתי", "ראית", "הפגישה"
+    ],
+    "ltr": [
+      "today", "tomorrow", "yesterday", "tonight", "now", "I", "I'm", "we", "we're", "you", "they", "where",
+      "when", "why", "what", "can you", "could you", "did you", "do you", "are you", "is it", "let's",
+      "please", "need", "just", "the meeting", "the car", "my phone", "this", "that", "there is", "it's",
+      "don't", "I'll", "have you", "demain", "aujourd'hui", "je", "j'ai", "tu", "on", "où", "quand",
+      "pourquoi", "c'est", "bugün", "yarın", "ben", "nerede", "neden", "morgen", "heute", "ich", "wir", "wo",
+      "wann", "warum", "mañana", "hoy", "yo", "dónde", "cuándo", "por qué"
+    ]
+  },
   "greeted": {
     "rtl": [
       "حبيبي", "حبيبتي", "يا غالي", "يا جماعة", "يا شباب", "اخي", "دكتور", "استاذ", "يا بطل", "يا قمر", "ابو محمد",
@@ -402,6 +422,98 @@
       "נדבר מחר", "אל תדאג", "לא הבנתי", "نمیدونم", "کجایی", "خسته ام", "من خونه ام", "چی شده", "نمیتونم بیام",
       "بیا اینجا", "فردا حرف میزنیم", "مجھے نہیں پتا", "تم کہاں ہو", "میں تھک گیا ہوں", "کیا ہوا",
       "کل بات کرتے ہیں"
+    ]
+  },
+  "structures": {
+    "code": {
+      "ltr": [
+        "const title = \"%\";", "let name = '%';", "var text = '%'", "msg.reply('%');",
+        "await message.channel.send('%');", "print(\"%\")", "print('%')", "console.log('%');", "return \"%\"",
+        "return \"%\";", ".setTitle('%')", ".setDescription(\"%\")", "<button>%</button>", "<h1>%</h1>",
+        "<p>%</p>", "<a href=\"#\">%</a>", "<option value=\"#\">%</option>", "title: \"%\",", "label: '%',",
+        "\"name\": \"%\",", "\"text\": \"%\"", "{ \"message\": \"%\" }", "echo \"%\"",
+        "echo \"%\" >> notes.txt", "x = a + b  # %", "count += 1 // %", "return total; // %", "// %",
+        "/* % */", "if name == \"%\":", "UPDATE users SET name = '%' WHERE id = #;",
+        "INSERT INTO items VALUES (#, '%');", "grep \"%\" *.txt", "git commit -m \"%\"", "input('%: ')",
+        "alert(\"%\");", "String s = \"%\";", "placeholder=\"%\"", "throw new Error(\"%\");", "toast(\"%\")",
+        "textView.setText(\"%\");"
+      ],
+      "rtl": []
+    },
+    "labels": {
+      "ltr": [
+        "Hebrew: %", "Arabic: %", "Persian: %", "- Arabic: %", "- Hebrew: %", "- Urdu: %", "Name: %",
+        "name: %", "Username: %", "Title: %", "Song: %", "Artist: %", "Location: %", "Address: %", "Server: %",
+        "Channel: %", "Group name: %", "Subject: %", "Re: %", "Fwd: %", "IGN: %", "Word of the day: %",
+        "King = %", "peace = %", "book = %", "thank you = %", "love means %",
+        "my name in arabic: %", "Team A: %", "Player #: %", "Category: %", "Playlist: %",
+        "Status: %"
+      ],
+      "rtl": [
+        "بالانجليزي: %", "بالفرنسي: %", "بالانجليزية = %", "الاسم: %", "اسم المستخدم: %", "اسم السيرفر: %",
+        "العنوان: %", "الاغنية: %", "اسم الاغنية: %", "الفنان: %", "الموقع: %", "القناة: %", "اسم القروب: %",
+        "الموضوع: %", "اللاعب #: %", "المدينة: %", "الشركة: %", "النوع: %", "البرنامج: %", "سلام = %",
+        "كتاب = %", "شكرا = %", "معناها %", "يعني %", "באנגלית: %", "השם: %", "כתובת: %", "שיר: %", "אמן: %",
+        "קבוצה: %", "שלום = %", "نام: %", "نام کاربری: %", "آهنگ: %", "به انگلیسی: %", "گروه: %", "نام: % ہے",
+        "انگریزی میں: %"
+      ]
+    },
+    "announced": {
+      "ltr": [
+        "Added % to the queue", "🎶 Added **%** (`#:#`) to begin playing",
+        "🎶 Added **%** to the queue at position #", "Now playing: %", "🎶 Now playing **%**", "🎵 Skipped **%**",
+        "Started playing **%**", "Removed % from the queue", "% joined the server", "% has joined the group",
+        "% left the chat", "% is typing...", "Welcome % to the server!", "% has been added",
+        "% was kicked by the admin", "Goodbye %, see you soon", "% is now level #!",
+        "GG %, you just advanced to level #!", "Uploaded %", "Deleted %", "Renamed the group to \"%\"",
+        "You changed the group name to \"%\"", "% pinned a message", "Missed call from %", "Forwarded from %",
+        "Reply to %", "% reacted with ❤️", "Uploading %.pdf", "File %.pdf sent"
+      ],
+      "rtl": [
+        "تمت اضافة % الى القائمة", "🎶 تمت اضافة **%** الى قائمة التشغيل", "يتم الان تشغيل %",
+        "🎵 تم تخطي **%**", "جاري تشغيل %", "تم حذف %", "انضم % الى المجموعة", "غادر % المجموعة",
+        "مرحبا بك يا % في السيرفر", "اهلا وسهلا % نورت السيرفر", "تم طرد % من قبل المشرف",
+        "تم تغيير اسم المجموعة الى \"%\"", "% يكتب الان...", "وصل % الى المستوى #",
+        "مبروك % وصلت الى المستوى #", "مكالمة فائتة من %", "تم تحميل %", "تم ارسال %.pdf", "اضيف % بنجاح",
+        "رد على %", "הוסף % לתור", "מתנגן עכשיו: %", "% הצטרף לקבוצה", "% עזב את הקבוצה", "ברוך הבא % לשרת",
+        "שם הקבוצה שונה ל\"%\"", "שיחה שלא נענתה מ-%", "% به گروه پیوست", "در حال پخش: %", "% از گروه خارج شد",
+        "نام گروه به \"%\" تغییر کرد", "% نے گروپ جوائن کیا", "تماس از دست رفته از %"
+      ]
+    }
+  },
+  "mentions": {
+    "ltr": [
+      "% means ~", "% just means ~", "% literally means ~", "i think % means ~", "% basically means ~",
+      "doesn't % mean ~?", "what does % mean", "what does % mean in english?", "do you know what % means",
+      "idk what % means", "whats % in english", "what is % called in english", "how do you pronounce %",
+      "how do u say % in english", "the word % means ~", "the word % comes from ~", "the word for ~ is %",
+      "~ is % in arabic", "~ in hebrew is %", "in arabic ~ is %", "in persian we say %", "we say % when ~",
+      "we say % not %", "they call it %", "its called %", "it's spelled %", "you spell it %", "it's written %",
+      "why did you write %", "you wrote % wrong", "% is not a word", "% is my favourite word",
+      "% is an arabic word", "% is a hebrew word", "% is slang for ~", "% is how you say ~", "% is ~",
+      "% isn't the same as %", "is % a verb or a noun", "is it % or %", "did you mean %", "you mean %?",
+      "i meant %", "my name is %", "his name is %", "call me %", "% is my name", "% is the name of ~",
+      "she said % to me", "he keeps saying %", "everyone says % here", "stop saying %", "why do they say %",
+      "google translate says %", "i only know %", "the only word i know is %", "can someone translate %",
+      "can you read this %", "it says %", "% idk what that means", "% lol what", "% wait wrong keyboard",
+      "% oops wrong language", "% what does that mean", "% is so funny", "% was a typo", "% sounds better",
+      "% that's what he said", "% as they say", "% in english is ~", "% es ~", "% veut dire ~",
+      "ça veut dire quoi %", "comment on dit % en français", "c'est quoi %", "was heißt %", "% ne demek",
+      "qué significa %"
+    ],
+    "rtl": [
+      "% يعني ~", "% معناها ~", "% معناه ~", "كلمة % معناها ~", "كلمة % تعني ~", "شو يعني %", "ايش معنى %",
+      "وش معنى %", "شنو معنى %", "يعني ايه %", "شنية معناها %", "معنى كلمة %", "ما معنى %؟", "كيف تنطق %",
+      "كيف اقول % بالعربي", "كيف نقول % بالعربية", "ايش % بالعربي", "~ بالانجليزي %", "بالانجليزي يقولوا %",
+      "احنا بنقول %", "يسمونها %", "اسمها %", "اسمي %", "اسمه %", "نادوني %", "تقصد %؟", "قصدي %",
+      "كتبت % بالغلط", "% مكتوبة غلط", "% احسن كلمة", "% مو كلمة", "% كلمة انجليزية", "ترجملي %",
+      "مين يعرف معنى %", "كل شوي يقول %", "لا تقول %", "ليش تقولون %", "مكتوب %", "% اختصار ~", "% نفس معنى %",
+      "هي % ولا %", "الكلمة الوحيدة اللي اعرفها %", "% ههههه شو هاد", "% اسف غلطت بالكيبورد", "% شو هاي",
+      "% بالعربي ~", "% هي ~", "% هو ~", "واش معناها %", "% بالدارجة ~", "מה זה %", "מה זה אומר %", "% זה ~",
+      "% אומר ~", "איך אומרים % בעברית", "איך מבטאים %", "קוראים לזה %", "התכוונת ל%", "המילה % אומרת ~",
+      "% זאת לא מילה", "כתבתי % בטעות", "השם שלי %", "معنی % چیه", "% یعنی چی", "% به فارسی چی میشه",
+      "منظورت %؟", "اسمش % هست", "کلمه % یعنی ~", "% یعنی ~", "% کا مطلب ~ ہے", "% کا مطلب کیا ہے",
+      "اردو میں % کو کیا کہتے ہیں", "میرا نام % ہے", "یہ % کیا ہے"
     ]
   }
 }

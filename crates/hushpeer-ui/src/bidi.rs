@@ -25,7 +25,7 @@ pub use hushpeer_core::bidi_caret::Line;
 pub use hushpeer_core::bidi_islands::{Island, PhraseMemory};
 use hushpeer_core::bidi_intent::{
     ParagraphIntent, direction_mark, explicit_direction, message_intents, message_prior, paragraph_intent,
-    paragraph_intent_with, reads_two_ways, settled_directions,
+    paragraph_intent_with, prior_of_messages, reads_two_ways, settled_directions,
 };
 pub use hushpeer_core::bidi_intent::NextLetter;
 use hushpeer_core::bidi_learn::Personal;
@@ -107,25 +107,23 @@ pub fn preview_in(kind: hushpeer_core::MsgKind, raw: &str, sender: Option<&str>,
     line
 }
 
-/// The direction prior of a conversation, from its last 30 text messages: +1 for each
-/// right-to-left message, -1 for each left-to-right one, averaged. It only breaks ties in
-/// messages whose own evidence is balanced, and decides messages without letters (emoji,
-/// numbers).
+/// The direction prior of a conversation, from its last messages with words
+/// ([`prior_of_messages`]): what the person wrote here lately counts most, then what the others
+/// did. It only breaks ties in messages whose own evidence is balanced, and decides messages
+/// without letters (emoji, numbers).
 pub fn prior_of(store: &hushpeer_core::ChatStore, conv: &hushpeer_core::Conversation) -> f32 {
     use hushpeer_core::bidi_intent::DirectionSource;
-    let (mut sum, mut n) = (0.0f32, 0.0f32);
-    for m in conv.messages.iter().rev().take(60) {
-        if n >= 30.0 {
-            break;
-        }
-        let Some(text) = message_text(store, m) else { continue };
+    // Older messages than the last twelve of a side have faded; they are not even read.
+    let mut left = [12usize; 2];
+    prior_of_messages(conv.messages.iter().rev().take(60).filter_map(|m| {
+        let mine = m.sender_id() == store.me;
+        let left = &mut left[usize::from(mine)];
+        let text = message_text(store, m).filter(|_| *left > 0)?;
         let intent = paragraph_intent(&text.replace('\n', " "), 0.0);
-        if intent.source != DirectionSource::Prior {
-            sum += if intent.rtl { 1.0 } else { -1.0 };
-            n += 1.0;
-        }
-    }
-    if n > 0.0 { sum / n } else { 0.0 }
+        let says = intent.source != DirectionSource::Prior;
+        *left -= usize::from(says);
+        says.then_some((mine, intent.rtl))
+    }))
 }
 
 /// What the person wrote in a text message; `None` for any other message.
@@ -341,16 +339,17 @@ pub fn prepare_for_send(text: &str, forced: Option<bool>, shown: &[bool]) -> Str
 }
 
 fn prepare_with(personal: &mut Personal, text: &str, forced: Option<bool>, prior: f32, shown: &[bool]) -> String {
-    // A receiver reads the message with the prior of their own copy of the conversation, which
-    // may lack the latest messages; a direction that hangs on the prior is marked too.
-    let shared = message_intents(text, prior);
-    let without_prior = message_intents(text, 0.0);
+    // A receiver reads the message in another conversation than the sender: what they wrote there
+    // themselves counts most, and it changes with every message. So a direction that any
+    // conversation could turn is marked.
+    let in_any_chat = [-1.0, 1.0].map(|prior| message_intents(text, prior));
     let model = personal.model();
-    let whole_rtl = match forced {
-        Some(rtl) => rtl,
-        None => paragraph_intent_with(&model, &text.replace('\n', " "), prior).rtl,
+    let paragraph_prior = if text.contains('\n') {
+        let whole = || paragraph_intent_with(&model, &text.replace('\n', " "), prior).rtl;
+        message_prior(prior, forced.unwrap_or_else(whole))
+    } else {
+        prior
     };
-    let paragraph_prior = message_prior(prior, whole_rtl);
     let mut out = String::with_capacity(text.len() + 8);
     for (i, paragraph) in text.split('\n').enumerate() {
         if i > 0 {
@@ -359,7 +358,7 @@ fn prepare_with(personal: &mut Personal, text: &str, forced: Option<bool>, prior
         let rtl = shown.get(i).copied().unwrap_or(false);
         let has_letters = paragraph.chars().any(|c| strong_direction(c).is_some());
         let differs = |v: &[ParagraphIntent]| v.get(i).is_some_and(|s| s.rtl != rtl);
-        if (has_letters || reads_two_ways(paragraph)) && (differs(&shared) || differs(&without_prior)) {
+        if (has_letters || reads_two_ways(paragraph)) && in_any_chat.iter().any(|read| differs(read)) {
             out.push(direction_mark(rtl));
         }
         out.push_str(paragraph);
@@ -512,9 +511,19 @@ mod tests {
         assert_eq!(prepare_with(&mut personal, "🎉🎉", Some(true), 0.0, &[true]), "🎉🎉");
         // Numbers written with the Arabic keyboard keep the order the composer showed.
         assert_eq!(prepare_with(&mut personal, "12:30 - 14:00", None, 0.0, &[true]), "\u{200F}12:30 - 14:00");
-        assert_eq!(prepare_with(&mut personal, "12:30 - 14:00", None, 0.0, &[false]), "12:30 - 14:00");
+        // (both ways: a receiver who writes Arabic would see the times change places)
+        assert_eq!(prepare_with(&mut personal, "12:30 - 14:00", None, 0.0, &[false]), "\u{200E}12:30 - 14:00");
         assert_eq!(prepare_with(&mut personal, "+962 79 555 1234", None, 0.0, &[true]), "+962 79 555 1234");
         assert_eq!(directions_with(&fresh, "a\nب", Some(false), 0.0, &[], None), vec![false, false]);
+    }
+
+    /// A message that can be read either way: left to right by itself, right to left in a chat that
+    /// is. Which one that is changes with every training, so it is looked for.
+    fn undecided() -> &'static str {
+        ["صور old pictures", "old photos الجامعة", "ملف new project", "new project ملف", "اليوم local events", "عربي English", "Yasmin خليل", "movie night فيلم"]
+            .into_iter()
+            .find(|text| !paragraph_intent(text, 0.0).rtl && paragraph_intent(text, 0.9).rtl)
+            .expect("one of these leaves the choice to the chat")
     }
 
     #[test]
@@ -528,9 +537,13 @@ mod tests {
         assert!(paragraph_intent("the best המבורגר בעיר", 0.0).rtl);
         assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[true]), format!("\u{200F}{text}"));
         assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[false]), text);
-        let text = "صور old pictures";
-        assert!(!paragraph_intent(text, 0.0).rtl && paragraph_intent(text, 0.9).rtl);
+        let text = undecided();
         assert_eq!(prepare_with(&mut personal, text, None, 0.9, &[true]), format!("\u{200F}{text}"));
+        // So it does when it reads so by itself: the receiver's chat, or this one next week, could
+        // turn it. A sentence no chat can turn goes as it is.
+        assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[false]), format!("\u{200E}{text}"));
+        let plain = "I will send you the ملف tomorrow morning";
+        assert_eq!(prepare_with(&mut personal, plain, None, 0.9, &[false]), plain);
         // An island that only this conversation's words give is written into the message.
         let mut memory = PhraseMemory::new();
         memory.remember("hello world");
@@ -590,7 +603,7 @@ mod tests {
     #[test]
     fn a_preview_follows_its_own_chat() {
         // Can be read either way: the chat it is in decides, not the one on screen.
-        let text = "صور old pictures";
+        let text = undecided();
         let first = |prior: Option<f32>| preview_in(hushpeer_core::MsgKind::Regular, text, Some("You"), prior).chars().next();
         assert_eq!(first(Some(0.9)), Some('\u{200F}'));
         assert_eq!(first(Some(-0.9)), Some('\u{200E}'));
@@ -603,6 +616,14 @@ mod tests {
         }
         let prior = prior_of(&store, store.conv(chat).unwrap());
         assert!(prior > 0.0 && prior < 1.0, "{prior}");
+        // What the others write counts less than what the person writes.
+        let other = store.users.iter().map(|c| c.id).find(|id| *id != store.me).expect("somebody else");
+        for text in ["see you there", "sounds good to me", "what time", "I will bring the food"] {
+            store.append_message(chat, other, text, hushpeer_core::MsgKind::Regular, None, hushpeer_core::DeliveryState::Sent, true, 520.0);
+        }
+        let with_others = prior_of(&store, store.conv(chat).unwrap());
+        // (All seven alike would make it -0.43.)
+        assert!(with_others > -0.1 && with_others < prior, "{with_others}");
     }
 
     #[test]
