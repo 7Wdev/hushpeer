@@ -2,7 +2,7 @@
 //! DHT and the anchors. E is the device that was lost: M still knows it, and it may still run.
 
 use super::*;
-use crate::engine::backup_tests::{posting, Node, Pair};
+use crate::engine::backup_tests::{posting, queue, Node, Pair};
 use crate::engine::beacon::tests::{anchor, manifest, restore, Net, E, M, R};
 use hp_crypto::test_rng::TestRng;
 use hp_link::LinkKind;
@@ -673,6 +673,37 @@ fn a_flood_of_hellos_costs_little_and_leaves_nothing() {
     assert!(p.m.live().push.links.values().all(|l| l.asked.is_none()));
     p.m.down(200);
     assert_eq!(p.m.live().push.links.len(), 100 + 1, "and a link takes what it had along (7 is up yet)");
+}
+
+/// The contact's answer lies in R's queue for longer than a step may take: R's handshake waits for it, and
+/// goes on.
+#[test]
+fn a_step_that_lies_in_the_engines_queue_is_not_late() {
+    let mut w = world("push-queue", 747);
+    w.link(8);
+    let hello = loop {
+        w.later(250);
+        w.net.step(R, &mut w.r, w.t);
+        if w.said() == 1 {
+            break tap(&mut w.r);
+        }
+    };
+    for (l, f) in hello {
+        frame(&mut w.p.m, l, f);
+    }
+    let mut answer: Vec<_> = tap(&mut w.p.m).into_iter().filter(|x| !reintro(std::slice::from_ref(x)).is_empty()).collect();
+    assert_eq!(reintro(&answer), [(8, msg_type::PROOF)], "M's answer, in one frame");
+    let (id, f) = answer.remove(0);
+    // the queue is empty now, and then it fills
+    w.r.e.take_round(EngineInput::Tick, &mut mpsc::unbounded_channel().1);
+    let mut rx = queue(EngineInput::Link(LinkEvent::Frame { id, plain: Box::new(f.try_into().unwrap()) }));
+    w.later(SHAKE_MS + 1_000);
+    w.r.round(&mut rx);
+    assert!(!rx.is_empty(), "the answer still waits");
+    assert_eq!(w.said(), 1, "and so does the handshake");
+    w.r.round(&mut rx);
+    assert!(rx.is_empty());
+    assert_eq!(reintro(&tap(&mut w.r)), [(8, msg_type::OFFER)], "R goes on");
 }
 
 /// Parts of an answer before R's offer: R keeps none, and the handshake goes on.

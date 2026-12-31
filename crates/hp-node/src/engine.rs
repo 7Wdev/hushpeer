@@ -1159,7 +1159,7 @@ const REQUEST_FRAGMENTS_CHECKED: u8 = 32;
 
 /// M4 §6.4: how often a pending (batched) address-key-set rotation is checked.
 const ROTATION_CHECK_MS: u64 = 60_000;
-/// See [`Engine::heard`]. *Provisional, for orch.*
+/// See [`Engine::heard`].
 const HEARD_MAX_MS: u64 = 60_000;
 /// How long a new contact's other devices have to set a session up themselves (M5a §6.3 step 5).
 const MET_WAIT_MS: u64 = hp_wire::consts::SETUP_RESEND.as_millis() as u64;
@@ -1312,6 +1312,23 @@ impl Engine {
         self.heard_to.map_or(now, |t| t.min(now).max(now.saturating_sub(HEARD_MAX_MS)))
     }
 
+    /// `first` and what waits behind it, as one round takes it: at most 256 inputs, its tick last. Notes when
+    /// nothing was left ([`Engine::heard`]).
+    fn take_round(&mut self, first: EngineInput, rx: &mut mpsc::UnboundedReceiver<EngineInput>) -> Vec<EngineInput> {
+        let mut batch = vec![first];
+        while batch.len() < 256 {
+            match rx.try_recv() {
+                Ok(i) => batch.push(i),
+                Err(_) => {
+                    self.heard_to = Some(self.now());
+                    break;
+                }
+            }
+        }
+        one_tick(&mut batch);
+        batch
+    }
+
     /// The engine thread: start, then process inputs until `Shutdown`.
     pub(crate) fn run(mut self, mut rx: mpsc::UnboundedReceiver<EngineInput>) {
         let has = self.cfg.dir.join(hp_store::MAIN_DB).exists();
@@ -1350,17 +1367,7 @@ impl Engine {
             });
         }
         while let Some(first) = rx.blocking_recv() {
-            let mut batch = vec![first];
-            while batch.len() < 256 {
-                match rx.try_recv() {
-                    Ok(i) => batch.push(i),
-                    Err(_) => {
-                        self.heard_to = Some(self.now());
-                        break;
-                    }
-                }
-            }
-            one_tick(&mut batch);
+            let batch = self.take_round(first, &mut rx);
             let mut stop = false;
             let t0 = std::time::Instant::now();
             self.sim_t0 = Some(t0);

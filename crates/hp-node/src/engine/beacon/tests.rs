@@ -1,7 +1,7 @@
 //! Devices as engines with real stores; the test plays the DHT and the anchors.
 
 use super::*;
-use crate::engine::backup_tests::{posting, start, At, Node, Pair};
+use crate::engine::backup_tests::{posting, queue, start, At, Node, Pair};
 use hp_crypto::test_rng::TestRng;
 use hp_identity::backup::RecoveryKeys;
 use hp_net::node::{Anchors, By, Holder};
@@ -662,6 +662,37 @@ fn a_new_manifest_has_the_engine_look_at_its_contact_alone() {
     assert_eq!(live.contacts[&other].route_tag, wrong, "nobody looked at the other one");
     r.e.refresh_contacts();
     assert_ne!(r.live().contacts[&other].route_tag, wrong, "control: a look at all of them does");
+}
+
+/// On a slow device the answer of a lookup lies behind 300 other inputs, for longer than the lookup may take.
+/// The read waits for it, since it is this device that hasn't looked, and the object that it names is asked for.
+#[test]
+fn an_answer_that_lies_in_the_engines_queue_is_waited_for() {
+    let (mut p, _, t) = posting("bc-queue", 721);
+    let mut net = Net::default();
+    let ek = p.e.key().0;
+    net.join(E, &mut p.e, t);
+    p.unlink(7);
+    let t = net.at(&p.clock, t + MIN);
+    net.step(M, &mut p.m, t);
+    // M never read E's beacon, and has its manifest by their first contact
+    p.m.live().store.conn().execute("DELETE FROM manifest WHERE account_id = ?1", [&ek[..]]).unwrap();
+    p.m.live().beacon.want(ek, true);
+    let asks = p.m.e.beacon_work(true, t);
+    let (ask, keys) = asks.into_iter().find_map(|c| if let NetCmd::ReadBeacon { ask, keys } = c { Some((ask, keys)) } else { None }).expect("the read");
+    let (at, (seq, v)) = keys.iter().enumerate().find_map(|(at, k)| Some((at, net.items.get(k)?))).expect("E's item");
+    // the queue is empty now, and then it fills
+    p.m.e.take_round(EngineInput::Tick, &mut mpsc::unbounded_channel().1);
+    let mut rx = queue(EngineInput::Net(NetEvent::BeaconItem { ask, at, seq: *seq, value: Sealed(v.clone()) }));
+    let now = net.at(&p.clock, t + crate::beacon::READ_WAIT_MS + 1_000);
+    p.m.round(&mut rx);
+    assert!(!rx.is_empty(), "the answer still waits");
+    p.m.e.beacon_work(true, now);
+    assert!(p.m.live().beacon.reader.busy(&ek), "and so does its read");
+    p.m.round(&mut rx);
+    assert!(rx.is_empty());
+    let asks = p.m.e.beacon_work(true, now);
+    assert!(asks.iter().any(|c| matches!(c, NetCmd::AskObject { from: Holder::Anchor(a), .. } if a.node_key == [E; 32])), "the object is asked for");
 }
 
 /// The user writes to a contact right after the restore's read has missed it: it is read at once, and again

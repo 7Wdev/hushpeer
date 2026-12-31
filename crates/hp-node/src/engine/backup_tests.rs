@@ -90,9 +90,30 @@ impl Node {
         live.dirty = true;
         live.session_events(evs, &ev, now);
     }
+    /// One round of the engine's loop over what waits in `rx`.
+    pub(super) fn round(&mut self, rx: &mut mpsc::UnboundedReceiver<EngineInput>) {
+        let first = rx.try_recv().expect("something waits");
+        for i in self.e.take_round(first, rx) {
+            self.e.input(i);
+        }
+        self.e.commit_and_release();
+    }
     fn pieces_held(&mut self) -> usize {
         self.live().store.relay().items(BucketKind::Recovery).unwrap().len()
     }
+}
+
+/// What a slow device finds in its queue: more than one round takes, ticks among it, and `last` behind it all.
+pub(super) fn queue(last: EngineInput) -> mpsc::UnboundedReceiver<EngineInput> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    for i in 0..300 {
+        tx.send(EngineInput::Command(i, Command::Stats)).ok().unwrap();
+        if i % 10 == 0 {
+            tx.send(EngineInput::Tick).ok().unwrap();
+        }
+    }
+    tx.send(last).ok().unwrap();
+    rx
 }
 
 pub(super) fn start(name: &str, dir: &std::path::Path, vault: Box<dyn hp_platform::KeyVault + Send>, clock: &At, seed: u64, node: u8) -> Node {

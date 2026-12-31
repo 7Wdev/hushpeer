@@ -667,7 +667,7 @@ The mobile renderer passes the surface configuration required by the locked vers
 - **For the UI list, not built:** while contacts have no keys, `hp-api` has no event that says how many. The app should be able to show it after a restore.
 - **Open:** the 7.5 % come from one PC and one day (orch asks the Stand-in for 200 lookups of beacons that are known to be there). What one lookup costs in data isn't measured: the simulator's DHT has no packets to count.
 
-**A slow device takes no answer that lies in its own queue for one that didn't come (orch's implementor, 2026-12-30, for `orch/train-5`).** `Engine::heard`, `HEARD_MAX_MS` (60 s, provisional) in `hp-node` `engine.rs`; used by `beacon.rs`, `backup_restore.rs`, `engine/push.rs`; M5a §6.3 step 5.
+**A slow device takes no answer that lies in its own queue for one that didn't come (orch's implementor, 2026-12-30, for `orch/train-5`).** `Engine::heard`, `HEARD_MAX_MS` (60 s) in `hp-node` `engine.rs`; used by `beacon.rs`, `backup_restore.rs`, `engine/push.rs`; M5a §6.3 step 5. Two tests drive the engine's own loop (`take_round`) with an answer behind 300 other inputs, one for a contact's beacon and one for the push.
 - **Open, a commit of its own after the pull:** the other waits that go by the clock alone: `STAMP_LATER_MS`, `REBIND_MS`, `PARK_MS`, `LINK_QUIET` and the device link's. The device link is to be tested at 15.9: the slow phone is often the old one that somebody moves from.
 
 **A contact's new manifest has the engine look at that contact, not at all (orch's implementor, 2026-12-30, for `orch/train-5`).** `Engine::refresh`, `Changed` in `hp-node` `engine.rs`; `note_reads` in `hp-identity` `beacon_store.rs`; M5a §6.3 step 5.

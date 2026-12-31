@@ -29,7 +29,7 @@ use hp_wire::presence::Anchor;
 use hp_wire::SecretKey32;
 
 /// A read that heard nothing of its end by then has ended (the node's own limit is 15 s).
-const READ_WAIT_MS: u64 = 20_000;
+pub(crate) const READ_WAIT_MS: u64 = 20_000;
 /// So long one holder has for a whole object, its dial included, before the next is asked.
 const HOLDER_WAIT_MS: u64 = 10_000;
 /// Reads that go on at once, with those that have given their object and only wait for their lookups to
