@@ -208,6 +208,7 @@ fn newer(p: &mut Pair, keys: &RecoveryKeys, by: u64, f: impl FnOnce(&mut Account
     let mut b = opened(p, keys);
     b.seq += by;
     f(&mut b);
+    b.blocks.sort_by_key(|x| (x.account_id, x.id.counter, x.id.device_id));
     posted(keys, &ek, b)
 }
 
