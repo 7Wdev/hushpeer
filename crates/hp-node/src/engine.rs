@@ -14546,7 +14546,7 @@ mod identity_pending_tests {
         let b = account::open_link_bundle(&link, &sealed, T0).unwrap().bundle;
         let sec = InviteSecrets::derive(&SecretBytes::from_array(*link.seed.expose_secret()));
         let reusable = kind == hp_wire::InviteKind::Reusable;
-        let body = RequestBody { requester_id: j.account_id, name: b"J".to_vec(), reply_key: [6; 32], access_mac: None, tokens: if reusable { hp_identity::lanes::make_tokens(&[], &j.account_id, &link.account_id, rng) } else { Vec::new() } }.encode(link.kind).unwrap();
+        let body = RequestBody { requester_id: j.account_id, name: b"J".to_vec(), reply_key: [6; 32], access_mac: None, word: link.word.map(|w| w.word), tokens: if reusable { hp_identity::lanes::make_tokens(&[], &j.account_id, &link.account_id, rng) } else { Vec::new() } }.encode(link.kind).unwrap();
         let body: [u8; hp_wire::consts::REQUEST_BODY_LEN] = body.try_into().unwrap();
         let spk = hp_crypto::XwhPublicKey::from_bytes(&b.prekey_pub).unwrap();
         let dik_b = hp_crypto::XWingPublicKey::from_bytes(&b.dik_pub).unwrap();
