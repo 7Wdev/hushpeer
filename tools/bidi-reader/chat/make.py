@@ -2,7 +2,7 @@
 
     python -I make.py TEXTS lessons     frames, closers, greetings, the lessons, what is to be judged
     python -I make.py TEXTS combine N   N messages combined from passages of real ones
-    python -I make.py TEXTS join        chats.tsv and chats.odds.npy, once the teacher has judged
+    python -I make.py TEXTS join        chats.tsv and chats.odds.npy, once the teachers have judged
 
 Real messages come from TEXTS/chats (`fetch.py`), only from the half that may be learnt from, and
 without those kept for the benchmark. What is written around them is in `phrases.json`.
@@ -18,7 +18,8 @@ sys.path.insert(0, __file__.rsplit("/", 1)[0] if "/" in __file__ else ".")
 from texts import MARKS, RTL, key, labels, mixed, read, sealed, write
 
 T, WHAT = sys.argv[1:3]
-SOURCES = ["chatbot", "bluesky", "hebrew comments", "persian reviews", "tweets"]
+SOURCES = ["chatbot", "bluesky", "hebrew comments", "persian reviews", "algerian comments", "delivery tweets", "tweets"]
+TEACHERS = ["small", "base"]
 PHRASES = json.load(open(__file__.replace("make.py", "phrases.json"), encoding="utf8"))
 JUDGED = {k for *_, k in labels()}
 KEPT = {k for use, *_, k in labels() if use != "learnt"}
@@ -164,6 +165,18 @@ def greetings(count):
     return list(dict.fromkeys(out))
 
 
+def begun(count):
+    """A greeting with the first word of a sentence of the other language: a greeting says nothing
+    about what comes after it, so the sentence decides."""
+    rng, out = random.Random(43), []
+    for _ in range(count):
+        rtl = rng.randint(0, 1)
+        g = rng.choice(PHRASES["greetings"]["ltr" if rtl else "rtl"])
+        w = rng.choice(PHRASES["begun"]["rtl" if rtl else "ltr"])
+        out.append((f"bg-{rtl}", rtl, g + rng.choice([" ", " ", " ", ", "]) + w))
+    return list(dict.fromkeys(out))
+
+
 def chatter(count):
     """Short lines as people write them to each other: something of the other language in a sentence,
     what somebody said, an exclamation beside a sentence. The sentence decides, or the one who
@@ -189,9 +202,7 @@ def chatter(count):
         by = PHRASES["chat"][
             rng.choice(["ar", "ar", "ar", "ar", "he", "he", "fa", "ur"] if side else ["en", "en", "en", "xx"])
         ]
-        other = PHRASES["chat"][
-            rng.choice(["en", "en", "en", "xx"] if side else ["ar", "ar", "ar", "he", "fa", "ur"])
-        ]
+        other = PHRASES["chat"][rng.choice(["en", "en", "en", "xx"] if side else ["ar", "ar", "ar", "he", "fa", "ur"])]
         between = rng.choice([" ", " ", " ", ", "])
         k = rng.random()
         if k < 0.4:
@@ -210,6 +221,31 @@ def chatter(count):
         t = space(t + (e.replace("?", "؟") if side else e))
         if RTL.search(t) and re.search("[A-Za-z]", t):
             out.append((f"ch-{kind}", side, t))
+    return list(dict.fromkeys(out))
+
+
+def structures(count):
+    """Lines a program or a list wrote around something of the other language: code, labels,
+    what a bot announces. The part around it decides."""
+    rng = random.Random(71)
+    of = passages(rng)
+    short = {
+        side: [s for s in v if len(s.split()) <= 5 and not re.search(r"[=<>{}\"'`;:]", s)] for side, v in of.items()
+    }
+    word = {side: [s for s in v if len(s.split()) <= 2] for side, v in short.items()}
+    lines = PHRASES["structures"]
+    out = []
+    while len(out) < count:
+        kind = rng.choice(list(lines))
+        side = rng.randint(0, 1)
+        some = lines[kind]["rtl" if side else "ltr"]
+        if not some:
+            continue
+        other = rng.choice((word if kind == "labels" and rng.random() < 0.6 else short)[1 - side])
+        t = rng.choice(some).replace("%", other)
+        if "#" in t:
+            t = re.sub("#", lambda _: str(rng.randint(1, 59)).zfill(2), t)
+        out.append((f"st-{kind}", side, space(t)))
     return list(dict.fromkeys(out))
 
 
@@ -279,6 +315,32 @@ def combine(count):
     return list(dict.fromkeys(out))
 
 
+def mentions(count):
+    """A sentence about a word of the other language: what it means, how it is said, who is called
+    so. Whatever that word is, a verb too, the sentence around it decides."""
+    rng = random.Random(83)
+    of = passages(rng)
+    words = {side: [w for w in v if 1 < len(w) and not re.search(r"[\d=<>{}\\\"'`;:|]", w)] for side, v in of.items()}
+
+    def some(side, most):
+        w = rng.choice(words[side]).split()
+        at, n = rng.randrange(len(w)), rng.randint(1, most)
+        return " ".join(w[at : at + n]).strip(".,!?،؟؛…-–()[]«»“”* ")
+
+    out = []
+    while len(out) < count:
+        side = rng.randint(0, 1)
+        t = rng.choice(PHRASES["mentions"]["rtl" if side else "ltr"])
+        while "%" in t:
+            w = some(1 - side, rng.choice((1, 1, 1, 2, 3)))
+            q = rng.random()
+            t = t.replace("%", f'"{w}"' if q < 0.15 else f"({w})" if q < 0.2 else w, 1)
+        t = t.replace("~", some(side, 4), 1)
+        if RTL.search(t) and re.search(r"[A-Za-zÀ-ž]", t):
+            out.append(("mn", side, space(t)))
+    return list(dict.fromkeys(out))
+
+
 def by_hand():
     """The messages of `labels.tsv` that are learnt from."""
     texts = {}
@@ -309,8 +371,10 @@ if WHAT == "lessons":
     made = {
         "frames": frames(60000),
         "closers": closers(40000),
-        "greetings": greetings(9000),
+        "greetings": greetings(9000) + begun(6000),
         "chatter": chatter(20000),
+        "structures": structures(9000),
+        "mentions": mentions(9000),
     }
     for name, rows in made.items():
         write(f"{T}/{name}.tsv", rows)
@@ -325,7 +389,8 @@ if WHAT == "lessons":
     # The second: the judgements of a person, many times, among messages of the first kind.
     rng = random.Random(5)
     second = hand * 10 + even(rng, made["closers"], 4500) + even(rng, made["frames"], 3500)
-    second += even(rng, made["chatter"], 4500)
+    second += even(rng, made["chatter"], 4500) + even(rng, made["structures"], 2500)
+    second += even(rng, made["mentions"], 3000)
     second += even(rng, read(f"{T}/mix.tsv"), 3000) + even(rng, read(f"{T}/own.tsv"), 1500)
     second += even(rng, read(f"{T}/real/train.tsv"), 1200)
     rng.shuffle(second)
@@ -340,23 +405,26 @@ elif WHAT == "combine":
 elif WHAT == "join":
     import numpy as np
 
-    ask, odds = read(f"{T}/ask.tsv"), np.load(f"{T}/ask.npy")
+    def judged(name):
+        """What the teachers say, on average: `name.<teacher>.npy` of each."""
+        said = [np.load(f"{T}/{name}.{teacher}.npy") for teacher in TEACHERS]
+        return np.mean(said, axis=0)
+
+    ask, odds = read(f"{T}/ask.tsv"), judged("ask")
     # What a made-up message was made as counts as much as what the teacher says of it.
     odds = [(q + y) / 2 if kind in ("frames", "closers") else q for (kind, y, _), q in zip(ask, odds, strict=True)]
     # Real messages it is sure of, for the evidence beside the reader; every tenth line is kept from
     # both (`train.py` leaves out the same) to score them with.
     sure = [
-        (i, (k, q > 0.5, t))
-        for i, ((k, _, t), q) in enumerate(zip(ask, odds))
-        if k in SOURCES and abs(q - 0.5) > 0.4
+        (i, (k, q > 0.5, t)) for i, ((k, _, t), q) in enumerate(zip(ask, odds)) if k in SOURCES and abs(q - 0.5) > 0.4
     ]
     write(f"{T}/held.tsv", [r for i, r in sure if i % 10 == 0])
     write(f"{T}/talk.tsv", [r for i, r in sure if i % 10])
-    for name in ("judged", "greetings"):
+    for name in ("judged", "greetings", "structures", "mentions"):
         more = read(f"{T}/{name}.tsv")
         ask += [(name, y, t) for _, y, t in more]
         odds += [y for _, y, _ in more]
     ask += read(f"{T}/ask.combined.tsv")
-    odds += list(np.load(f"{T}/ask.combined.npy"))
+    odds += list(judged("ask.combined"))
     write(f"{T}/chats.tsv", [(k, q > 0.5, t) for (k, _, t), q in zip(ask, odds, strict=True)])
     np.save(f"{T}/chats.odds.npy", np.array(odds, np.float32))

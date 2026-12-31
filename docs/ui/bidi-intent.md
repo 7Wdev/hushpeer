@@ -61,7 +61,7 @@ Features (`Features`, each in [-1, 1], positive meaning right to left):
 | phrase ratio | the word ratio, with a stretch of Latin-script words that has no clause word counted as one: "Sara and Omar" or "my new phone" is one thing in the sentence (round 14) |
 | governed | where one language gives way to the other, the direction of the word in front when it is a grammatical word ("my صندوق", "في san francisco"): what is brought in from another language is a thing with a name, and the word it hangs on belongs to the sentence (round 15) |
 | first word of a quiet message, each way | the first word, when no word tells whose sentence it is: "افتح angry birds", "play فيروز" (round 15) |
-| conversation prior | direction of the conversation's last 30 messages (`HushpeerApp::refresh_direction_prior`) |
+| conversation prior | direction of the conversation's last 30 messages (`HushpeerApp::refresh_direction_prior`); its weight is set, not learnt (`CHAT_WEIGHT`, below, "What the chat says"; round 20) |
 | conversation prior of a quiet message | the same again, for a message no word of which tells whose sentence it is (round 15) |
 | order | the message begins with an order in a left-to-right language and has no right-to-left verb: "delete الصورة please" (`gives_order`, round 18) |
 | reader | the word reader's score ("The reader" below; round 18) |
@@ -80,7 +80,7 @@ whole into any language, so the counts are taken without them:
 - what is reported, also without quotation marks: "المشكلة انه my boss is on vacation";
 - words that are another word here: "am" in "six am", "US" in capitals, "there" at the end.
 
-**The reader** (`bidi_reader.rs`, rounds 18 and 19). The features above count words and know lists of them.
+**The reader** (`bidi_reader.rs`, rounds 18 to 20). The features above count words and know lists of them.
 The reader learns from the words themselves. It gives every word a score for being the one that
 carries the sentence, and the message leans to the direction whose words score higher. It sees a
 word's spelling (the whole word and its first and last one to three letters, hashed into a table of 16 384
@@ -88,12 +88,13 @@ rows of 16 numbers), 32 facts about it (place, neighbours, punctuation, what the
 same of the words beside it, and a summary of each direction's words. It is a network of two small layers
 (40 wide; 4 096 rows and 24 wide in round 18) in plain Rust, 290 040 bytes of weights compiled into the app
 (78 456 before), no new dependency. Its score, limited to ±8, is one more feature with a fixed weight
-(`READER_WEIGHTS`: 1.4 times itself in a finished message, 0.9 in one being written; half of it in round 18), and a
+(`READER_WEIGHTS`: 2.0 times itself in a finished message since round 20, 1.4 before; 0.9 in one being written), and a
 person's corrections can still outweigh it. It reads 28 words: of a longer text the first 18 and the last
 10, because an order about a long passage stands before or after it ("... ترجم"). The counts beside it
 grow with a passage that is quoted or asked about, however short the question, so in a finished message of more than 12 words
 its say grows too, up to twice as much from 24 words on. Reading a line of 100 letters takes 57 to 68 us, one of 1 000 letters 0.42 to 0.45 ms
-(round 18 beside it: 55 to 59 us and 0.40 to 0.41 ms).
+(round 18 beside it: 55 to 59 us and 0.40 to 0.41 ms). Measured again in round 20 on another machine, whole messages of one line
+(`message_intents`, every line a new one): 65 to 84 us and 0.26 to 0.32 ms, round 19 beside it 104 us and 0.53 ms.
 
 Since round 19 it learns from real messages (below, "Text of others" and "Training").
 
@@ -124,7 +125,7 @@ direction ("eعديb") counts as one word of its outer direction, as it is displ
 **A line does not turn back and forth while it is typed** (`settled_direction`, round 13).
 `paragraph_intent` reads a text as finished. Halfway through a sentence that is a guess, so the
 composer remembers the direction each paragraph is shown in and turns it only when the model
-is sure of the other one (`TURN_CONFIDENCE`: 0.66 for the finished reading, 0.7 for the unfinished one). Since round 14 two readings must be that
+is sure of the other one (`TURN_CONFIDENCE`: 0.62 for the finished reading, 0.68 for the unfinished one; 0.66 and 0.7 until round 20, the same points on the scale used then). Since round 14 two readings must be that
 sure: the finished one (`MODEL`), and one of unfinished text (`WRITING`), the same features with
 weights learnt from the beginnings of messages, each labelled with the direction of the whole
 message. A word the text ends in may be half a word ("he" of "hello"), so that reading does not
@@ -221,7 +222,7 @@ cargo test -p hushpeer-core --release --lib train_intent_model -- --ignored --no
 with `HUSHPEER_TRAIN=<directory>/train.tsv` in the environment; without it the trainer runs on the
 messages of the repository alone and gives other weights. Since round 19 that file is
 `train.tsv` and the real messages the teacher is sure of (`talk.tsv`) together. The reader is trained first and by
-itself, on 1 092 646 texts (`tools/bidi-reader`, with its README); the trainer above fits the
+itself, on 1 119 112 texts (`tools/bidi-reader`, with its README); the trainer above fits the
 other weights as if it were not there, because it has learnt from the same messages.
 
 **A teacher** (round 19). Real messages carry no label. A large network (multilingual-e5-small, MIT; 12 layers
@@ -231,6 +232,25 @@ odds, doubts included. The teacher is not in the app, nor in the repository; `to
 On messages made up by the same rules it had learnt, it was often surer than right: after the first
 lesson it held a short Arabic ending to decide any message. The second lesson has the counterexamples, and short
 lines as people write them to each other ("مسوي ...", "idk ...", "she keeps saying: ..."), made up from phrases by the implementor.
+
+**Two teachers** (round 20). A second, larger network (multilingual-e5-base, MIT; 12 layers of 768) learnt the same lessons, and
+the reader learns from the average of both. The lessons are broader: 799 real messages judged by hand (510 before); 42 173
+real ones judged by the teachers (38 731 before), now with comments on Algerian videos, tweets to a delivery service and more questions to
+chatbots; lines a program or a list wrote around something of the other language (code, "Artist: ...", "... joined the server");
+sentences about a word of the other language ("what does ... mean", "كلمة ... معناها ..."); and greetings before the first word of a
+sentence of the other language, where the sentence decides. The reader sees "=", ">", "→" and "|" as a break between words. It learns
+three times as long (12 000 steps), and its weights are the average over about the last thousand: two readers that differ in the seed alone
+were 132 of 2 906 long orders apart before, and are 28 apart now. `bidi_verbs.rs` has the verbs of North African Arabic with their
+beginnings ("كن", "كي", "غن") and the negation around the verb ("معرفتش", "مقدروش"), and the lists about 100 small Arabic words more, standard
+and North African ("لكن", "عند", "ديال", "بزاف", "راني", "علاش", "wach", "3lach").
+
+**What the chat says** (round 20). Training messages stand alone, so the weight of the chat around a message could not be
+learnt and was next to nothing: of 138 real messages that can fairly be read either way ("old photos الجامعة", the same thing in
+both languages), 6 followed the chat they stood in. In two public group chats 94 and 99 of 100 messages of both languages were in the
+language of the chat. `CHAT_WEIGHT` is 0.7 now (0.15 before): 26 of the 138 follow, and no message whose sentence is plain does
+(`the_chat_decides_what_the_words_leave_open`). A chat of both languages alike has no say. The price is paid by a message in the language
+the chat is *not* in, as the tables below show; the direction button turns it. A message of one line was also read twice, the
+second time with its own direction for company as if that were a chat (`message_intents`); it is read once now.
 
 **Text of others** (round 15). `tools/intent-texts.py <directory>` downloads and builds it; none of
 it is in the repository. It holds sentences with letters of both directions, in Arabic, Hebrew,
@@ -252,7 +272,7 @@ collection of public Discord servers is used to measure only: no weight learnt f
 studied half did show which words the lists lacked and which chat lines to make up, so only its sealed half is a fair test.
 
 The regularisation (0.0005 and 0.0003; 0.005 and 0.003 until round 17) follows from leaving
-messages out. The finished reading's confidence (`SURE`: its weights times 0.32, 0.38 in round 18, which changes no
+messages out. The finished reading's confidence (`SURE`: its weights times 0.27; 0.32 in round 19, 0.38 in round 18, which changes no
 decision about a finished message) is set so that a person's corrections (section 2) still reach the
 model and do not carry it too far. Small neural networks and boosted trees on the same *features*
 read the studied text no better than the weighted sum, which stays: it can also learn on the device.
@@ -308,6 +328,37 @@ Orders beside a passage in the other language ("ترجم لي هذا" after a pa
 ones learnt from, 3 000 of each length: 19 to 28 words 641 right in round 18 and 2 858 now, longer ones 538 and
 2 808.
 
+**A new, larger sealed set** (round 20; `sealed20` in `labels.tsv`). The one above has been scored several times and holds 32 messages of group
+chats. So 1 360 new ones were drawn by a fixed rule from nine collections, 500 of them from group chats: Discord, and an
+Algerian Telegram group (`asce3/algerian-chat-messages`, MIT), both used for measuring only. Nobody read them until the engine was final (commit `9aec973`); then the
+implementor labelled them by the same rule without seeing what any method said, committed the labels (`8524770`), and scored them once.
+120 labelled a second time gave 120 times the same, though by the same reader within the hour. 78 can be read either way and count for nobody. No chat around them:
+
+| Method | All, right of 1 282 | Every collection the same | Public posts, right of 804 | Group chats, right of 478 |
+|---|---|---|---|---|
+| **Round 20** | **1 246 (97.2 %)** | **97.9 %** [97.2, 98.6] | 789 | 457 |
+| Round 19 | 1 243 (97.0 %) | 97.8 % [97.1, 98.4] | 788 | 455 |
+| most words | 1 204 | 95.6 % [94.5, 96.4] | 756 | 448 |
+| 40 % of the words (Google Closure's `estimateDirection`) | 1 197 | 95.6 % [94.7, 96.4] | 756 | 441 |
+| 30 % of the letters (Twitter's text library) | 1 174 | 94.5 % [93.5, 95.4] | 756 | 418 |
+| most letters | 1 165 | 93.2 % [91.9, 94.4] | 735 | 430 |
+| first letter (UAX #9, HTML `dir=auto`, Android's default) | 1 135 | 90.0 % [88.5, 91.9] | 721 | 414 |
+| any right-to-left letter (Android's `ANYRTL_LTR`) | 964 | 84.2 % [82.9, 85.3] | 737 | 227 |
+| last letter | 738 | 63.5 % [60.9, 66.2] | 517 | 221 |
+
+What it says:
+
+- The lead over the published methods, not proven for chats between people in round 19, is now: 2.3 points over the best of them [1.3, 3.5], 7.8 over
+  the first letter [6.1, 9.6]. In Discord alone, counting words is level with it (234 and 233 of 242): those servers are nearly all English.
+- **Reading a message by itself, round 20 is no better than round 19** (10 messages right that were wrong, 7 the other way). The larger teacher
+  and the wider lessons brought nothing that this set can see. The 99.1 % the owner asked for is not reached.
+- In a chat it is better: of the 1 212 the model decides, 1 188 right in a chat of the message's language (round 19: 1 177), and 1 156 (1 172)
+  in a chat of the other one. That is a gain where more than 6 of 10 messages are in the language of the chat.
+- Typed letter by letter, 1 187, 1 176 and 1 157 end right in a chat of its own language, of none and of the other (1 178, 1 177, 1 173), with
+  58, 66 and 101 needless turns (57, 51, 60).
+
+On the first sealed set, of which 21 Discord messages could not be downloaded again, round 20 reads 291 of 296 right, round 19 289.
+
 **Evaluation on requests and Wikipedia.** On other people's text, messages read right:
 
 | | Sealed (16 830) | Studied (11 794) |
@@ -317,7 +368,11 @@ ones learnt from, 3 000 of each length: 19 to 28 words 641 right in round 18 and
 | Round 15, no conversation | 16 296 (96.8 %) | 11 486 (97.4 %) |
 | Round 17, no conversation | 16 301 (96.9 %) | 11 481 (97.3 %) |
 | Round 18, no conversation | 16 570 (98.5 %) | 11 618 (98.5 %) |
-| **Now (round 19), no conversation** | **16 575 (98.5 %)** | 11 629 (98.6 %) |
+| **Now (round 20), no conversation** | **16 588 (98.6 %)** | 11 654 (98.8 %) |
+| Round 20, in a chat of the message's language | 16 674 (99.1 %) | 11 700 |
+| Round 20, in a chat of the other language | 16 461 (97.8 %) | 11 575 |
+| Round 20, typed letter by letter | 16 555 (98.4 %) | 11 610, word by word |
+| Round 19, no conversation | 16 575 (98.5 %) | 11 629 (98.6 %) |
 | Round 19, in a chat of the message's language | 16 597 (98.6 %) | 11 648 |
 | Round 19, in a chat of the other language | 16 544 (98.3 %) | 11 617 |
 | Round 19, typed letter by letter | 16 537 (98.3 %) | 11 598 |
@@ -333,7 +388,9 @@ The reader has learnt from text of the same two sources, though not from these m
 sealed file's 16 889 lines, mostly short exchanged requests, also came up among its made-up ones.
 Without them, 16 332 of 16 589 are right, before 16 068: half of the mistakes are gone (521 to 257), and
 needless turns went from 832 to 426. Round 19 brought little here (16 337); its text was real messages. The sealed sets were
-scored three times in round 19: with a small and a large reader that were not kept, and with the final one.
+scored three times in round 19: with a small and a large reader that were not kept, and with the final one. In round 20 they were
+scored once, with the final one.
+Needless turns there: 293, 521 and 822 in a chat of the message's language, of none and of the other (round 19: 343, 400 and 406).
 
 On the implementor's own messages:
 
@@ -347,9 +404,10 @@ On the implementor's own messages:
 | Round 17 | 95 | 541 of 545 (201 more messages) |
 | Round 18 | 96 | 918 of 922 (377 more; the reader had seen them, so this is not a left-out number) |
 | Round 19 | 96 | 922 of 922 (the reader had seen them too) |
+| Round 20 | 96 | 922 of 922 (the reader had seen them too) |
 
 A second sealed set, `SEALED_18` (134 messages, written and labelled before any score): round 17
-read 132 right, rounds 18 and 19 read 132. Counting words reads 131. These small sets no longer tell
+read 132 right, rounds 18 and 19 read 132, round 20 reads 130. Counting words reads 131. These small sets no longer tell
 good readings apart; the large one does.
 
 So round 15's model was two messages behind round 14's on that small set and 709 ahead on the large
@@ -409,6 +467,21 @@ location" of `ROUND_17` was wrong and is now left to right.
   needless turns in each kind of chat and one or two right endings, also when limited to messages of 10 or 14 words and more. So a
   line may still stand the other way after a long pasted passage in the other language with an order
   typed after it; the direction button turns it, and the message is sent as it was shown.
+
+**What round 20 tried.** Judged on the studied halves alone: 280 public messages, 284 and 321 of the two group chats, 11 825 requests and
+Wikipedia sentences, 3 975 real messages held back from the reader, and orders beside passages of three lengths (3 000, 3 000 and 2 906).
+
+| Right | Public | Telegram | Discord | Requests | Held back | Orders, short | longer | longest |
+|---|---|---|---|---|---|---|---|---|
+| Round 19 | 277 | 273 | 313 | 11 657 | 3 910 | 2 791 | 2 873 | 2 739 |
+| two teachers, 4 000 steps | 274 | 273 | 317 | 11 666 | 3 908 | 2 837 | 2 905 | 2 780 |
+| the same, 12 000 steps, averaged weights | 273 | 273 | 314 | 11 672 | 3 923 | 2 803 | 2 938 | 2 844 |
+| the reader's weight 2.0 in finished messages (**kept**) | 275 | 273 | 313 | 11 682 | 3 923 | 2 916 | 2 961 | 2 863 |
+
+Left out: a reader that learns from the average of four others (2 527 to 2 752 of the longest orders); more weight for the reader while a
+message is written (only more turns); teaching without the sentences about a word (2 676 of the longest orders, with them 2 759 and 2 813 in two
+readers); a larger table, because where the reader disagrees with the teachers the message mostly holds the same sentence in both languages,
+or the teacher is the one that is wrong.
 
 How much is luck: two readers that differ in the random seed alone were 5 of the 765 Discord messages apart, 10 of 3 669 tweets
 and other real messages, and 200 to 330 of 3 000 long orders. So differences of that size mean nothing, and no seed was chosen by its score
@@ -894,22 +967,22 @@ message.
 - The function-word lists cover English and the main Latin-script languages, Arabic (standard and
   colloquial), Persian, Urdu, Hebrew and Yiddish. Other right-to-left languages (Pashto, Kurdish,
   Uyghur, Dhivehi, Syriac, N'Ko) fall back to word balance.
-- The real messages it is measured on are mostly public posts and questions to chatbots; private chats between people
-  are not public, and the nearest thing, public Discord servers, is where it is wrong most often. One person, the
-  implementor, labelled them. A set from native speakers who mix languages would give a better estimate. On the sealed
-  Discord messages, only 32, it read 25 right and the first letter alone 29.
+- The real messages it is measured on are public posts, questions to chatbots and public group chats; private chats between people
+  are not public. The group chats are where it is wrong most often (457 of 478 right). One person, the
+  implementor, labelled them. A set from native speakers who mix languages would give a better estimate.
 - Some messages have no right answer: the same sentence in both languages, or two names side by side. No
   method can be right about those, only steady.
 - Of the studied messages, still wrong: "صارلي ساعة waiting for the bus", "رقمي الجديد 0790000000 save
   it", "just landed, الحمد لله على كل شي" and "good game guys, يعطيكم العافية".
-- The chat counts for little in a message without a verb ("old photos الجامعة"): how often such a
-  message is in the chat's language is not known: the public collections hold single messages, not chats.
+- In a chat of the other language a message is read wrong a little more often than by itself, and its line turns
+  needlessly about twice as often while it is typed as in round 19 (822 to 406 in 16 830). How often people write so in private chats is not known;
+  in two public groups it was 1 and 6 of 100.
 - The reader learnt from Arabic, Hebrew, Persian and Urdu only; other right-to-left languages gain
   nothing from it. Its judge for real messages was a larger network, which is wrong at times too.
 - After a long pasted passage in the other language with an order typed after it, the line may still stand
   the other way ("What round 19 tried"); the direction button turns it.
 - Verb forms are known for common verbs of Arabic (standard and Levantine, Gulf and Egyptian
-  beginnings and endings), Hebrew and Persian; Urdu has a list of words only. A verb without an
+  beginnings and endings; since round 20 North African ones too, "نهدرو", "كيدير", "ماعرفتش"), Hebrew and Persian; Urdu has a list of words only. A verb without an
   ending or beginning of its own ("شغل") is taken for a noun.
 - A line that opens with words of one language and goes on in the other still turns once more than
   needed in about one message in ninety of other people's text, more often in a chat of the other

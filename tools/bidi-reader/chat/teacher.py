@@ -1,12 +1,13 @@
-"""The teacher: a large network (multilingual-e5-small, 12 layers of 384) that learns which way a
-message is written, then judges real messages for the small reader. It never leaves this directory's
-output: the app holds only the reader.
+"""The teacher: a large network that learns which way a message is written, then judges real messages
+for the small reader. It never leaves this directory's output: the app holds only the reader.
 
     python teacher.py TEXTS MODEL learn LESSON.tsv OUT.npz [START.npz]
     python teacher.py TEXTS MODEL judge TEACHER.npz ASK.tsv OUT.npy
 
-MODEL holds model.safetensors and tokenizer.json of huggingface.co/intfloat/multilingual-e5-small.
-Only its last seven layers and the new last step learn; so a lesson takes minutes on four cores.
+MODEL holds model.safetensors and tokenizer.json of huggingface.co/intfloat/multilingual-e5-small
+(12 layers of 384) or of multilingual-e5-base (12 layers of 768): the reader learns from the average
+of both. Only the last seven layers and the new last step learn; so a lesson takes 10 to 30 minutes on
+four cores.
 """
 
 import random
@@ -22,7 +23,7 @@ from texts import read
 from tokenizers import Tokenizer, Truncation
 
 T, MODEL, WHAT = sys.argv[1:4]
-WIDTH, HEADS, LAYERS, FROZEN, BATCH = 384, 12, 12, 5, 32
+HEADS, LAYERS, FROZEN, BATCH = 12, 12, 5, 32
 LENGTHS = [12, 16, 24, 32, 48, 64, 96]
 
 
@@ -36,7 +37,10 @@ def tokens(texts):
 def load():
     """The vectors of all word pieces, which stay as they are, and everything else."""
     w = {k.removeprefix("bert."): v for k, v in load_file(f"{MODEL}/model.safetensors").items()}
-    w = {k: v.astype(np.float32) for k, v in w.items() if v.dtype.kind == "f"}
+    w = {k.removeprefix("roberta."): v.astype(np.float32) for k, v in w.items() if v.dtype.kind == "f"}
+    width = w["embeddings.word_embeddings.weight"].shape[1]
+
+    places = w["embeddings.position_embeddings.weight"]
 
     def linear(name):
         return w[name + ".weight"].T, w[name + ".bias"]
@@ -59,12 +63,12 @@ def load():
 
     p = dict(
         emb=dict(
-            pos=w["embeddings.position_embeddings.weight"],
+            pos=places[len(places) % 512 :],  # XLM-R keeps the first two for itself
             typ=w["embeddings.token_type_embeddings.weight"][0],
             ln=scale("embeddings.LayerNorm"),
         ),
         layers=jax.tree.map(lambda *x: np.stack(x), *[layer(i) for i in range(LAYERS)]),
-        head=(np.random.default_rng(0).normal(0, 0.02, (WIDTH, 1)).astype(np.float32), np.zeros(1, np.float32)),
+        head=(np.random.default_rng(0).normal(0, 0.02, (width, 1)).astype(np.float32), np.zeros(1, np.float32)),
     )
     return w["embeddings.word_embeddings.weight"], p
 
@@ -81,7 +85,7 @@ def linear(x, w):
 def forward(p, e, mask, key=None, drop=0.1):
     """How strongly each message leans to right to left. `key`: for learning, which forgets a
     tenth at random."""
-    n, length, _ = e.shape
+    n, length, width = e.shape
     keys = jax.random.split(key, LAYERS + 1) if key is not None else jnp.zeros((LAYERS + 1, 2), jnp.uint32)
 
     def some(x, k):
@@ -95,11 +99,11 @@ def forward(p, e, mask, key=None, drop=0.1):
         k1, k2 = jax.random.split(k) if key is not None else (k, k)
 
         def heads(y):
-            return y.reshape(n, length, HEADS, WIDTH // HEADS).transpose(0, 2, 1, 3)
+            return y.reshape(n, length, HEADS, width // HEADS).transpose(0, 2, 1, 3)
 
         q, kk, v = heads(linear(x, w["q"])), heads(linear(x, w["k"])), heads(linear(x, w["v"]))
-        a = jax.nn.softmax(q @ kk.transpose(0, 1, 3, 2) / np.sqrt(WIDTH // HEADS) + hidden, -1) @ v
-        x = norm(x + some(linear(a.transpose(0, 2, 1, 3).reshape(n, length, WIDTH), w["o"]), k1), w["n1"])
+        a = jax.nn.softmax(q @ kk.transpose(0, 1, 3, 2) / np.sqrt(width // HEADS) + hidden, -1) @ v
+        x = norm(x + some(linear(a.transpose(0, 2, 1, 3).reshape(n, length, width), w["o"]), k1), w["n1"])
         return norm(x + some(linear(jax.nn.gelu(linear(x, w["a"]), approximate=False), w["b"]), k2), w["n2"]), None
 
     x, _ = jax.lax.scan(layer, x, (p["layers"], keys[1:]))
@@ -148,15 +152,15 @@ elif WHAT == "learn":
         batches += [some[i : i + BATCH] for i in range(0, len(some), BATCH)]
     rng.shuffle(batches)
     steps = len(batches)
-    rate = optax.warmup_cosine_decay_schedule(0, 6e-5, min(100, steps // 10), steps, 3e-6)
+    rate = optax.warmup_cosine_decay_schedule(
+        0, 6e-5 if table.shape[1] < 768 else 3e-5, min(100, steps // 10), steps, 3e-6
+    )
     optimiser = optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(rate, weight_decay=0.01))
     learns = dict(top=jax.tree.map(lambda a: a[FROZEN:], p["layers"]), head=p["head"])
     stays = dict(low=jax.tree.map(lambda a: a[:FROZEN], p["layers"]), emb=p["emb"])
 
     def join(learns, stays):
-        layers = jax.tree.map(
-            lambda a, b: jnp.concatenate([jax.lax.stop_gradient(a), b]), stays["low"], learns["top"]
-        )
+        layers = jax.tree.map(lambda a, b: jnp.concatenate([jax.lax.stop_gradient(a), b]), stays["low"], learns["top"])
         return dict(emb=stays["emb"], layers=layers, head=learns["head"])
 
     @jax.jit

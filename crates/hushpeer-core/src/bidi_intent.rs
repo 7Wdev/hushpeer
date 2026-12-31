@@ -417,6 +417,12 @@ const RTL_FUNCTION: &[&str] = &[
     "علشان", "يعني", "طيب", "ال", "الـ", "بالـ", "للـ", "والـ", "بـ", "لـ", "هل", "اذا", "لو",
     "ولا", "وانا", "وانت", "فيه", "فيها", "عليه", "عليك", "منه", "منك", "معك", "معي", "اي",
     "اليوم", "الحين", "هلق", "دلوقتي", "بكره", "بكرة",
+    "لكن", "ولكن", "بل", "الا", "لان", "عند", "عندما", "بين", "بدون", "ضد", "منذ", "تحت", "فوق", "حول", "هنا", "هناك", "كما", "مثل", "جدا",
+    "دائما", "دايما", "فيك", "فيكم", "فيهم", "فينا", "عليكم", "عليها", "عليهم", "علينا", "لنا", "لكم", "لهم", "منها", "منهم", "منكم", "بيك",
+    "بيه", "بيها", "ليك", "وهو", "وهي", "وهذا", "وان", "ولو", "وما", "ومن", "وفي", "وعلي", "ومع", "اما",
+    // ... of North Africa
+    "تاع", "تع", "نتاع", "ديال", "بزاف", "باش", "بصح", "كي", "كيما", "برك", "كاش", "هادا", "هادي", "هذي", "هاذا", "هاذي", "هاذ", "هادو", "هذو",
+    "درك", "دوك", "دابا", "ديما", "قاع", "والو", "بلي", "باه",
     // Persian
     "در", "به", "از", "که", "این", "آن", "را", "با", "است", "هست", "نیست", "من", "تو", "ما",
     "شما", "برای", "هم", "یک", "اما", "ولی", "چی", "چه", "کجا", "چرا", "می", "رو", "تا",
@@ -512,6 +518,10 @@ const LTR_CLAUSE: &[&str] = &[
     "doesnt", "didnt", "cant", "wont", "isnt", "arent", "wasnt", "werent", "havent", "hasnt", "couldnt", "wouldnt", "shouldnt",
     "ive", "youre", "theyre", "whats", "wheres", "heres", "theres", "whos", "hows", "thats", "idk", "dunno", "gotta", "gimme",
     "lemme", "imma", "tryna",
+    "veux", "veut", "peux", "peut", "faut", "fais", "fait", "vais", "vas", "avez", "êtes", "était", "sais", "sait", "pourquoi", "comment",
+    // Arabic in Latin letters.
+    "ana", "enta", "inta", "enti", "nta", "nti", "howa", "heya", "rani", "raki", "wach", "wesh", "chkon", "chkoun", "kifach", "3lach", "3andi", "3ndi",
+    "endi", "bghit", "msh", "mesh", "mch", "hada", "hadi", "shu", "shou", "ezay", "bdi", "kont",
     "je", "j'ai", "tu", "il", "elle", "nous", "vous", "suis", "est", "sont", "c'est", "ai", "avons", "va",
     "ich", "wir", "ist", "sind", "nicht", "es", "soy", "estoy", "está", "yo", "ben", "sen", "değil", "var", "yok",
 ];
@@ -526,6 +536,10 @@ const RTL_CLAUSE: &[&str] = &[
     "هذا", "هذه", "هاد", "هاي", "بس", "انه", "انو",
     "ماذا", "اين", "الذي", "التي", "يكون", "تكون", "بيكون", "يمكن", "ممكن", "يمكنك", "يمكنني", "تقدر", "اقدر", "بقدر", "كانو",
     "كانوا", "صارت", "صاير", "لسه", "لسا", "لدي", "لديك", "يوجد", "اعرف", "تعرف", "بعرف",
+    // North African: I am, you are, there is, how, why, who, how much, not, I know, I have to, wanting.
+    "راني", "راك", "راكي", "راه", "راهي", "راهو", "رانا", "راكم", "راهم", "كاين", "كاينه", "كاينين", "مكاش", "كيفاش", "علاش", "علاه", "وقتاش",
+    "شكون", "شحال", "ماشي", "علابالي", "معلاباليش", "خاصني", "غادي", "حاب", "حابه", "حابين", "نتا", "نتي", "نتوما", "هوما", "عندو", "عندكم",
+    "كيفاه", "لوكان", "مازال", "مزال", "مانيش", "لماذا", "يجب", "ليست", "لست", "اني", "انك", "انها", "انهم", "لانه", "لانها", "لانو",
     // Verbs, most of them as they open a request.
     "اريد", "احتاج", "محتاج", "محتاجه", "بحتاج", "حط", "حطي", "ضع", "قل", "قول", "قولي", "افتح", "افتحي", "سكر", "اغلق", "شغل",
     "شغلي", "طفي", "اطفي", "ارسل", "ارسلي", "ابعت", "ابعتلي", "ابعث", "اتصل", "اتصلي", "سوي", "اعمل", "شوف", "شوفي", "جيب", "جيبي",
@@ -1078,22 +1092,21 @@ impl Model {
 /// phrases, log word ratio, run balance, quotation frame, RTL opening, LTR opening, clause
 /// words, log phrase ratio, governed switches, RTL and LTR first word of a quiet message, prior of a quiet message.
 pub const MODEL: Model = Model {
-    bias: 0.316,
+    bias: 0.293,
     weights: [
-        0.334, 0.099, 0.022, 0.332, 0.603, -0.212, 0.040, -0.158, 0.165, 0.148, 0.247, 0.199, 0.343, 0.154,
-        0.143, -0.611, 0.827, -0.538, 0.412, 0.465, 0.299, 0.003, -0.174, 3.584,
+        0.269, 0.147, -0.000, 0.271, 0.518, -0.091, 0.050, -0.083, -0.127, 0.700, -0.009, 0.186, 0.238, 0.231,
+        -0.181, -0.477, 0.560, -0.254, 0.475, 0.476, 0.141, -0.003, -0.189, 4.320,
     ],
 };
 
 /// The same features weighed for a message that is still being written: learnt from the beginnings
 /// of messages (cut at and inside every word), each labelled with the direction of the whole. The
 /// conversation counts as in [`MODEL`]. Printed by the same trainer.
-#[allow(clippy::approx_constant)] // -2.718 was learnt; it has nothing to do with e.
 pub const WRITING: Model = Model {
-    bias: 0.666,
+    bias: 0.998,
     weights: [
-        -0.789, 0.306, 0.337, 0.262, 1.705, 0.035, 0.767, -0.412, 0.391, 0.148, -0.616, 1.712, 0.232, 1.114,
-        1.677, -2.718, 2.387, -1.476, 1.073, 1.225, 1.087, 0.003, -0.735, 7.200,
+        -0.866, 0.446, 0.159, 0.215, 1.697, 0.272, 0.849, -0.162, -0.265, 0.700, -0.997, 1.954, 0.093, 1.335,
+        0.413, -2.926, 2.034, -0.887, 1.428, 1.392, 0.852, -0.003, -0.904, 7.200,
     ],
 };
 
@@ -1216,7 +1229,7 @@ fn begins_opening_formula(letters: &str) -> bool {
 /// How sure the two readings must be of the other direction before a line being written turns
 /// around: that of the finished message ([`MODEL`]), which the trainer makes less sure of
 /// itself (`SURE`), and that of the unfinished one ([`WRITING`]).
-const TURN_CONFIDENCE: (f32, f32) = (0.66, 0.7);
+const TURN_CONFIDENCE: (f32, f32) = (0.62, 0.68);
 
 /// The direction to show a paragraph in while it is being written, given the direction it was
 /// shown in before this change (`shown`; `None` for a new paragraph).
@@ -1366,6 +1379,10 @@ pub fn message_intents(text: &str, prior: f32) -> Vec<ParagraphIntent> {
 
 /// [`message_intents`] with the given model.
 pub fn message_intents_with(model: &Model, text: &str, prior: f32) -> Vec<ParagraphIntent> {
+    if !text.contains('\n') {
+        // It is the whole message itself; its own direction says nothing more about it.
+        return vec![paragraph_intent_with(model, text, prior)];
+    }
     let whole = paragraph_intent_with(model, &text.replace('\n', " "), prior);
     let message_prior = message_prior(prior, whole.rtl);
     text.split('\n').map(|p| paragraph_intent_with(model, p, message_prior)).collect()
@@ -1441,8 +1458,8 @@ pub fn directions_after_edit(shown: &[bool], edited: usize, count: usize) -> Vec
         .collect()
 }
 
-/// The prior each paragraph of a message is resolved with: the conversation's, moved towards
-/// the direction of the message as a whole.
+/// The prior each paragraph of a message of several is resolved with: the conversation's, moved
+/// towards the direction of the message as a whole.
 pub fn message_prior(prior: f32, message_rtl: bool) -> f32 {
     (prior + if message_rtl { 0.6 } else { -0.6 }).clamp(-1.0, 1.0)
 }
@@ -2487,6 +2504,27 @@ mod tests {
             }
         }
         turns
+    }
+
+    #[test]
+    fn the_chat_decides_what_the_words_leave_open() {
+        let read = |text: &str| [0.9, -0.9].map(|chat| paragraph_intent(text, chat).rtl);
+        // Two names of things side by side: either side is fair, and most follow the chat.
+        let open = ["صور old pictures", "old photos الجامعة", "ملف new project", "new project ملف", "عربي English",
+            "Yasmin خليل", "good night تصبح على خير", "movie night فيلم", "اليوم local events", "happy birthday عيد ميلاد سعيد"];
+        assert!(open.iter().filter(|text| read(text) == [true, false]).count() >= 5);
+        // Whoever's sentence it plainly is, no chat turns it.
+        for (text, rtl) in [
+            ("I will send you the ملف tomorrow morning", false),
+            ("can you call محمد when you arrive", false),
+            ("بعتلك ال file على ال email امبارح", true),
+            ("انا رايح عال meeting هلق", true),
+        ] {
+            assert_eq!(read(text), [rtl; 2], "{text}");
+        }
+        // One line is the whole message: it is read once, not again with itself for company.
+        let text = "صور old pictures";
+        assert_eq!(message_intents(text, 0.0), vec![paragraph_intent(text, 0.0)]);
     }
 
     #[test]

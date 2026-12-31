@@ -339,9 +339,15 @@ const PRIORS: [usize; 2] = [9, 21];
 const READER: usize = 23;
 /// How much its score counts in a finished message and in one being written. Chosen on messages
 /// neither the reader nor the evidence had learnt from (`docs/ui/bidi-intent.md`, section 1,
-/// rounds 18 and 19): more in a finished one reads more of them right; more in one being written
+/// rounds 18 to 20): more in a finished one reads more of them right; more in one being written
 /// only turns the line more often.
-const READER_WEIGHTS: [f32; 2] = [1.4 * crate::bidi_intent::READER_SURE, 0.9 * crate::bidi_intent::READER_SURE];
+const READER_WEIGHTS: [f32; 2] = [2.0 * crate::bidi_intent::READER_SURE, 0.9 * crate::bidi_intent::READER_SURE];
+
+/// How much the conversation counts. It cannot be learnt here: the training messages stand alone.
+/// In two public group chats 94 and 99 of 100 messages of both languages were in the language of the
+/// chat, so it may decide where the words leave it open, and not where they are clear
+/// (`docs/ui/bidi-intent.md`, section 1, round 20).
+const CHAT_WEIGHT: f32 = 0.7;
 
 /// A training message: its evidence, its direction (1 for right to left) and its weight.
 type Sample = ([f32; FEATURES], f32, f64);
@@ -428,12 +434,12 @@ fn begun(text: &str, rtl: bool, _prior: f32, weight: f64) -> Vec<Sample> {
 #[test]
 #[ignore]
 fn train_intent_model() {
-    use crate::bidi_intent::{message_prior, paragraph_intent_by, settled_direction, strong_direction};
+    use crate::bidi_intent::{paragraph_intent_by, settled_direction, strong_direction};
     const HAND_WEIGHT: f64 = 40.0;
     const OTHERS: f64 = 14000.0;
     // The finished reading is made this much less sure of itself, which changes none of its
     // decisions, so that a person's corrections (`bidi_learn.rs`) still reach it.
-    const SURE: f32 = 0.32;
+    const SURE: f32 = 0.27;
     // Penalties on large weights. With a weaker one the finished reading is so sure of itself that
     // a person's corrections no longer reach it; with a stronger one they carry it too far.
     const FINISHED_L2: f64 = 0.0005;
@@ -502,6 +508,7 @@ fn train_intent_model() {
         m.bias *= SURE;
         m.weights[READER] = READER_WEIGHTS[0];
         m.weights.iter_mut().for_each(|w| *w *= SURE);
+        m.weights[PRIORS[0]] = CHAT_WEIGHT;
         let mut w = without(&writing, tenth, WRITING_L2);
         // The conversation counts for as much as in a finished message.
         PRIORS.iter().for_each(|&i| w.weights[i] = m.weights[i]);
@@ -530,7 +537,6 @@ fn train_intent_model() {
                 let mut turned = 0usize;
                 for (i, c) in text.char_indices() {
                     let state = &text[..i + c.len_utf8()];
-                    let prior = message_prior(prior, paragraph_intent_by(&m, &w, state, prior).rtl);
                     let now = settled_direction(shown, &paragraph_intent_by(&m, &w, state, prior));
                     turned += usize::from(shown.is_some_and(|s| s != now));
                     shown = Some(now);
@@ -610,7 +616,7 @@ fn score_texts_of_others() {
 }
 
 fn score_others(model: &Model, writing: &Model, path: &str) {
-    use crate::bidi_intent::{message_prior, paragraph_intent_by, settled_direction};
+    use crate::bidi_intent::{paragraph_intent_by, settled_direction};
     let texts = std::fs::read_to_string(path).unwrap();
     let show = std::env::var("HUSHPEER_MISSES").is_ok();
     // All, counting words, then read in no chat, in one of its language and in one of the other,
@@ -629,8 +635,7 @@ fn score_others(model: &Model, writing: &Model, path: &str) {
         let mut shown = None;
         for end in text.char_indices().filter(|(_, c)| *c == ' ').map(|(i, _)| i).chain([text.len()]) {
             let state = &text[..end];
-            let prior = message_prior(0.0, intent(state, 0.0).rtl);
-            shown = Some(settled_direction(shown, &intent(state, prior)));
+            shown = Some(settled_direction(shown, &intent(state, 0.0)));
         }
         let right = [true, word_ratio_baseline(text) == rtl, read(0.0), read(own), read(-own), shown == Some(rtl)];
         let counts = sets.entry(set).or_default();
