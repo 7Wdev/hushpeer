@@ -201,6 +201,12 @@ pub enum Command {
     ShowPhrase { auth: Secret },
     CreateInvite { reusable: bool },
     RevokeInvite { id: i64 },
+    /// M6 §7.4: the app shows this link on the screen (`on`), or no longer. Without internet somebody
+    /// nearby can come by a link for many people only while it is shown, and for 10 minutes after:
+    /// at any other time nobody who has the link can see by it that this device is near. A link just
+    /// made counts as shown for those 10 minutes; after a start of the node none does. Answered by an
+    /// event only if it fails.
+    ShowInvite { id: i64, on: bool },
     OpenInvite { link: String },
     AnswerRequest { id: RequestId, accept: bool },
     Block { conv: ConvId },

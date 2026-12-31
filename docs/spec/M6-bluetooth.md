@@ -313,7 +313,11 @@ Anybody can: a changed app, or a small device in a doorway.
 - **The list is there already:** `own_and_anchor_tags` works out which tags get the mark *held* (old sets, open invites, joins), and the same ones stay out here.
 - **Three that M5c brings,** by name: the tag of its own that each newcomer writes to until the user has answered; the tags of the keys in a link (`KEY_TAGS`) and of introduced people; the tag under which a blocked device waits for its unblock. The first matters most: whoever has a public link gets one with every new account.
 - *Price:* without internet, somebody with an old link reaches its owner only while it's open on the screen.
-- It's a small piece of its own after train 5, for the LAN as well.
+- **Built for the LAN** (2026-12-31, `claude/m5a-near-tags`): `Input::NearLink` and `Input::SetNearTags` in `hp-route`, `refresh_extra_tags` in `hp-node`. Radio links say `NearLink` as well, and nothing more is needed.
+  - *"The app is showing" is a command,* `ShowInvite { id, on }`. A link just made counts as shown for 10 minutes. It isn't stored.
+  - *The one who joins:* the join's tags are in for 10 minutes after the link was opened, and with a link for one person until the end.
+  - *Not in the filter isn't enough for a link.* Its owner gave the pieces of its bundle to whoever asked by the LAN bundle tag, and listed them. So while it isn't shown, its own pieces go to no neighbour and aren't listed. If a neighbour offers one, the device has it as any carrier from then on.
+  - *What's left (provisional, for orch):* a real request that a neighbour hands over by a carrier's case is taken and acknowledged. So whoever has the link can try one device with one real request, which the owner's app then shows. M4 §6.2 (a relay's private tags) carries such a one to the anchor first; here that would cost the request wherever there's no internet.
 
 A stranger can't tell whether two devices know each other: the exchange and the pair frames are the same on every link.
 

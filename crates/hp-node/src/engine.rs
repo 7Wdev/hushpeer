@@ -47,6 +47,8 @@ mod blocked;
 mod relay_room;
 
 #[cfg(test)]
+mod near_tests;
+#[cfg(test)]
 mod claims;
 mod exchange;
 mod linking;
@@ -565,6 +567,11 @@ struct Live {
     seek_known: (u64, BTreeSet<[u8; 8]>, BTreeSet<[u8; 8]>),
     /// M4 §6.2: links to this device's anchors (private tags are shown on them only).
     anchor_links: Vec<u64>,
+    /// M6 §7.4: the own links that the app shows (`None`) or has shown, until when they count as shown.
+    /// Not stored: after a start nothing is on the screen.
+    shown_until: BTreeMap<i64, Option<u64>>,
+    /// When the next of these, or of the links just opened, is over: then `refresh_extra_tags` is due.
+    near_change: Option<u64>,
     /// M4 §6.2 tap: the link each received bundle came on (or the anchor it was handed to, for a
     /// cloaked one), until it reaches the session; and the count of own bundles that reached the
     /// session from a non-anchor link without passing an anchor, while there were anchors.
@@ -1552,6 +1559,8 @@ impl Engine {
             net_tags: Default::default(),
             seek_known: Default::default(),
             anchor_links: Vec::new(),
+            shown_until: BTreeMap::new(),
+            near_change: None,
             recv_link: BTreeMap::new(),
             own_off_anchor: 0,
             extra_epoch: u64::MAX,
@@ -2130,7 +2139,14 @@ impl Engine {
     /// listening period (`AKS_OLD_LISTEN`), for contacts that have not yet switched.
     /// M5a §5.2: and the held own mailbox keys, apart from them: only to recognise what a mailbox
     /// hands over under them, never advertised.
+    ///
+    /// M6 §7.4: of these tags, all but a few are in no filter that goes to somebody nearby
+    /// (`hidden`): somebody who isn't a contact knows them, and would see by them that this device is
+    /// near. The few are a link's for one person, and any other link's while the app shows it, and
+    /// `NEAR_AFTER_MS` after; for the one who joins, that time after the link was opened.
     fn refresh_extra_tags(&mut self) {
+        // before the tags themselves: no link gets a filter with a tag that isn't for it
+        self.set_private_tags();
         let Some(live) = self.live.as_mut() else { return };
         let mut tags = Vec::new();
         let now_ms = self.plat.clock.now_ms();
@@ -2144,35 +2160,60 @@ impl Engine {
         live.covers = live.load_covers(now_ms);
         live.own_mbox_tags = live.load_own_mbox_tags(now_ms);
         tags.extend(live.old_own_tags(now_ms));
+        // a set is replaced because somebody is out who knows it (a block, a removal, a revocation)
+        let (mut hidden, mut quiet) = (tags.clone(), Vec::new());
+        live.shown_until.retain(|_, u| u.is_none_or(|u| now_ms < u && u <= now_ms + NEAR_AFTER_MS));
+        let mut change = live.shown_until.values().flatten().min().copied();
         if let Ok(held) = account::held_mailbox_keys(&live.store, live.extra_epoch) {
             let keys = held.recognise.iter().map(|k| SecretBytes::from_array(*k.expose_secret())).collect();
             let outs = live.router.step(RIn::SetHeldMailboxKeys(keys), now_ms, &mut *self.plat.rng);
             live.handle_router(outs, now_ms, &mut *self.plat.rng);
         }
-        tags.extend(live.invites().iter().map(|i| i.1));
+        let invites = live.invites();
+        tags.extend(invites.iter().map(|i| i.1));
+        for (tag, lan) in reusable_tags(&live.store, invites.iter().filter(|i| !live.shown_until.contains_key(&i.0))) {
+            hidden.push(tag);
+            quiet.push(tag);
+            quiet.extend(lan);
+        }
         let Some(joins) = listened_joins(live.store.conn(), now_ms) else { return };
         let mut shared = Vec::new();
-        for (ls, rt, state) in joins {
-            if let Ok(t) = <[u8; 8]>::try_from(rt.as_slice()) {
+        for (ls, rt, state, began) in joins {
+            let link = open_link(&live.store, &ls);
+            let until = began.saturating_add(NEAR_AFTER_MS);
+            let just_opened = began <= now_ms && now_ms < until;
+            let near = just_opened || link.as_ref().is_some_and(|l| l.kind == InviteKind::SingleUse);
+            if just_opened {
+                change = Some(change.map_or(until, |c| c.min(until)));
+            }
+            let mut add = |t: [u8; 8]| {
                 tags.push(t);
+                if !near {
+                    hidden.push(t);
+                }
+            };
+            if let Ok(t) = <[u8; 8]>::try_from(rt.as_slice()) {
+                add(t);
             }
             // a done join keeps only its reply tag (see `listened_joins`)
             if state >= 4 {
                 continue;
             }
-            if let Some(link) = open_link(&live.store, &ls) {
+            if let Some(link) = link {
                 let lt = account::lan_bundle_tag(&SecretBytes::from_array(*link.seed.expose_secret()));
-                tags.push(lt);
+                add(lt);
                 shared.push(lt);
             }
         }
+        live.near_change = change;
         let now = self.plat.clock.now_ms();
+        let outs = live.router.step(RIn::SetNearTags { hidden, quiet }, now, &mut *self.plat.rng);
+        live.handle_router(outs, now, &mut *self.plat.rng);
         let outs = live.router.step(RIn::SetExtraTags(tags), now, &mut *self.plat.rng);
         live.handle_router(outs, now, &mut *self.plat.rng);
         // (g) invite bundles are for every opener: a consumed one is carried on for the others
         let outs = live.router.step(RIn::SetSharedTags(shared), now, &mut *self.plat.rng);
         live.handle_router(outs, now, &mut *self.plat.rng);
-        self.set_private_tags();
         // M4: open invites and joins changed, so do their invite knocks
         self.net_sync();
     }
@@ -2433,6 +2474,11 @@ impl Engine {
                     live.link_node.insert(id, peer);
                 }
                 live.rebuild_unseen(now);
+                // M6 §7.4: before its first filter
+                if kind == hp_link::LinkKind::Lan {
+                    let outs = live.router.step(RIn::NearLink(id), now, &mut *self.plat.rng);
+                    live.handle_router(outs, now, &mut *self.plat.rng);
+                }
                 let outs = live.router.step(RIn::LinkUp { link: id, frame: FrameSize::M, link_secret, uplink: false, metered }, now, &mut *self.plat.rng);
                 live.handle_router(outs, now, &mut *self.plat.rng);
                 // M4 §6.1: an anchor gives its holds for a client on that client's link only; the
@@ -2684,7 +2730,7 @@ impl Engine {
         }
         if rotated {
             self.after_key_rotation();
-        } else if new_epoch || flood_changed || contacts_dropped {
+        } else if new_epoch || flood_changed || contacts_dropped || self.live.as_ref().is_some_and(|l| l.near_change.is_some_and(|t| now >= t)) {
             self.refresh_extra_tags();
         }
         let Some(live) = self.live.as_mut() else { return };
@@ -2938,6 +2984,8 @@ impl Engine {
                                 live.out.push(r);
                             }
                         }
+                        // it was made to be shown
+                        live.shown_until.insert(iid, Some(now + NEAR_AFTER_MS));
                         let text = link.to_link().unwrap_or_default();
                         let _ = self.ev.send(Event::InviteCreated { id: iid, link: text });
                         // M5a §6.1: a reusable invite is in the backup, a single-use one never
@@ -2954,6 +3002,20 @@ impl Engine {
                     err(&self.ev, Some(id), ErrorKind::NotFound, &format!("{e:?}"));
                 }
                 live.poster.look();
+                self.refresh_extra_tags();
+            }
+            Command::ShowInvite { id: iid, on } => {
+                if !live.invites().iter().any(|i| i.0 == iid) {
+                    return err(&self.ev, Some(id), ErrorKind::NotFound, "no such open invite");
+                }
+                // `on: false` for one that wasn't shown opens nothing
+                if on {
+                    live.shown_until.insert(iid, None);
+                } else if let Some(u) = live.shown_until.get_mut(&iid)
+                    && u.is_none()
+                {
+                    *u = Some(now + NEAR_AFTER_MS);
+                }
                 self.refresh_extra_tags();
             }
             Command::OpenInvite { link } => {
@@ -4593,16 +4655,19 @@ fn invite_cache(store: &Store, invites: &[account::OpenInvite]) -> Vec<([u8; 8],
 /// bundle fragments travel on (M3 V8; an expired link has none). A reusable invite's bundle never
 /// leaves the inviter except to its anchors (acceptance item 4; orch, 2026-12-09).
 fn private_invite_tags(store: &Store, invites: &[account::OpenInvite]) -> Vec<[u8; 8]> {
-    let mut v: Vec<[u8; 8]> = Vec::new();
-    for &(id, t, lan, _) in invites {
-        let kind: i64 = store.conn().query_row("SELECT kind FROM invite WHERE invite_id = ?1", [id], |r| r.get(0)).unwrap_or(1);
-        if kind == 2 {
-            v.push(t);
-            v.extend(lan);
-        }
-    }
-    v
+    reusable_tags(store, invites).into_iter().flat_map(|(t, lan)| std::iter::once(t).chain(lan)).collect()
 }
+
+/// The tag and the LAN tag of each of `invites` that is for many people. One whose kind can't be read
+/// counts as such: it is shown to fewer.
+fn reusable_tags<'a>(store: &Store, invites: impl IntoIterator<Item = &'a account::OpenInvite>) -> Vec<([u8; 8], Option<[u8; 8]>)> {
+    let kind = |id: i64| store.conn().query_row("SELECT kind FROM invite WHERE invite_id = ?1", [id], |r| r.get::<_, i64>(0)).unwrap_or(2);
+    invites.into_iter().filter(|i| kind(i.0) == 2).map(|&(_, t, lan, _)| (t, lan)).collect()
+}
+
+/// How long a link's tags stay in the filters for neighbours after the app stopped showing it, or
+/// after it was opened (M6 §7.4).
+pub(crate) const NEAR_AFTER_MS: u64 = 10 * 60_000;
 
 /// How long a done join keeps listening on its reply tag at most, from the join's start: the
 /// inviter's `contact_route` to this device's reply tag lasts 7 days.
@@ -4615,8 +4680,8 @@ fn reply_key(store: &Store, reply_tag: &[u8]) -> Option<SecretBytes<32>> {
     store.sealer().open_array::<32>("joining", "reply_key_sealed", &acc, &sealed).ok()
 }
 
-/// A `joining` row as `listened_joins` returns it: `(link_sealed, reply_tag, state)`.
-type JoinRow = (Vec<u8>, Vec<u8>, i64);
+/// A `joining` row as `listened_joins` returns it: `(link_sealed, reply_tag, state, when it began)`.
+type JoinRow = (Vec<u8>, Vec<u8>, i64, u64);
 
 /// The joins whose tags this device listens for, as `JoinRow`s: every join
 /// under way (state < 4), and a done one (state 4) whose inviter's manifest or prekey has not
@@ -4630,12 +4695,12 @@ fn listened_joins(conn: &hp_store::sql::Connection, now_ms: u64) -> Option<Vec<J
     let since = now_ms.saturating_sub(REPLY_TAG_AFTER_JOIN_MS) as i64;
     let mut st = conn
         .prepare(
-            "SELECT link_sealed, reply_tag, state FROM joining j WHERE state < 4 OR (state = 4 AND created_ms >= ?1 AND (\
+            "SELECT link_sealed, reply_tag, state, created_ms FROM joining j WHERE state < 4 OR (state = 4 AND created_ms >= ?1 AND (\
              NOT EXISTS (SELECT 1 FROM manifest m WHERE m.account_id = j.inviter_account) OR \
              NOT EXISTS (SELECT 1 FROM prekey p WHERE p.account_id = j.inviter_account)))",
         )
         .ok()?;
-    Some(st.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default())
+    Some(st.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?.max(0) as u64))).map(|it| it.flatten().collect()).unwrap_or_default())
 }
 
 fn open_link(store: &Store, sealed: &[u8]) -> Option<Invite> {
@@ -8375,7 +8440,7 @@ impl Live {
                 c.add(tag, CoverKind::Invite, invite);
             }
         }
-        for (ls, reply, state) in listened_joins(self.store.conn(), now).unwrap_or_default() {
+        for (ls, reply, state, _) in listened_joins(self.store.conn(), now).unwrap_or_default() {
             if let Some(key) = reply_key(&self.store, &reply) {
                 c.add(hp_crypto::reply_tag(&key), CoverKind::Reply, CoverKey::undated(CoverKind::Reply, &key));
             }
@@ -10067,7 +10132,7 @@ mod join_tag_tests {
             c.execute("INSERT INTO prekey (account_id, device_id, spk_id, created_s, record) VALUES (?1, ?2, 1, 0, x'00')", params![&[acc; 32][..], &[acc; 16][..]]).unwrap();
         };
         let tags = || -> Vec<u8> {
-            let mut v: Vec<u8> = listened_joins(c, now).unwrap().into_iter().map(|(_, rt, _)| rt[0]).collect();
+            let mut v: Vec<u8> = listened_joins(c, now).unwrap().into_iter().map(|(_, rt, ..)| rt[0]).collect();
             v.sort_unstable();
             v
         };
@@ -15917,6 +15982,7 @@ mod duty_tests {
             | Command::ShowPhrase { .. }
             | Command::CreateInvite { .. }
             | Command::RevokeInvite { .. }
+            | Command::ShowInvite { .. }
             | Command::OpenInvite { .. }
             | Command::AnswerRequest { .. }
             | Command::Unblock { .. }
