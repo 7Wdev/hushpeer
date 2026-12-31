@@ -707,19 +707,69 @@ def k_newcomer_of_void_add():
         lC = op("C", "C1", "Leave", [dC])
         pC = op("O", "O1", "SetRole", [dC], member="C", role="admin", keys=lst("C1", "C2"))
         got = {}
-        for name, kc in (("V11", K.V11), ("V12", K.V12), ("V12 on", K.V12_ON), ("V12 v", K.V12_V)):
+        for name, kc in (("V11", K.V11), ("V12", K.V12), ("V12 on", K.V12_ON), ("V12 v", K.V12_V), ("V13", K.V13)):
             st, g = run(ops + [aB, dB, pB, lB, aC, dC, lC, pC], kcfg=kc, quiet=True)
             assert len(st) == 1
             got[name] = "C" in st[0][0].roles
         print(f"    B added by {adder}: C in: {got}")
-        assert got["V12"] and not got["V12 v"]
+        assert got["V12"] and not got["V12 v"] and not got["V13"]
+
+
+def _v_circle():
+    """Orch's circle against (v): Q and R are members whose first Devices list Q1 and R1 only.
+    O promotes Q listing Q1 (P0a) and beside it R listing R1 (P0b). Q2, which nobody has listed,
+    leaves having seen P0a (L1); R2 the same with P0b (L2). Q1, having seen P0a and L1 but not P0b,
+    promotes R listing R2 (P1); R1, having seen P0b and L2 but not P0a, promotes Q listing Q2 (P2).
+    L1 is beside P2, L2 beside P1."""
+    c = op("O", "O1", "Create", name="g")
+    d0 = op("O", "O1", "Devices", [c], keys=lst("O1", "O2"), revoke=None, join=None)
+    aq = op("O", "O1", "Add", [d0], member="Q", join="j:Q")
+    dq = op("Q", "Q1", "Devices", [aq], keys=lst("Q1"), revoke=None, join="j:Q")
+    ar = op("O", "O1", "Add", [dq], member="R", join="j:R")
+    dr = op("R", "R1", "Devices", [ar], keys=lst("R1"), revoke=None, join="j:R")
+    p0a = op("O", "O1", "SetRole", [dr], member="Q", role="admin", keys=lst("Q1"))
+    p0b = op("O", "O2", "SetRole", [dr], member="R", role="admin", keys=lst("R1"))
+    l1 = op("Q", "Q2", "Leave", [p0a])
+    l2 = op("R", "R2", "Leave", [p0b])
+    p1 = op("Q", "Q1", "SetRole", [p0a, l1], member="R", role="admin", keys=lst("R2"))
+    p2 = op("R", "R1", "SetRole", [p0b, l2], member="Q", role="admin", keys=lst("Q2"))
+    return [c, d0, aq, dq, ar, dr, p0a, p0b, l1, l2, p1, p2]
+
+
+def _v_admin_throws_out():
+    """Orch's: O has promoted X with the true list (P0). Q is an admin. Q writes a promotion P of
+    X dated back to before P0, listing a key of Q's own for X1; then a Leave as X1 with that key
+    (L), which has seen P0 and is beside P."""
+    ops, last = base(members=("Q", "B", "X"), admins=("Q",))
+    p0 = op("O", "O1", "SetRole", [last], member="X", role="admin", keys=lst("X1", "X2"))
+    p = op("Q", "Q1", "SetRole", [last], member="X", role="admin", keys=(("X1", "k:Q1"),))     # beside P0
+    lv = op("X", "X1", "Leave", [p0], key="k:Q1")
+    return ops + [p0, p, lv]
+
+
+@case
+def k_v_breaks():
+    """Orch's two cases against (v): the circle gives two states under V12_V, one under V13; the
+    admin who throws out an admin: X out under V12_V, in under V13 (and under V12_ON)."""
+    res = {}
+    for name, kc in (("V12_ON", K.V12_ON), ("V12_V", K.V12_V), ("V13", K.V13)):
+        st, g = run(_v_circle(), kcfg=kc, quiet=True)
+        g2 = K.KeyGroup(_v_circle(), TEXT, [o.h for o in _v_circle()], kcfg=kc)
+        sol, ok = g2.walk()
+        st2, _ = run(_v_admin_throws_out(), kcfg=kc, quiet=True)
+        res[name] = (len(st), [("X" in S.roles) for S, _ in st2])
+        print(f"    {name}: circle {len(st)} state(s) {' | '.join(describe(S) for S, _ in st)}; walk "
+              f"{'agrees' if ok else 'contradicts itself'}.  Admin throws out an admin: "
+              f"{' | '.join(describe(S) for S, _ in st2)}")
+    assert res["V13"] == (1, [True]) and res["V12_ON"][1] == [True]
+    assert res["V12_V"] == (2, [False]), "orch's two breaks of (v)"
 
 
 def main():
     global KC
     args = sys.argv[1:]
-    if args and args[0] in ("--v9", "--v10", "--v11", "--v12", "--v12on", "--v12v"):
-        KC = {"--v9": K.V9, "--v10": K.V10, "--v11": K.V11, "--v12": K.V12, "--v12on": K.V12_ON, "--v12v": K.V12_V}[args[0]]
+    if args and args[0] in ("--v9", "--v10", "--v11", "--v12", "--v12on", "--v12v", "--v13"):
+        KC = {"--v9": K.V9, "--v10": K.V10, "--v11": K.V11, "--v12": K.V12, "--v12on": K.V12_ON, "--v12v": K.V12_V, "--v13": K.V13}[args[0]]
         args = args[1:]
     names = args or list(CASES)
     fails = 0

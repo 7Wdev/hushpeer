@@ -29,10 +29,10 @@ from draft2_cases import describe
 from model import Log, mk
 
 READ = {"none": K.V10, "narrow": replace(K.V10, l3="narrow"), "wide": replace(K.V10, l3="wide"),
-        "V11": K.V11, "V12": K.V12, "V12on": K.V12_ON, "V12v": K.V12_V}
+        "V11": K.V11, "V12": K.V12, "V12on": K.V12_ON, "V12v": K.V12_V, "V13": K.V13}
 if "--v12" in sys.argv:                       # V11 against V12, off and on, only
     sys.argv.remove("--v12")
-    READ = {k: READ[k] for k in ("V11", "V12", "V12on", "V12v")}
+    READ = {k: READ[k] for k in ("V11", "V12on", "V12v", "V13")}
 NEW = ["B", "C", "D", "E", "F"]
 MOTIF = 0.4
 
@@ -155,7 +155,7 @@ def main():
             if len(states) != 1:
                 bump(f"{name}: {len(states)} states")
                 show(f"{name}: {len(states)} states", ops, " | ".join(describe(S) for S, _ in states))
-        for a, b in (("none", "narrow"), ("narrow", "wide"), ("none", "wide"), ("V11", "V12"), ("V12", "V12on"), ("V12on", "V12v"), ("V11", "V12v")):
+        for a, b in (("none", "narrow"), ("narrow", "wide"), ("none", "wide"), ("V11", "V12"), ("V12", "V12on"), ("V12on", "V12v"), ("V11", "V12v"), ("V12on", "V13"), ("V12v", "V13")):
             if a not in got or b not in got:
                 continue
             if len(got[a]) == 1 and len(got[b]) == 1 and got[a][0][0].key() != got[b][0][0].key():

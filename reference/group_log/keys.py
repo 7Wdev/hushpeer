@@ -73,7 +73,8 @@ class KeyReadings:
     against_effect: bool = False
     # V12 (orch, 2026-12-31): (i) 5(b): a Leave counts against an operation if its key follows from
     # the list that counts for the operation, by what the Leave has seen, and no Devices that counts
-    # by that list revokes its device; its own effect isn't asked ("v12"), or as before ("v11").
+    # by that list, revokes its device and hasn't seen the Leave (as 5(a)); its own effect isn't
+    # asked ("v12"), or as before ("v11").
     leave_against: str = "v11"
     # (ii) a key told in a session counts inside `follow`, too: what such a device lists or revokes
     # follows (rule 3, "in every row").
@@ -88,6 +89,8 @@ class KeyReadings:
     # its author beside it that gives a list (6(c)'s), by what the Leave has seen. Else a newcomer
     # whose Add is void by 5(b) can't leave, and a promotion beside its Leave keeps it in.
     leave_beside_list: bool = False
+    # (v') orch's form: only for a standing SetRole of level 1 (an owner's)
+    leave_beside_level1: bool = False
 
 
 KTEXT = KeyReadings()
@@ -97,6 +100,7 @@ V11 = replace(V10, l3="narrow", leave_revoked="beside", against_effect=True)
 V12 = replace(V11, against_effect=False, leave_against="v12", follow_sessions=True, join_first_seen_add=True)
 V12_ON = replace(V12, c6_demote=True)
 V12_V = replace(V12_ON, leave_beside_list=True)       # with my (v), on top of (iv) on
+V13 = replace(V12_V, leave_beside_level1=True)        # orch's (v'): (v) for an owner's SetRole only
 
 
 class VDict(dict):
@@ -399,8 +403,9 @@ class KeyGroup(D2.Group):
             return True
         if o.kind == "Leave" and self.kcfg.leave_beside_list:
             for p in L.order:
-                if self._gives_list(L.ops[p], o.author) and self.beside(p, h) and self.stands(p) \
-                        and self._leave_kept(h, p) and not self._revoked_by_list(keys_of(L.ops[p]), h):
+                if self._gives_list(L.ops[p], o.author) and self.beside(p, h) \
+                        and (not self.kcfg.leave_beside_level1 or L.ops[p].author == self.owners[self.reign[p]]) \
+                        and self.stands(p) and self._leave_kept(h, p) and not self._revoked_by_list(keys_of(L.ops[p]), h):
                     return True
         return False
 

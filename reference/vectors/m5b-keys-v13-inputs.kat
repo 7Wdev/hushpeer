@@ -1,0 +1,2930 @@
+# Vectors for the key rule (M5b-layouts s.4.3 with spec s.6.3, orch's V13 of 2026-12-31), so that the
+# other side's group log can be checked: every history that keys_cases.py runs, and small random
+# histories of keys_v13.py (members add, O and admins promote, Leaves beside promotions).
+#
+#     python keys_kat.py [inputs_path [answers_path]]
+#         defaults: ../vectors/m5b-keys-v13-inputs.kat and ../transcripts/m5b-keys/m5b-keys-v13.kat
+#
+# V13 = the tenth draft's s.4.3 with orch's sentences (V9, V10), the circle's narrow cure and a revoked
+# device's Leave (V11), then (i) to (iv) of 2026-12-31 with (iv) on, and (v'): a Leave's key counts
+# also by the list of a standing SetRole of level 1 of its author beside it, by what the Leave has
+# seen, unless a Devices that counts by that list revokes its device and hasn't seen the Leave.
+# draft2.py's s.6.3 (the eighth draft with the pruning from the last reign back) under it.
+#
+# Format, one case after another, a blank line between:
+#     case <name>
+#     op <name> <author> <device> <kind> after=<names|-> key=<key> [<field>=<value> ...]
+#         in the order in which they came to the app; a device's true key is "k:<device>";
+#         keys=<device>:<key>,... (a list; "-" empty); transfer=<op name>; join=<join key or ->;
+#         revoke=<device or ->
+#     session <account> <device> <key>              what that device said of itself (rule 3)
+#     manifest <account> <device> ...                (only where not the default: <account>1 to 3)
+#     ask                                            (inputs file)
+#     state owner=<a> <account>:<o|a|m> ... [muted=...] [policy=...]   (answers file, and:)
+#     keys <account> <device>:<key>,...              keys that count for an operation written now,
+#                                                    without revoked devices, for each account in
+#     stands <op names>                              the operations that stand
+#     no_effect <op names>                           Devices, Leave, TransferOwner, Accept without effect
+#                                                    (rule 4: the key; an Accept that starts no reign)
+#     void <op name>=<reason> ...                    5(a) to 5(f), or "no right" (rule 4, keys too)
+
+case k_honest.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 A A2 Remove after=op12 key=k:A2 member=B
+op op14 O O2 TransferOwner after=op13 key=k:O2 keys=D1:k:D1,D2:k:D2 to=D
+op op15 D D2 Accept after=op14 key=k:D2 transfer=op14
+op op16 D D1 Mute after=op15 key=k:D1 member=X
+ask
+
+case k_copy_old_hash.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 O O1 Remove after=op12 key=k:M1 member=M
+ask
+
+case k_copy_old_hash.2
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 O O1 Remove after=op12 key=k:M1 member=M
+op op14 O O1 Remove after=op12 key=k:O1 member=M
+ask
+
+case k_copy_create.1
+op op0 O O1 Create after=- key=k:M1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 O O1 Remove after=op12 key=k:M1 member=A
+ask
+
+case k_copy_create.2
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 O O1 Remove after=op12 key=k:M1 member=A
+ask
+
+case k_old_owner_dated_back.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 O O1 TransferOwner after=op12 key=k:O1 keys=D1:k:D1,D2:k:D2 to=D
+op op14 D D1 Accept after=op13 key=k:D1 transfer=op13
+op op15 D D1 Remove after=op14 key=k:D1 member=O
+op op16 O O2 TransferOwner after=op12 key=k:O2 keys=D1:k:O2 to=D
+op op17 D D1 Accept after=op16 key=k:O2 transfer=op16
+op op18 D D1 Remove after=op15,op17 key=k:O2 member=A
+ask
+
+case k_old_owner_dated_back.2
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 O O2 TransferOwner after=op12 key=k:O2 keys=D1:k:O2 to=D
+op op14 D D1 Accept after=op13 key=k:O2 transfer=op13
+op op15 O O1 TransferOwner after=op12 key=k:O1 keys=D1:k:D1,D2:k:D2 to=D
+op op16 D D1 Accept after=op15 key=k:D1 transfer=op15
+op op17 D D1 Remove after=op16 key=k:D1 member=O
+op op18 D D1 Remove after=op14,op17 key=k:O2 member=A
+ask
+
+case k_old_owner_dated_back.3
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 O O2 TransferOwner after=op12 key=k:O2 keys=D1:k:O2 to=D
+op op14 D D1 Accept after=op13 key=k:O2 transfer=op13
+op op15 O O1 TransferOwner after=op12 key=k:O1 keys=D1:k:D1,D2:k:D2 to=D
+op op16 D D1 Accept after=op15 key=k:D1 transfer=op15
+op op17 D D1 Remove after=op16 key=k:D1 member=O
+op op18 D D1 Remove after=op14,op17 key=k:O2 member=A
+session D D1 k:D1
+session D D2 k:D2
+ask
+
+case k_old_owner_dated_back.4
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 O O2 TransferOwner after=op12 key=k:O2 keys=D9:k:O2 to=D
+op op14 D D9 Accept after=op13 key=k:O2 transfer=op13
+op op15 O O1 TransferOwner after=op12 key=k:O1 keys=D1:k:D1,D2:k:D2 to=D
+op op16 D D1 Accept after=op15 key=k:D1 transfer=op15
+op op17 D D1 Remove after=op16 key=k:D1 member=O
+op op18 D D9 Remove after=op14,op17 key=k:O2 member=A
+session D D1 k:D1
+session D D2 k:D2
+ask
+
+case k_adder_revokes_admin.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:M member=M
+op op3 M M1 Devices after=op2 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:A member=A
+op op5 A A1 Devices after=op4 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op6 O O1 SetRole after=op5 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op7 O O1 Add after=op6 key=k:O1 join=j:B member=B
+op op8 A A2 Remove after=op7 key=k:A2 member=B
+op op9 A A1 Devices after=op4 key=k:M1 join=j:A keys=A1:k:M1 revoke=A2
+ask
+
+case k_lying_adder_member.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:B member=B
+op op6 B B1 Devices after=op5 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op7 M M1 Add after=op6 key=k:M1 join=j:X member=X
+op op8 X X1 Devices after=op7 key=k:M1 join=j:X keys=X1:k:M1 revoke=-
+op op9 X X1 Devices after=op7 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 X X1 Add after=op8,op9 key=k:M1 join=j:Y member=Y
+ask
+
+case k_lying_adder_member.2
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:B member=B
+op op6 B B1 Devices after=op5 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op7 M M1 Add after=op6 key=k:M1 join=j:X member=X
+op op8 X X1 Devices after=op7 key=k:M1 join=j:X keys=X1:k:M1 revoke=-
+op op9 X X1 Devices after=op7 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 X X1 Add after=op8,op9 key=k:M1 join=j:Y member=Y
+session X X1 k:X1
+session X X2 k:X2
+ask
+
+case k_admin_false_list.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 A A1 SetRole after=op12 key=k:A1 keys=X1:k:A1 member=X role=admin
+op op14 X X1 Remove after=op13 key=k:A1 member=B
+op op15 O O1 SetRole after=op13 key=k:O1 keys=X1:k:X1,X2:k:X2 member=X role=admin
+op op16 X X1 Mute after=op14,op15 key=k:A1 member=M
+op op17 X X2 Mute after=op15 key=k:X2 member=D
+ask
+
+case k_demoted_keeps_false_list.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:A member=A
+op op4 A A1 Devices after=op3 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:B member=B
+op op6 B B1 Devices after=op5 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:M member=M
+op op8 M M1 Devices after=op7 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op9 O O1 Add after=op8 key=k:O1 join=j:X member=X
+op op10 X X1 Devices after=op9 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op11 O O1 Add after=op10 key=k:O1 join=j:D member=D
+op op12 D D1 Devices after=op11 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op13 O O1 SetRole after=op12 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op14 A A1 SetRole after=op13 key=k:A1 keys=X1:k:A1 member=X role=admin
+op op15 O O1 SetRole after=op14 key=k:O1 member=X role=member
+op op16 X X1 Add after=op15 key=k:X1 join=j:Y member=Y
+op op17 X X1 Add after=op15 key=k:A1 join=j:Z member=Z
+ask
+
+case k_demoted_keeps_false_list.2
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:A member=A
+op op4 A A1 Devices after=op3 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:B member=B
+op op6 B B1 Devices after=op5 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:M member=M
+op op8 M M1 Devices after=op7 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op9 O O1 Add after=op8 key=k:O1 join=j:X member=X
+op op10 X X1 Devices after=op9 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op11 O O1 Add after=op10 key=k:O1 join=j:D member=D
+op op12 D D1 Devices after=op11 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op13 O O1 SetRole after=op12 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op14 A A1 SetRole after=op13 key=k:A1 keys=X1:k:A1 member=X role=admin
+op op15 O O1 SetRole after=op14 key=k:O1 keys=X1:k:X1,X2:k:X2 member=X role=member
+op op16 X X1 Add after=op15 key=k:X1 join=j:Y member=Y
+op op17 X X1 Add after=op15 key=k:A1 join=j:Z member=Z
+ask
+
+case k_offer_one_device.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 O O1 TransferOwner after=op12 key=k:O1 keys=D1:k:D1 to=D
+op op14 D D1 Accept after=op13 key=k:D1 transfer=op13
+op op15 D D2 Remove after=op14 key=k:D2 member=B
+ask
+
+case k_false_list_survives_readd.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:A member=A
+op op4 A A1 Devices after=op3 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:B member=B
+op op6 B B1 Devices after=op5 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:M member=M
+op op8 M M1 Devices after=op7 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op9 O O1 Add after=op8 key=k:O1 join=j:X member=X
+op op10 X X1 Devices after=op9 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op11 O O1 Add after=op10 key=k:O1 join=j:D member=D
+op op12 D D1 Devices after=op11 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op13 O O1 SetRole after=op12 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op14 A A1 SetRole after=op13 key=k:A1 keys=X1:k:A1 member=X role=admin
+op op15 X X1 Leave after=op14 key=k:A1
+op op16 O O1 Add after=op15 key=k:O1 join=j:X:2 member=X
+op op17 X X1 Devices after=op16 key=k:X1 join=j:X:2 keys=X1:k:X1,X2:k:X2 revoke=-
+op op18 X X1 Add after=op17 key=k:X1 join=j:Y member=Y
+op op19 X X1 Add after=op17 key=k:A1 join=j:Z member=Z
+ask
+
+case k_former_admin_new_phone.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 O O1 SetRole after=op12 key=k:O1 keys=X1:k:X1,X2:k:X2 member=X role=admin
+op op14 O O1 Remove after=op13 key=k:O1 member=X
+op op15 O O1 Add after=op14 key=k:O1 join=j:X:2 member=X
+op op16 X X3 Devices after=op15 key=k:X3 join=j:X:2 keys=X3:k:X3 revoke=-
+op op17 X X3 Leave after=op16 key=k:X3
+session X X3 k:X3
+ask
+
+case k_leave_beside_promotion.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:B member=B
+op op6 B B1 Devices after=op5 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op7 M M1 Add after=op6 key=k:M1 join=j:X member=X
+op op8 X X1 Devices after=op7 key=k:M1 join=j:X keys=X1:k:M1 revoke=-
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 X X1 Leave after=op9 key=k:M1
+op op11 O O1 SetRole after=op9 key=k:O1 keys=X1:k:X1,X2:k:X2 member=X role=admin
+ask
+
+case k_leave_beside_promotion.2
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:B member=B
+op op6 B B1 Devices after=op5 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op7 M M1 Add after=op6 key=k:M1 join=j:X member=X
+op op8 X X1 Devices after=op7 key=k:M1 join=j:X keys=X1:k:M1 revoke=-
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 X X1 Leave after=op9 key=k:M1
+op op11 O O1 SetRole after=op9 key=k:O1 keys=X1:k:X1,X2:k:X2 member=X role=admin
+op op12 X X2 Leave after=op9 key=k:X2
+ask
+
+case k_leave_beside_promotion.3
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:B member=B
+op op6 B B1 Devices after=op5 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op7 M M1 Add after=op6 key=k:M1 join=j:X member=X
+op op8 X X1 Devices after=op7 key=k:M1 join=j:X keys=X1:k:M1 revoke=-
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 X X1 Leave after=op9 key=k:M1
+op op11 O O1 SetRole after=op9 key=k:O1 keys=X1:k:X1,X2:k:X2 member=X role=admin
+op op12 X X2 Leave after=op9 key=k:X2
+session X X1 k:X1
+session X X2 k:X2
+ask
+
+case k_start_beside.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 A A1 SetRole after=op12 key=k:A1 keys=X1:k:A1 member=X role=admin
+op op14 X X1 Remove after=op13 key=k:A1 member=B
+op op15 O O1 TransferOwner after=op13 key=k:O1 keys=X1:k:X1,X2:k:X2 to=X
+op op16 X X2 Accept after=op15 key=k:X2 transfer=op15
+ask
+
+case k_member_readds_admin.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:A member=A
+op op4 A A1 Devices after=op3 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:B member=B
+op op6 B B1 Devices after=op5 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:M member=M
+op op8 M M1 Devices after=op7 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op9 O O1 Add after=op8 key=k:O1 join=j:X member=X
+op op10 X X1 Devices after=op9 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op11 O O1 Add after=op10 key=k:O1 join=j:D member=D
+op op12 D D1 Devices after=op11 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op13 O O1 SetRole after=op12 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op14 M M1 Add after=op13 key=k:M1 join=j:A:M member=A
+op op15 A A1 Devices after=op14 key=k:M1 join=j:A:M keys=A1:k:M1 revoke=-
+op op16 A A1 Remove after=op15 key=k:M1 member=B
+ask
+
+case k_admin_readds_member.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:A member=A
+op op4 A A1 Devices after=op3 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:B member=B
+op op6 B B1 Devices after=op5 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:M member=M
+op op8 M M1 Devices after=op7 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op9 O O1 Add after=op8 key=k:O1 join=j:X member=X
+op op10 X X1 Devices after=op9 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op11 O O1 Add after=op10 key=k:O1 join=j:D member=D
+op op12 D D1 Devices after=op11 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op13 O O1 SetRole after=op12 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op14 A A1 Remove after=op13 key=k:A1 member=X
+op op15 A A1 Add after=op14 key=k:A1 join=j:X:A member=X
+op op16 X X1 Devices after=op15 key=k:A1 join=j:X:A keys=X1:k:A1 revoke=-
+op op17 X X1 Devices after=op16 key=k:X1 join=j:X:A keys=X1:k:X1,X2:k:X2 revoke=-
+op op18 X X1 Add after=op17 key=k:A1 join=j:Z member=Z
+op op19 X X2 Add after=op17 key=k:X2 join=j:Y member=Y
+ask
+
+case k_admin_readds_member.2
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:A member=A
+op op4 A A1 Devices after=op3 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:B member=B
+op op6 B B1 Devices after=op5 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:M member=M
+op op8 M M1 Devices after=op7 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op9 O O1 Add after=op8 key=k:O1 join=j:X member=X
+op op10 X X1 Devices after=op9 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op11 O O1 Add after=op10 key=k:O1 join=j:D member=D
+op op12 D D1 Devices after=op11 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op13 O O1 SetRole after=op12 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op14 A A1 Remove after=op13 key=k:A1 member=X
+op op15 A A1 Add after=op14 key=k:A1 join=j:X:A member=X
+op op16 X X1 Devices after=op15 key=k:A1 join=j:X:A keys=X1:k:A1 revoke=-
+op op17 X X1 Devices after=op16 key=k:X1 join=j:X:A keys=X1:k:X1,X2:k:X2 revoke=-
+op op18 X X1 Add after=op17 key=k:A1 join=j:Z member=Z
+op op19 X X2 Add after=op17 key=k:X2 join=j:Y member=Y
+session X X1 k:X1
+session X X2 k:X2
+ask
+
+case k_reset_dated_back_remove.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:A member=A
+op op4 A A1 Devices after=op3 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:B member=B
+op op6 B B1 Devices after=op5 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:M member=M
+op op8 M M1 Devices after=op7 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op9 O O1 Add after=op8 key=k:O1 join=j:X member=X
+op op10 X X1 Devices after=op9 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op11 O O1 Add after=op10 key=k:O1 join=j:D member=D
+op op12 D D1 Devices after=op11 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op13 O O1 SetRole after=op12 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op14 O O1 SetRole after=op13 key=k:O1 keys=X1:k:X1,X2:k:X2 member=X role=admin
+op op15 B B1 Remove after=op13 key=k:B1 member=X
+op op16 O O1 SetRole after=op14 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op17 B B1 Add after=op15,op16 key=k:B1 join=j:X:B member=X
+op op18 X X1 Devices after=op17 key=k:B1 join=j:X:B keys=X1:k:B1 revoke=-
+op op19 X X1 Remove after=op18 key=k:B1 member=D
+ask
+
+case k_reset_dated_back_remove.2
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:A member=A
+op op4 A A1 Devices after=op3 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:B member=B
+op op6 B B1 Devices after=op5 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:M member=M
+op op8 M M1 Devices after=op7 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op9 O O1 Add after=op8 key=k:O1 join=j:X member=X
+op op10 X X1 Devices after=op9 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op11 O O1 Add after=op10 key=k:O1 join=j:D member=D
+op op12 D D1 Devices after=op11 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op13 O O1 SetRole after=op12 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op14 A A1 SetRole after=op13 key=k:A1 keys=X1:k:X1,X2:k:X2 member=X role=admin
+op op15 B B1 Remove after=op13 key=k:B1 member=X
+op op16 O O1 SetRole after=op14 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op17 B B1 Add after=op15,op16 key=k:B1 join=j:X:B member=X
+op op18 X X1 Devices after=op17 key=k:B1 join=j:X:B keys=X1:k:B1 revoke=-
+op op19 X X1 Remove after=op18 key=k:B1 member=D
+ask
+
+case k_thief_before_link.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=X1:k:X1 member=X role=admin
+op op13 X X1 Devices after=op12 key=k:X1 join=- keys=X3:k:X3 revoke=-
+op op14 X X3 Devices after=op13 key=k:X3 join=- keys=- revoke=X1
+op op15 X X1 Remove after=op12 key=k:X1 member=M
+ask
+
+case k_thief_before_first_devices.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:B member=B
+op op6 B B1 Devices after=op5 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:X member=X
+op op8 X X1 Devices after=op7 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op9 X X2 Devices after=op8 key=k:X2 join=- keys=- revoke=X1
+op op10 X X1 Add after=op7 key=k:X1 join=j:Y member=Y
+session X X1 k:X1
+ask
+
+case k_circle.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 M M1 Add after=op6 key=k:M1 join=j:B:M member=B
+op op8 B B1 Devices after=op7 key=k:B1 join=j:B:M keys=B1:k:B1,B2:k:B2 revoke=-
+op op9 B B1 Leave after=op8 key=k:B1
+op op10 O O1 SetRole after=op8 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op11 B B1 Remove after=op10,op9 key=k:B1 member=N
+op op12 N N1 Add after=op6 key=k:N1 join=j:C:N member=C
+op op13 C C1 Devices after=op12 key=k:C1 join=j:C:N keys=C1:k:C1,C2:k:C2 revoke=-
+op op14 C C1 Leave after=op13 key=k:C1
+op op15 O O1 SetRole after=op13 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op16 C C1 Remove after=op14,op15 key=k:C1 member=M
+ask
+
+case k_thief_revokes_first.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 O O1 Devices after=op12 key=k:O1 join=- keys=- revoke=O2
+op op14 O O2 Devices after=op13 key=k:O2 join=- keys=- revoke=O1
+op op15 O O1 Remove after=op14 key=k:O1 member=A
+session O O3 k:O3
+ask
+
+case k_thief_revokes_first.2
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 O O1 Devices after=op12 key=k:O1 join=- keys=- revoke=O2
+op op14 O O2 Devices after=op13 key=k:O2 join=- keys=- revoke=O1
+op op15 O O1 Remove after=op14 key=k:O1 member=A
+op op16 O O3 Devices after=op15 key=k:O3 join=- keys=O3:k:O3 revoke=O1
+op op17 O O1 Remove after=op16 key=k:O1 member=B
+session O O3 k:O3
+ask
+
+case k_thief_revokes_first.3
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 O O1 Devices after=op12 key=k:O1 join=- keys=- revoke=O2
+op op14 O O2 Devices after=op13 key=k:O2 join=- keys=- revoke=O1
+op op15 O O1 Remove after=op14 key=k:O1 member=A
+op op16 O O3 Devices after=op15 key=k:O3 join=- keys=O3:k:O3 revoke=O1
+op op17 O O1 Remove after=op16 key=k:O1 member=B
+op op18 O O1 Devices after=op15 key=k:O1 join=- keys=- revoke=O3
+op op19 O O3 Remove after=op16,op18 key=k:O3 member=D
+session O O3 k:O3
+ask
+
+case k_crossed_promotions.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 SetRole after=op3 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op5 A A1 Add after=op4 key=k:A1 join=j:X member=X
+op op6 X X9 Devices after=op5 key=k:fake join=j:X keys=X9:k:fake revoke=-
+op op7 A A1 Add after=op6 key=k:A1 join=j:B member=B
+op op8 B B9 Devices after=op7 key=k:fake join=j:B keys=B9:k:fake revoke=-
+op op9 A A1 SetRole after=op8 key=k:A1 keys=X1:k:X1 member=X role=admin
+op op10 A A1 SetRole after=op8 key=k:A1 keys=B1:k:B1 member=B role=admin
+op op11 X X1 Devices after=op8 key=k:X1 join=- keys=X1:k:X1,X2:k:X2 revoke=-
+op op12 B B1 Devices after=op8 key=k:B1 join=- keys=B1:k:B1,B2:k:B2 revoke=-
+op op13 X X1 SetRole after=op11,op9 key=k:X1 keys=B2:k:B2 member=B role=admin
+op op14 B B1 SetRole after=op10,op12 key=k:B1 keys=X2:k:X2 member=X role=admin
+op op15 X X2 Leave after=op11,op14 key=k:X2
+op op16 B B2 Leave after=op12,op13 key=k:B2
+ask
+
+case k_crossed_promotions.2
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 SetRole after=op3 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op5 A A1 Add after=op4 key=k:A1 join=j:X member=X
+op op6 X X9 Devices after=op5 key=k:fake join=j:X keys=X9:k:fake revoke=-
+op op7 A A1 Add after=op6 key=k:A1 join=j:B member=B
+op op8 B B9 Devices after=op7 key=k:fake join=j:B keys=B9:k:fake revoke=-
+op op9 A A1 SetRole after=op8 key=k:A1 keys=X1:k:X1 member=X role=admin
+op op10 A A1 SetRole after=op8 key=k:A1 keys=B1:k:B1 member=B role=admin
+op op11 X X1 Devices after=op8 key=k:X1 join=- keys=X1:k:X1,X2:k:X2 revoke=-
+op op12 B B1 Devices after=op8 key=k:B1 join=- keys=B1:k:B1,B2:k:B2 revoke=-
+op op13 X X1 SetRole after=op11,op9 key=k:X1 keys=B2:k:B2 member=B role=admin
+op op14 B B1 SetRole after=op10,op12 key=k:B1 keys=X2:k:X2 member=X role=admin
+op op15 X X2 Leave after=op11,op14 key=k:X2
+ask
+
+case k_crossed_promotions.3
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 SetRole after=op3 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op5 A A1 Add after=op4 key=k:A1 join=j:X member=X
+op op6 X X9 Devices after=op5 key=k:fake join=j:X keys=X9:k:fake revoke=-
+op op7 A A1 Add after=op6 key=k:A1 join=j:B member=B
+op op8 B B9 Devices after=op7 key=k:fake join=j:B keys=B9:k:fake revoke=-
+op op9 A A1 SetRole after=op8 key=k:A1 keys=X1:k:X1 member=X role=admin
+op op10 A A1 SetRole after=op8 key=k:A1 keys=B1:k:B1 member=B role=admin
+op op11 X X1 Devices after=op8 key=k:X1 join=- keys=X1:k:X1,X2:k:X2 revoke=-
+op op12 B B1 Devices after=op8 key=k:B1 join=- keys=B1:k:B1,B2:k:B2 revoke=-
+op op13 X X1 SetRole after=op11,op9 key=k:X1 keys=B2:k:B2 member=B role=admin
+op op14 B B1 SetRole after=op10,op12 key=k:B1 keys=X2:k:X2 member=X role=admin
+op op15 B B2 Leave after=op12,op13 key=k:B2
+ask
+
+case k_c6_demote.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 O O1 SetRole after=op12 key=k:O1 keys=X1:k:X1,X2:k:X2 member=X role=admin
+op op14 O O1 SetRole after=op13 key=k:O1 keys=X1:k:X1,X2:k:X2 member=X role=member
+op op15 X X2 Leave after=op13 key=k:X2
+ask
+
+case k_c6_demote.2
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 O O1 SetRole after=op12 key=k:O1 keys=X1:k:X1,X2:k:X2 member=X role=admin
+op op14 X X1 Devices after=op13 key=k:X1 join=- keys=X3:k:X3 revoke=-
+op op15 O O1 SetRole after=op13 key=k:O1 keys=X1:k:X1,X2:k:X2 member=X role=member
+op op16 X X3 Leave after=op14 key=k:X3
+ask
+
+case k_c6_demote.3
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:A member=A
+op op4 A A1 Devices after=op3 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:B member=B
+op op6 B B1 Devices after=op5 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:M member=M
+op op8 M M1 Devices after=op7 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op9 O O1 Add after=op8 key=k:O1 join=j:D member=D
+op op10 D D1 Devices after=op9 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op11 O O1 SetRole after=op10 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op12 B B1 Add after=op11 key=k:B1 join=j:X member=X
+op op13 X X1 Devices after=op12 key=k:B1 join=j:X keys=X1:k:B1 revoke=-
+op op14 X X1 Leave after=op13 key=k:B1
+op op15 O O1 SetRole after=op13 key=k:O1 keys=X1:k:X1,X2:k:X2 member=X role=member
+ask
+
+case k_c6_demote.4
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 X X1 Leave after=op12 key=k:X1
+op op14 A A1 SetRole after=op12 key=k:A1 keys=X1:k:A1 member=X role=member
+ask
+
+case k_c6_demote.5
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 X X1 Leave after=op12 key=k:X1
+op op14 A A1 SetRole after=op12 key=k:A1 keys=X1:k:A1 member=X role=admin
+ask
+
+case k_join_before_add.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:M member=M
+op op5 M M1 Devices after=op4 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op6 O O1 SetRole after=op5 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op7 X X1 Devices after=op1 key=k:A1 join=j:X keys=X1:k:A1 revoke=-
+op op8 A A1 Add after=op6 key=k:A1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+ask
+
+case k_session_links.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 O O1 SetRole after=op12 key=k:O1 keys=X1:k:X1,X2:k:X2 member=X role=admin
+op op14 X X3 Devices after=op13 key=k:X3 join=- keys=X4:k:X4 revoke=-
+op op15 X X4 Devices after=op14 key=k:X4 join=- keys=- revoke=X1
+op op16 X X1 Remove after=op15 key=k:X1 member=B
+session X X3 k:X3
+manifest X X1 X2 X3 X4
+ask
+
+case k_thief_leave_beside.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 O O1 SetRole after=op12 key=k:O1 keys=X1:k:X1,X2:k:X2 member=X role=admin
+op op14 A A1 Devices after=op13 key=k:A1 join=- keys=A3:k:A3 revoke=-
+op op15 A A2 Add after=op13 key=k:A2 join=j:Y member=Y
+op op16 A A3 Devices after=op14,op15 key=k:A3 join=- keys=- revoke=A1
+op op17 A A1 Leave after=op1 key=k:A1
+ask
+
+case k_thief_leave_beside.2
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:A member=A
+op op3 A A1 Devices after=op2 key=k:A1 join=j:A keys=A1:k:A1,A2:k:A2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:M member=M
+op op7 M M1 Devices after=op6 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op8 O O1 Add after=op7 key=k:O1 join=j:X member=X
+op op9 X X1 Devices after=op8 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op10 O O1 Add after=op9 key=k:O1 join=j:D member=D
+op op11 D D1 Devices after=op10 key=k:D1 join=j:D keys=D1:k:D1,D2:k:D2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=A1:k:A1,A2:k:A2 member=A role=admin
+op op13 O O1 SetRole after=op12 key=k:O1 keys=X1:k:X1,X2:k:X2 member=X role=admin
+op op14 X X1 Add after=op13 key=k:X1 join=j:Z member=Z
+op op15 X X2 Leave after=op1 key=k:X2
+ask
+
+case k_newcomer_of_void_add.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:N member=N
+op op4 N N1 Devices after=op3 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:B member=B
+op op6 B B1 Devices after=op5 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op7 O O1 SetRole after=op6 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op8 B B1 Leave after=op6 key=k:B1
+op op9 B B2 Add after=op7 key=k:B2 join=j:C member=C
+op op10 C C1 Devices after=op9 key=k:C1 join=j:C keys=C1:k:C1,C2:k:C2 revoke=-
+op op11 C C1 Leave after=op10 key=k:C1
+op op12 O O1 SetRole after=op10 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+ask
+
+case k_newcomer_of_void_add.2
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:N member=N
+op op4 N N1 Devices after=op3 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op5 N N1 Add after=op4 key=k:N1 join=j:B member=B
+op op6 B B1 Devices after=op5 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op7 O O1 SetRole after=op6 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op8 B B1 Leave after=op6 key=k:B1
+op op9 B B2 Add after=op7 key=k:B2 join=j:C member=C
+op op10 C C1 Devices after=op9 key=k:C1 join=j:C keys=C1:k:C1,C2:k:C2 revoke=-
+op op11 C C1 Leave after=op10 key=k:C1
+op op12 O O1 SetRole after=op10 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+ask
+
+case k_v_breaks.1
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:Q member=Q
+op op3 Q Q1 Devices after=op2 key=k:Q1 join=j:Q keys=Q1:k:Q1 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:R member=R
+op op5 R R1 Devices after=op4 key=k:R1 join=j:R keys=R1:k:R1 revoke=-
+op op6 O O1 SetRole after=op5 key=k:O1 keys=Q1:k:Q1 member=Q role=admin
+op op7 O O2 SetRole after=op5 key=k:O2 keys=R1:k:R1 member=R role=admin
+op op8 Q Q2 Leave after=op6 key=k:Q2
+op op9 R R2 Leave after=op7 key=k:R2
+op op10 Q Q1 SetRole after=op6,op8 key=k:Q1 keys=R2:k:R2 member=R role=admin
+op op11 R R1 SetRole after=op7,op9 key=k:R1 keys=Q2:k:Q2 member=Q role=admin
+ask
+
+case k_v_breaks.2
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 Add after=op1 key=k:O1 join=j:Q member=Q
+op op3 Q Q1 Devices after=op2 key=k:Q1 join=j:Q keys=Q1:k:Q1,Q2:k:Q2 revoke=-
+op op4 O O1 Add after=op3 key=k:O1 join=j:B member=B
+op op5 B B1 Devices after=op4 key=k:B1 join=j:B keys=B1:k:B1,B2:k:B2 revoke=-
+op op6 O O1 Add after=op5 key=k:O1 join=j:X member=X
+op op7 X X1 Devices after=op6 key=k:X1 join=j:X keys=X1:k:X1,X2:k:X2 revoke=-
+op op8 O O1 SetRole after=op7 key=k:O1 keys=Q1:k:Q1,Q2:k:Q2 member=Q role=admin
+op op9 O O1 SetRole after=op8 key=k:O1 keys=X1:k:X1,X2:k:X2 member=X role=admin
+op op10 Q Q1 SetRole after=op8 key=k:Q1 keys=X1:k:Q1 member=X role=admin
+op op11 X X1 Leave after=op9 key=k:Q1
+ask
+
+case random_0_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op8 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=member
+op op10 N N1 Leave after=op7 key=k:N1
+op op11 O O1 SetRole after=op10 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=member
+op op12 M M1 Add after=op10 key=k:M1 join=j:B:4 member=B
+op op13 B B1 Devices after=op12 key=k:B1 join=j:B:4 keys=B1:k:B1,B2:k:B2 revoke=-
+op op14 B B1 Leave after=op13 key=k:B1
+op op15 O O1 SetRole after=op13 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op16 N N1 Add after=op14 key=k:N1 join=j:C:5 member=C
+op op17 C C1 Devices after=op16 key=k:C1 join=j:C:5 keys=C1:k:C1,C2:k:C2 revoke=-
+op op18 C C1 Leave after=op17 key=k:C1
+op op19 O O1 SetRole after=op17 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op20 M M1 Add after=op19 key=k:M1 join=j:D:6 member=D
+op op21 D D1 Devices after=op20 key=k:D1 join=j:D:6 keys=D1:k:D1,D2:k:D2 revoke=-
+op op22 D D1 Leave after=op21 key=k:D1
+op op23 O O1 SetRole after=op21 key=k:O1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op24 N N1 Add after=op23 key=k:N1 join=j:E:7 member=E
+op op25 E E1 Devices after=op24 key=k:E1 join=j:E:7 keys=E1:k:E1,E2:k:E2 revoke=-
+op op26 E E1 Leave after=op25 key=k:E1
+op op27 O O1 SetRole after=op25 key=k:O1 keys=E1:k:E1,E2:k:E2 member=E role=admin
+ask
+
+case random_1_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M2 Devices after=op8 key=k:M2 join=- keys=- revoke=M1
+op op10 P P1 Add after=op7 key=k:P1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 B B1 Leave after=op11 key=k:B1
+op op13 O O1 SetRole after=op11 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op14 M M1 Add after=op12 key=k:M1 join=j:C:3 member=C
+op op15 C C1 Devices after=op14 key=k:C1 join=j:C:3 keys=C1:k:C1,C2:k:C2 revoke=-
+op op16 C C1 Leave after=op15 key=k:C1
+op op17 B B1 SetRole after=op15 key=k:B1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op18 M M1 Leave after=op15 key=k:M1
+op op19 C C1 Leave after=op16 key=k:C1
+ask
+
+case random_2_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 Remove after=op6 key=k:O1 member=N
+op op10 P P1 Add after=op9 key=k:P1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 B B1 Leave after=op11 key=k:B1
+op op13 O O1 SetRole after=op11 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op14 P P1 Remove after=op12 key=k:P1 member=M
+op op15 O O1 SetRole after=op13 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op16 N N1 Leave after=op15 key=k:N1
+op op17 P P1 Add after=op14 key=k:P1 join=j:C:6 member=C
+op op18 C C1 Devices after=op17 key=k:C1 join=j:C:6 keys=C1:k:C1,C2:k:C2 revoke=-
+op op19 C C1 Leave after=op18 key=k:C1
+op op20 O O1 SetRole after=op18 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op21 M M1 Add after=op18 key=k:M1 join=j:D:7 member=D
+op op22 D D1 Devices after=op21 key=k:D1 join=j:D:7 keys=D1:k:D1,D2:k:D2 revoke=-
+op op23 D D1 Leave after=op22 key=k:D1
+op op24 C C1 SetRole after=op22 key=k:C1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op25 N N1 Remove after=op23 key=k:N1 member=P
+op op26 O O1 SetRole after=op23 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=member
+ask
+
+case random_3_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 N N1 Add after=op8 key=k:N1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 M M2 Devices after=op10 key=k:M2 join=- keys=- revoke=M1
+op op12 N N1 Leave after=op11 key=k:N1
+op op13 M M1 Leave after=op12 key=k:M1
+op op14 O O1 SetRole after=op13 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+op op15 B B1 Leave after=op14 key=k:B1
+ask
+
+case random_4_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Add after=op8 key=k:M1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 P P1 Add after=op10 key=k:P1 join=j:C:2 member=C
+op op12 P P1 Leave after=op11 key=k:P1
+op op13 P P1 Add after=op12 key=k:P1 join=j:D:4 member=D
+op op14 D D1 Devices after=op13 key=k:D1 join=j:D:4 keys=D1:k:D1,D2:k:D2 revoke=-
+op op15 P P1 Add after=op14 key=k:P1 join=j:E:5 member=E
+op op16 E E1 Devices after=op15 key=k:E1 join=j:E:5 keys=E1:k:E1,E2:k:E2 revoke=-
+ask
+
+case random_5_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 Remove after=op3 key=k:O1 member=N
+op op10 P P1 Add after=op8 key=k:P1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 B B1 Leave after=op11 key=k:B1
+op op13 O O1 SetRole after=op11 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op14 B B1 Add after=op12,op13 key=k:B1 join=j:C:2 member=C
+op op15 C C1 Add after=op6 key=k:C1 join=j:D:3 member=D
+op op16 D D1 Devices after=op15 key=k:D1 join=j:D:3 keys=D1:k:D1,D2:k:D2 revoke=-
+op op17 D D1 Leave after=op16 key=k:D1
+op op18 O O1 SetRole after=op16 key=k:O1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op19 D D1 Add after=op17,op18 key=k:D1 join=j:E:3 member=E
+op op20 O O1 SetRole after=op5 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=member
+op op21 P P1 Add after=op12 key=k:P1 join=j:F:5 member=F
+op op22 F F1 Devices after=op21 key=k:F1 join=j:F:5 keys=F1:k:F1,F2:k:F2 revoke=-
+op op23 F F1 Leave after=op22 key=k:F1
+op op24 B B1 SetRole after=op22 key=k:B1 keys=F1:k:F1,F2:k:F2 member=F role=admin
+op op25 F F1 Mute after=op23,op24 key=k:F1 member=B
+op op26 M M1 Leave after=op7 key=k:M1
+op op27 B B1 Leave after=op2 key=k:B1
+op op28 N N1 Leave after=op5 key=k:N1
+ask
+
+case random_6_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Add after=op7 key=k:M1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 B B1 Leave after=op10 key=k:B1
+op op12 O O1 SetRole after=op10 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op13 B B1 Mute after=op11,op12 key=k:B1 member=P
+op op14 O O1 SetRole after=op6 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=member
+op op15 M M2 Devices after=op3 key=k:M2 join=- keys=- revoke=M1
+op op16 B B1 SetRole after=op3 key=k:B1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op17 N N1 Add after=op4 key=k:N1 join=j:C:5 member=C
+op op18 C C1 Devices after=op17 key=k:C1 join=j:C:5 keys=C1:k:C1,C2:k:C2 revoke=-
+op op19 C C1 Leave after=op18 key=k:C1
+op op20 B B1 SetRole after=op18 key=k:B1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op21 C C1 Mute after=op19,op20 key=k:C1 member=M
+op op22 P P1 Leave after=op18 key=k:P1
+op op23 O O1 SetRole after=op7 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+ask
+
+case random_7_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 P P1 Add after=op6 key=k:P1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 B B1 Leave after=op10 key=k:B1
+op op12 O O1 SetRole after=op10 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op13 B B2 Devices after=op12 key=k:B2 join=- keys=- revoke=B1
+op op14 P P1 Add after=op11 key=k:P1 join=j:D:3 member=D
+op op15 D D1 Devices after=op14 key=k:D1 join=j:D:3 keys=D1:k:D1,D2:k:D2 revoke=-
+op op16 D D1 Leave after=op15 key=k:D1
+op op17 O O1 SetRole after=op15 key=k:O1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op18 D D1 Remove after=op16 key=k:D1 member=N
+op op19 D D1 Add after=op18 key=k:D1 join=j:E:5 member=E
+op op20 E E1 Devices after=op19 key=k:E1 join=j:E:5 keys=E1:k:E1,E2:k:E2 revoke=-
+op op21 E E1 Leave after=op20 key=k:E1
+op op22 B B1 SetRole after=op20 key=k:B1 keys=E1:k:E1,E2:k:E2 member=E role=admin
+op op23 O O1 SetRole after=op22 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op24 E E1 Remove after=op22 key=k:E1 member=D
+op op25 E E1 Remove after=op24 key=k:E1 member=B
+ask
+
+case random_8_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 P P1 Add after=op8 key=k:P1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 O O1 SetRole after=op10 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op12 N N1 Add after=op11 key=k:N1 join=j:C:3 member=C
+op op13 C C1 Devices after=op12 key=k:C1 join=j:C:3 keys=C1:k:C1,C2:k:C2 revoke=-
+op op14 O O1 SetRole after=op13 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=member
+op op15 N N1 Leave after=op14 key=k:N1
+op op16 M M1 Remove after=op15 key=k:M1 member=C
+op op17 M M1 Leave after=op16 key=k:M1
+op op18 O O1 SetRole after=op17 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=member
+ask
+
+case random_9_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 N N1 Add after=op7 key=k:N1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 B B1 Leave after=op10 key=k:B1
+op op12 O O1 SetRole after=op10 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op13 O O1 Remove after=op12 key=k:O1 member=M
+op op14 O O1 Remove after=op13 key=k:O1 member=B
+op op15 B B1 Remove after=op13 key=k:B1 member=P
+op op16 O O1 SetRole after=op14 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+op op17 C C1 Remove after=op14 key=k:C1 member=P
+op op18 O O1 Remove after=op15 key=k:O1 member=B
+ask
+
+case random_10_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op7 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op10 P P1 Add after=op5 key=k:P1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 B B1 Leave after=op11 key=k:B1
+op op13 O O1 SetRole after=op11 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op14 B B1 Remove after=op12,op13 key=k:B1 member=N
+op op15 P P1 Add after=op5 key=k:P1 join=j:C:3 member=C
+op op16 C C1 Devices after=op15 key=k:C1 join=j:C:3 keys=C1:k:C1,C2:k:C2 revoke=-
+op op17 C C1 Leave after=op16 key=k:C1
+op op18 N N1 SetRole after=op16 key=k:N1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op19 C C1 Add after=op17,op18 key=k:C1 join=j:D:3 member=D
+op op20 M M2 Devices after=op4 key=k:M2 join=- keys=- revoke=M1
+op op21 D D1 Leave after=op11,op16 key=k:D1
+op op22 C C1 Add after=op3 key=k:C1 join=j:E:6 member=E
+op op23 E E1 Devices after=op22 key=k:E1 join=j:E:6 keys=E1:k:E1,E2:k:E2 revoke=-
+op op24 E E1 Leave after=op23 key=k:E1
+op op25 C C1 SetRole after=op23 key=k:C1 keys=E1:k:E1,E2:k:E2 member=E role=admin
+op op26 E E1 Remove after=op24,op25 key=k:E1 member=M
+ask
+
+case random_11_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 P P1 Add after=op5 key=k:P1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 B B1 Leave after=op10 key=k:B1
+op op12 O O1 SetRole after=op10 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op13 B B1 Mute after=op11,op12 key=k:B1 member=M
+op op14 O O1 Remove after=op7 key=k:O1 member=M
+op op15 B B1 SetRole after=op13 key=k:B1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+op op16 M M1 Add after=op3 key=k:M1 join=j:C:4 member=C
+op op17 C C1 Devices after=op16 key=k:C1 join=j:C:4 keys=C1:k:C1,C2:k:C2 revoke=-
+op op18 C C1 Leave after=op17 key=k:C1
+op op19 O O1 SetRole after=op17 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op20 C C1 Mute after=op18,op19 key=k:C1 member=M
+op op21 N N1 Add after=op18 key=k:N1 join=j:D:5 member=D
+op op22 D D1 Devices after=op21 key=k:D1 join=j:D:5 keys=D1:k:D1,D2:k:D2 revoke=-
+op op23 D D1 Leave after=op22 key=k:D1
+op op24 O O1 SetRole after=op22 key=k:O1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op25 D D1 Remove after=op23,op24 key=k:D1 member=C
+op op26 D D1 SetRole after=op25 key=k:D1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+ask
+
+case random_12_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Add after=op2 key=k:M1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 B B1 Leave after=op10 key=k:B1
+op op12 O O1 SetRole after=op10 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op13 B B1 Remove after=op11,op12 key=k:B1 member=P
+op op14 O O1 SetRole after=op7 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=member
+op op15 P P1 Add after=op13,op7 key=k:P1 join=j:C:3 member=C
+op op16 C C1 Devices after=op15 key=k:C1 join=j:C:3 keys=C1:k:C1,C2:k:C2 revoke=-
+op op17 C C1 Leave after=op16 key=k:C1
+op op18 B B1 SetRole after=op16 key=k:B1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op19 C C1 Mute after=op17,op18 key=k:C1 member=M
+op op20 N N1 Remove after=op5 key=k:N1 member=M
+op op21 N N1 Add after=op18 key=k:N1 join=j:D:5 member=D
+op op22 D D1 Devices after=op21 key=k:D1 join=j:D:5 keys=D1:k:D1,D2:k:D2 revoke=-
+op op23 D D1 Leave after=op22 key=k:D1
+op op24 O O1 SetRole after=op22 key=k:O1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op25 D D1 Mute after=op23,op24 key=k:D1 member=P
+ask
+
+case random_13_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op3 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op10 P P1 Leave after=op2 key=k:P1
+op op11 N N1 Remove after=op9 key=k:N1 member=P
+op op12 P P2 Devices after=op7 key=k:P2 join=- keys=- revoke=P1
+op op13 P P1 Remove after=op7 key=k:P1 member=N
+op op14 N N1 SetRole after=op2 key=k:N1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+op op15 N N1 SetRole after=op6 key=k:N1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op16 P P1 Add after=op3 key=k:P1 join=j:B:8 member=B
+op op17 B B1 Devices after=op16 key=k:B1 join=j:B:8 keys=B1:k:B1,B2:k:B2 revoke=-
+op op18 B B1 Leave after=op17 key=k:B1
+op op19 O O1 SetRole after=op17 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op20 B B1 Remove after=op18,op19 key=k:B1 member=N
+op op21 B B1 Add after=op17 key=k:B1 join=j:C:9 member=C
+op op22 C C1 Devices after=op21 key=k:C1 join=j:C:9 keys=C1:k:C1,C2:k:C2 revoke=-
+op op23 C C1 Leave after=op22 key=k:C1
+op op24 O O1 SetRole after=op22 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op25 C C1 Add after=op23,op24 key=k:C1 join=j:D:9 member=D
+ask
+
+case random_14_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 N N2 Devices after=op8 key=k:N2 join=- keys=- revoke=N1
+op op10 M M1 Add after=op9 key=k:M1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 P P1 Remove after=op11 key=k:P1 member=M
+op op13 O O1 SetRole after=op12 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op14 B B1 Add after=op13 key=k:B1 join=j:C:5 member=C
+op op15 C C1 Devices after=op14 key=k:C1 join=j:C:5 keys=C1:k:C1,C2:k:C2 revoke=-
+op op16 B B1 Add after=op15 key=k:B1 join=j:D:6 member=D
+op op17 D D1 Devices after=op16 key=k:D1 join=j:D:6 keys=D1:k:D1,D2:k:D2 revoke=-
+op op18 O O1 Remove after=op17 key=k:O1 member=N
+op op19 D D1 Remove after=op18 key=k:D1 member=B
+ask
+
+case random_15_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Add after=op6 key=k:M1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 B B1 Leave after=op10 key=k:B1
+op op12 O O1 SetRole after=op10 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op13 M M1 Add after=op12 key=k:M1 join=j:C:2 member=C
+op op14 C C1 Devices after=op13 key=k:C1 join=j:C:2 keys=C1:k:C1,C2:k:C2 revoke=-
+op op15 C C1 Leave after=op14 key=k:C1
+op op16 B B1 SetRole after=op14 key=k:B1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op17 C C1 Add after=op14 key=k:C1 join=j:D:3 member=D
+op op18 D D1 Devices after=op17 key=k:D1 join=j:D:3 keys=D1:k:D1,D2:k:D2 revoke=-
+op op19 D D1 Leave after=op18 key=k:D1
+op op20 O O1 SetRole after=op18 key=k:O1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op21 O O1 SetRole after=op18 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op22 B B1 Add after=op19 key=k:B1 join=j:E:5 member=E
+op op23 E E1 Devices after=op22 key=k:E1 join=j:E:5 keys=E1:k:E1,E2:k:E2 revoke=-
+op op24 E E1 Leave after=op23 key=k:E1
+op op25 O O1 SetRole after=op23 key=k:O1 keys=E1:k:E1,E2:k:E2 member=E role=admin
+op op26 E E1 Leave after=op24 key=k:E1
+op op27 C C1 SetRole after=op25 key=k:C1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+ask
+
+case random_16_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op8 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op10 M M1 Add after=op9 key=k:M1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=member
+op op13 B B1 Add after=op12 key=k:B1 join=j:C:4 member=C
+op op14 C C1 Devices after=op13 key=k:C1 join=j:C:4 keys=C1:k:C1,C2:k:C2 revoke=-
+op op15 M M2 Devices after=op14 key=k:M2 join=- keys=- revoke=M1
+op op16 N N1 Add after=op15 key=k:N1 join=j:D:6 member=D
+op op17 D D1 Devices after=op16 key=k:D1 join=j:D:6 keys=D1:k:D1,D2:k:D2 revoke=-
+op op18 M M1 Add after=op17 key=k:M1 join=j:E:7 member=E
+op op19 E E1 Devices after=op18 key=k:E1 join=j:E:7 keys=E1:k:E1,E2:k:E2 revoke=-
+ask
+
+case random_17_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Remove after=op7 key=k:M1 member=N
+op op10 O O1 SetRole after=op7 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=member
+op op11 N N1 Add after=op10 key=k:N1 join=j:B:3 member=B
+op op12 B B1 Devices after=op11 key=k:B1 join=j:B:3 keys=B1:k:B1,B2:k:B2 revoke=-
+op op13 B B1 Leave after=op12 key=k:B1
+op op14 O O1 SetRole after=op12 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op15 N N1 Remove after=op14 key=k:N1 member=P
+op op16 O O1 Remove after=op13 key=k:O1 member=M
+op op17 M M1 Leave after=op15 key=k:M1
+op op18 B B1 Add after=op15 key=k:B1 join=j:C:8 member=C
+op op19 C C1 Devices after=op18 key=k:C1 join=j:C:8 keys=C1:k:C1,C2:k:C2 revoke=-
+op op20 C C1 Leave after=op19 key=k:C1
+op op21 O O1 SetRole after=op19 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op22 P P1 Add after=op19 key=k:P1 join=j:D:9 member=D
+op op23 D D1 Devices after=op22 key=k:D1 join=j:D:9 keys=D1:k:D1,D2:k:D2 revoke=-
+op op24 D D1 Leave after=op23 key=k:D1
+op op25 O O1 SetRole after=op23 key=k:O1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+ask
+
+case random_18_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op8 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op10 N N1 Leave after=op9 key=k:N1
+op op11 P P1 Add after=op10 key=k:P1 join=j:B:3 member=B
+op op12 O O1 Remove after=op11 key=k:O1 member=M
+op op13 N N1 Leave after=op12 key=k:N1
+op op14 B B2 Devices after=op13 key=k:B2 join=- keys=- revoke=B1
+ask
+
+case random_19_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 N N1 Add after=op7 key=k:N1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 B B1 Leave after=op10 key=k:B1
+op op12 O O1 SetRole after=op10 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op13 P P1 Leave after=op10 key=k:P1
+op op14 O O1 SetRole after=op12 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=member
+op op15 B B1 Leave after=op14 key=k:B1
+op op16 B B1 Remove after=op14 key=k:B1 member=M
+op op17 P P1 Remove after=op14 key=k:P1 member=M
+ask
+
+case random_20_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Remove after=op8 key=k:M1 member=P
+op op10 O O1 Remove after=op9 key=k:O1 member=P
+op op11 P P1 Add after=op10 key=k:P1 join=j:B:3 member=B
+op op12 B B1 Devices after=op11 key=k:B1 join=j:B:3 keys=B1:k:B1,B2:k:B2 revoke=-
+op op13 N N1 Add after=op12 key=k:N1 join=j:C:4 member=C
+op op14 C C1 Devices after=op13 key=k:C1 join=j:C:4 keys=C1:k:C1,C2:k:C2 revoke=-
+op op15 B B1 Remove after=op14 key=k:B1 member=N
+op op16 N N1 Add after=op15 key=k:N1 join=j:D:6 member=D
+op op17 D D1 Devices after=op16 key=k:D1 join=j:D:6 keys=D1:k:D1,D2:k:D2 revoke=-
+op op18 C C1 Add after=op17 key=k:C1 join=j:E:7 member=E
+op op19 E E1 Devices after=op18 key=k:E1 join=j:E:7 keys=E1:k:E1,E2:k:E2 revoke=-
+op op20 O O1 SetRole after=op19 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=member
+ask
+
+case random_21_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op8 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=member
+op op10 O O1 SetRole after=op9 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op11 M M1 Add after=op10 key=k:M1 join=j:B:3 member=B
+op op12 B B1 Devices after=op11 key=k:B1 join=j:B:3 keys=B1:k:B1,B2:k:B2 revoke=-
+op op13 N N1 Leave after=op12 key=k:N1
+op op14 M M1 Leave after=op13 key=k:M1
+ask
+
+case random_22_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 P P1 Remove after=op6 key=k:P1 member=N
+op op10 P P1 Add after=op9 key=k:P1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 B B1 Leave after=op11 key=k:B1
+op op13 O O1 SetRole after=op11 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op14 B B1 Leave after=op12 key=k:B1
+op op15 N N1 Add after=op14 key=k:N1 join=j:C:4 member=C
+op op16 C C1 Devices after=op15 key=k:C1 join=j:C:4 keys=C1:k:C1,C2:k:C2 revoke=-
+op op17 C C1 Leave after=op16 key=k:C1
+op op18 B B1 SetRole after=op16 key=k:B1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op19 P P1 Add after=op17 key=k:P1 join=j:E:5 member=E
+op op20 E E1 Devices after=op19 key=k:E1 join=j:E:5 keys=E1:k:E1,E2:k:E2 revoke=-
+op op21 E E1 Leave after=op20 key=k:E1
+op op22 O O1 SetRole after=op20 key=k:O1 keys=E1:k:E1,E2:k:E2 member=E role=admin
+op op23 N N1 Add after=op21 key=k:N1 join=j:F:6 member=F
+op op24 F F1 Devices after=op23 key=k:F1 join=j:F:6 keys=F1:k:F1,F2:k:F2 revoke=-
+op op25 F F1 Leave after=op24 key=k:F1
+op op26 C C1 SetRole after=op24 key=k:C1 keys=F1:k:F1,F2:k:F2 member=F role=admin
+op op27 E E1 Leave after=op24 key=k:E1
+op op28 B B1 SetRole after=op27 key=k:B1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+ask
+
+case random_23_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op8 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op10 M M2 Devices after=op9 key=k:M2 join=- keys=- revoke=M1
+op op11 P P1 Add after=op10 key=k:P1 join=j:B:3 member=B
+op op12 B B1 Devices after=op11 key=k:B1 join=j:B:3 keys=B1:k:B1,B2:k:B2 revoke=-
+op op13 P P1 Add after=op12 key=k:P1 join=j:C:4 member=C
+op op14 C C1 Devices after=op13 key=k:C1 join=j:C:4 keys=C1:k:C1,C2:k:C2 revoke=-
+op op15 B B2 Devices after=op14 key=k:B2 join=- keys=- revoke=B1
+ask
+
+case random_24_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 P P1 Leave after=op8 key=k:P1
+op op10 P P1 Add after=op8 key=k:P1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 B B1 Leave after=op11 key=k:B1
+op op13 O O1 SetRole after=op11 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op14 O O1 SetRole after=op13 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=member
+op op15 O O1 SetRole after=op14 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op16 P P1 Add after=op15 key=k:P1 join=j:D:5 member=D
+op op17 D D1 Devices after=op16 key=k:D1 join=j:D:5 keys=D1:k:D1,D2:k:D2 revoke=-
+op op18 D D1 Leave after=op17 key=k:D1
+op op19 M M1 SetRole after=op17 key=k:M1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+ask
+
+case random_25_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op6 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op10 O O1 SetRole after=op8 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+op op11 M M1 Add after=op8 key=k:M1 join=j:B:3 member=B
+op op12 B B1 Devices after=op11 key=k:B1 join=j:B:3 keys=B1:k:B1,B2:k:B2 revoke=-
+op op13 B B1 Leave after=op12 key=k:B1
+op op14 O O1 SetRole after=op12 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op15 B B1 Remove after=op13,op14 key=k:B1 member=M
+op op16 B B1 Leave after=op2 key=k:B1
+op op17 N N1 Add after=op8 key=k:N1 join=j:C:5 member=C
+op op18 C C1 Devices after=op17 key=k:C1 join=j:C:5 keys=C1:k:C1,C2:k:C2 revoke=-
+op op19 C C1 Leave after=op18 key=k:C1
+op op20 P P1 SetRole after=op18 key=k:P1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op21 C C1 Remove after=op19,op20 key=k:C1 member=M
+op op22 M M1 Leave after=op21 key=k:M1
+op op23 N N2 Devices after=op2 key=k:N2 join=- keys=- revoke=N1
+op op24 P P1 Add after=op5 key=k:P1 join=j:D:8 member=D
+op op25 D D1 Devices after=op24 key=k:D1 join=j:D:8 keys=D1:k:D1,D2:k:D2 revoke=-
+op op26 D D1 Leave after=op25 key=k:D1
+op op27 O O1 SetRole after=op25 key=k:O1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op28 D D1 Remove after=op26,op27 key=k:D1 member=M
+ask
+
+case random_26_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 N N1 Add after=op8 key=k:N1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 P P1 Add after=op10 key=k:P1 join=j:C:2 member=C
+op op12 C C1 Devices after=op11 key=k:C1 join=j:C:2 keys=C1:k:C1,C2:k:C2 revoke=-
+op op13 B B1 Add after=op12 key=k:B1 join=j:D:3 member=D
+op op14 P P2 Devices after=op13 key=k:P2 join=- keys=- revoke=P1
+op op15 B B2 Devices after=op14 key=k:B2 join=- keys=- revoke=B1
+op op16 C C1 Add after=op15 key=k:C1 join=j:E:6 member=E
+op op17 E E1 Devices after=op16 key=k:E1 join=j:E:6 keys=E1:k:E1,E2:k:E2 revoke=-
+ask
+
+case random_27_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 N N1 Remove after=op3 key=k:N1 member=P
+op op10 O O1 SetRole after=op8 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+op op11 N N1 Add after=op8 key=k:N1 join=j:B:3 member=B
+op op12 B B1 Devices after=op11 key=k:B1 join=j:B:3 keys=B1:k:B1,B2:k:B2 revoke=-
+op op13 B B1 Leave after=op12 key=k:B1
+op op14 O O1 SetRole after=op12 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op15 B B1 Mute after=op13,op14 key=k:B1 member=M
+op op16 B B1 Add after=op7 key=k:B1 join=j:C:4 member=C
+op op17 C C1 Devices after=op16 key=k:C1 join=j:C:4 keys=C1:k:C1,C2:k:C2 revoke=-
+op op18 C C1 Leave after=op17 key=k:C1
+op op19 P P1 SetRole after=op17 key=k:P1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op20 C C1 Add after=op18,op19 key=k:C1 join=j:D:4 member=D
+op op21 O O1 SetRole after=op4 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op22 O O1 SetRole after=op10 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=member
+op op23 C C1 SetRole after=op6 key=k:C1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+ask
+
+case random_28_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Remove after=op8 key=k:M1 member=N
+op op10 M M1 Remove after=op9 key=k:M1 member=P
+op op11 N N2 Devices after=op10 key=k:N2 join=- keys=- revoke=N1
+op op12 O O1 SetRole after=op11 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+op op13 M M2 Devices after=op12 key=k:M2 join=- keys=- revoke=M1
+op op14 P P1 SetRole after=op13 key=k:P1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op15 N N1 SetRole after=op14 key=k:N1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op16 N N2 Devices after=op15 key=k:N2 join=- keys=- revoke=N1
+op op17 P P1 Remove after=op16 key=k:P1 member=M
+ask
+
+case random_29_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op8 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op10 P P1 Add after=op7 key=k:P1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 B B1 Leave after=op11 key=k:B1
+op op13 N N1 SetRole after=op11 key=k:N1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op14 N N1 Add after=op11 key=k:N1 join=j:C:3 member=C
+op op15 C C1 Devices after=op14 key=k:C1 join=j:C:3 keys=C1:k:C1,C2:k:C2 revoke=-
+op op16 C C1 Leave after=op15 key=k:C1
+op op17 B B1 SetRole after=op15 key=k:B1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op18 M M1 Remove after=op15 key=k:M1 member=B
+op op19 N N2 Devices after=op16 key=k:N2 join=- keys=- revoke=N1
+op op20 O O1 Remove after=op18 key=k:O1 member=M
+op op21 M M1 Add after=op20 key=k:M1 join=j:D:7 member=D
+op op22 D D1 Devices after=op21 key=k:D1 join=j:D:7 keys=D1:k:D1,D2:k:D2 revoke=-
+op op23 D D1 Leave after=op22 key=k:D1
+op op24 O O1 SetRole after=op22 key=k:O1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op25 P P1 Add after=op24 key=k:P1 join=j:F:9 member=F
+op op26 F F1 Devices after=op25 key=k:F1 join=j:F:9 keys=F1:k:F1,F2:k:F2 revoke=-
+op op27 F F1 Leave after=op26 key=k:F1
+op op28 O O1 SetRole after=op26 key=k:O1 keys=F1:k:F1,F2:k:F2 member=F role=admin
+ask
+
+case random_30_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 P P1 Add after=op8 key=k:P1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 P P1 Add after=op10 key=k:P1 join=j:C:2 member=C
+op op12 C C1 Devices after=op11 key=k:C1 join=j:C:2 keys=C1:k:C1,C2:k:C2 revoke=-
+op op13 O O1 Remove after=op12 key=k:O1 member=C
+op op14 M M1 Leave after=op13 key=k:M1
+op op15 O O1 SetRole after=op14 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+op op16 P P1 Add after=op15 key=k:P1 join=j:D:6 member=D
+op op17 D D1 Devices after=op16 key=k:D1 join=j:D:6 keys=D1:k:D1,D2:k:D2 revoke=-
+ask
+
+case random_31_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Leave after=op8 key=k:M1
+op op10 N N1 Add after=op9 key=k:N1 join=j:B:2 member=B
+op op11 O O1 SetRole after=op10 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op12 M M1 Add after=op11 key=k:M1 join=j:C:4 member=C
+op op13 C C1 Devices after=op12 key=k:C1 join=j:C:4 keys=C1:k:C1,C2:k:C2 revoke=-
+op op14 O O1 SetRole after=op13 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op15 P P1 Leave after=op14 key=k:P1
+ask
+
+case random_32_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 N N1 Leave after=op8 key=k:N1
+op op10 N N1 Add after=op9 key=k:N1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 N N1 Add after=op11 key=k:N1 join=j:C:3 member=C
+op op13 C C1 Devices after=op12 key=k:C1 join=j:C:3 keys=C1:k:C1,C2:k:C2 revoke=-
+op op14 O O1 SetRole after=op13 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op15 M M1 Add after=op14 key=k:M1 join=j:D:5 member=D
+op op16 D D1 Devices after=op15 key=k:D1 join=j:D:5 keys=D1:k:D1,D2:k:D2 revoke=-
+op op17 D D1 Add after=op16 key=k:D1 join=j:E:6 member=E
+op op18 E E1 Devices after=op17 key=k:E1 join=j:E:6 keys=E1:k:E1,E2:k:E2 revoke=-
+op op19 O O1 SetRole after=op18 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op20 M M1 Add after=op19 key=k:M1 join=j:F:8 member=F
+op op21 F F1 Devices after=op20 key=k:F1 join=j:F:8 keys=F1:k:F1,F2:k:F2 revoke=-
+ask
+
+case random_33_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 P P1 Add after=op8 key=k:P1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 B B1 Leave after=op10 key=k:B1
+op op12 O O1 SetRole after=op10 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op13 N N2 Devices after=op12 key=k:N2 join=- keys=- revoke=N1
+op op14 B B1 SetRole after=op12 key=k:B1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+op op15 N N1 Remove after=op14 key=k:N1 member=M
+op op16 P P1 Leave after=op14 key=k:P1
+op op17 P P1 Leave after=op16 key=k:P1
+ask
+
+case random_34_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op8 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+op op10 N N1 Add after=op9 key=k:N1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 B B1 Leave after=op11 key=k:B1
+op op13 O O1 SetRole after=op12 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op14 O O1 Remove after=op13 key=k:O1 member=P
+op op15 N N1 Leave after=op14 key=k:N1
+op op16 B B1 Remove after=op15 key=k:B1 member=M
+op op17 O O1 SetRole after=op16 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=member
+op op18 O O1 Remove after=op17 key=k:O1 member=M
+ask
+
+case random_35_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op8 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=member
+op op10 P P1 Add after=op9 key=k:P1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 B B1 Leave after=op11 key=k:B1
+op op13 O O1 SetRole after=op11 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op14 P P1 Add after=op11 key=k:P1 join=j:C:3 member=C
+op op15 C C1 Devices after=op14 key=k:C1 join=j:C:3 keys=C1:k:C1,C2:k:C2 revoke=-
+op op16 C C1 Leave after=op15 key=k:C1
+op op17 O O1 SetRole after=op15 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op18 M M1 Add after=op16 key=k:M1 join=j:D:4 member=D
+op op19 D D1 Devices after=op18 key=k:D1 join=j:D:4 keys=D1:k:D1,D2:k:D2 revoke=-
+op op20 D D1 Leave after=op19 key=k:D1
+op op21 O O1 SetRole after=op19 key=k:O1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op22 N N1 Add after=op19 key=k:N1 join=j:E:5 member=E
+op op23 E E1 Devices after=op22 key=k:E1 join=j:E:5 keys=E1:k:E1,E2:k:E2 revoke=-
+op op24 E E1 Leave after=op23 key=k:E1
+op op25 O O1 SetRole after=op23 key=k:O1 keys=E1:k:E1,E2:k:E2 member=E role=admin
+ask
+
+case random_36_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 N N2 Devices after=op6 key=k:N2 join=- keys=- revoke=N1
+op op10 N N1 Leave after=op9 key=k:N1
+op op11 M M1 Remove after=op10 key=k:M1 member=P
+op op12 P P1 Leave after=op9 key=k:P1
+op op13 N N1 Leave after=op11 key=k:N1
+op op14 N N1 Remove after=op11 key=k:N1 member=P
+op op15 M M1 Add after=op13 key=k:M1 join=j:B:7 member=B
+op op16 B B1 Devices after=op15 key=k:B1 join=j:B:7 keys=B1:k:B1,B2:k:B2 revoke=-
+op op17 B B1 Leave after=op16 key=k:B1
+op op18 O O1 SetRole after=op16 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op19 B B1 Remove after=op17 key=k:B1 member=M
+op op20 B B1 Leave after=op17 key=k:B1
+ask
+
+case random_37_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op6 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op10 M M1 Add after=op9 key=k:M1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 B B1 Leave after=op11 key=k:B1
+op op13 N N1 SetRole after=op11 key=k:N1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op14 B B1 Remove after=op12,op13 key=k:B1 member=N
+op op15 B B2 Devices after=op8 key=k:B2 join=- keys=- revoke=B1
+op op16 B B2 Devices after=op6 key=k:B2 join=- keys=- revoke=B1
+op op17 M M1 Remove after=op9 key=k:M1 member=B
+op op18 N N1 Remove after=op4 key=k:N1 member=M
+op op19 P P1 Leave after=op6 key=k:P1
+op op20 B B1 Add after=op2 key=k:B1 join=j:C:8 member=C
+op op21 C C1 Devices after=op20 key=k:C1 join=j:C:8 keys=C1:k:C1,C2:k:C2 revoke=-
+op op22 C C1 Leave after=op21 key=k:C1
+op op23 O O1 SetRole after=op21 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op24 C C1 Mute after=op22,op23 key=k:C1 member=P
+ask
+
+case random_38_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 P P1 Add after=op6 key=k:P1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 B B1 Leave after=op10 key=k:B1
+op op12 O O1 SetRole after=op10 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op13 B B1 Mute after=op11,op12 key=k:B1 member=N
+op op14 P P1 Add after=op8 key=k:P1 join=j:C:2 member=C
+op op15 C C1 Devices after=op14 key=k:C1 join=j:C:2 keys=C1:k:C1,C2:k:C2 revoke=-
+op op16 C C1 Leave after=op15 key=k:C1
+op op17 O O1 SetRole after=op15 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op18 C C1 Remove after=op16,op17 key=k:C1 member=M
+op op19 O O1 SetRole after=op5 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op20 C C1 Remove after=op10,op14 key=k:C1 member=B
+op op21 B B1 SetRole after=op5 key=k:B1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op22 M M1 Add after=op8 key=k:M1 join=j:D:6 member=D
+op op23 D D1 Devices after=op22 key=k:D1 join=j:D:6 keys=D1:k:D1,D2:k:D2 revoke=-
+op op24 D D1 Leave after=op23 key=k:D1
+op op25 C C1 SetRole after=op23 key=k:C1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op26 D D1 Remove after=op24,op25 key=k:D1 member=C
+ask
+
+case random_39_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 N N1 Remove after=op3 key=k:N1 member=P
+op op10 P P1 Leave after=op9 key=k:P1
+op op11 M M1 Add after=op4 key=k:M1 join=j:B:3 member=B
+op op12 B B1 Devices after=op11 key=k:B1 join=j:B:3 keys=B1:k:B1,B2:k:B2 revoke=-
+op op13 B B1 Leave after=op12 key=k:B1
+op op14 O O1 SetRole after=op12 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op15 B B1 Add after=op13,op14 key=k:B1 join=j:C:3 member=C
+op op16 O O1 Remove after=op3 key=k:O1 member=C
+op op17 B B1 SetRole after=op2 key=k:B1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op18 P P1 Add after=op4 key=k:P1 join=j:D:6 member=D
+op op19 D D1 Devices after=op18 key=k:D1 join=j:D:6 keys=D1:k:D1,D2:k:D2 revoke=-
+op op20 D D1 Leave after=op19 key=k:D1
+op op21 O O1 SetRole after=op19 key=k:O1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op22 D D1 Remove after=op20,op21 key=k:D1 member=N
+ask
+
+case random_40_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op3 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op10 O O1 Remove after=op5 key=k:O1 member=M
+op op11 O O1 Remove after=op3 key=k:O1 member=N
+op op12 N N1 SetRole after=op8 key=k:N1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+op op13 P P1 Add after=op11 key=k:P1 join=j:B:5 member=B
+op op14 B B1 Devices after=op13 key=k:B1 join=j:B:5 keys=B1:k:B1,B2:k:B2 revoke=-
+op op15 B B1 Leave after=op14 key=k:B1
+op op16 O O1 SetRole after=op14 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op17 B B1 Remove after=op15,op16 key=k:B1 member=N
+ask
+
+case random_41_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Add after=op8 key=k:M1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 M M1 Add after=op10 key=k:M1 join=j:C:2 member=C
+op op12 C C1 Devices after=op11 key=k:C1 join=j:C:2 keys=C1:k:C1,C2:k:C2 revoke=-
+op op13 C C1 Add after=op12 key=k:C1 join=j:D:3 member=D
+op op14 D D1 Devices after=op13 key=k:D1 join=j:D:3 keys=D1:k:D1,D2:k:D2 revoke=-
+op op15 M M1 Leave after=op14 key=k:M1
+op op16 M M1 Remove after=op15 key=k:M1 member=C
+ask
+
+case random_42_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 Remove after=op8 key=k:O1 member=N
+op op10 O O1 Remove after=op9 key=k:O1 member=P
+op op11 O O1 SetRole after=op10 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=member
+op op12 O O1 SetRole after=op11 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op13 P P1 Leave after=op12 key=k:P1
+op op14 P P1 Leave after=op13 key=k:P1
+op op15 N N1 Remove after=op14 key=k:N1 member=M
+op op16 M M1 Add after=op15 key=k:M1 join=j:B:8 member=B
+op op17 B B1 Devices after=op16 key=k:B1 join=j:B:8 keys=B1:k:B1,B2:k:B2 revoke=-
+ask
+
+case random_43_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op2 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=member
+op op10 P P1 Add after=op3 key=k:P1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 B B1 Leave after=op11 key=k:B1
+op op13 O O1 SetRole after=op11 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op14 B B1 Remove after=op12,op13 key=k:B1 member=N
+op op15 M M1 Add after=op5 key=k:M1 join=j:C:3 member=C
+op op16 C C1 Devices after=op15 key=k:C1 join=j:C:3 keys=C1:k:C1,C2:k:C2 revoke=-
+op op17 C C1 Leave after=op16 key=k:C1
+op op18 B B1 SetRole after=op16 key=k:B1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op19 C C1 Add after=op17,op18 key=k:C1 join=j:D:3 member=D
+op op20 B B2 Devices after=op3 key=k:B2 join=- keys=- revoke=B1
+op op21 P P1 Remove after=op12 key=k:P1 member=N
+op op22 N N2 Devices after=op5 key=k:N2 join=- keys=- revoke=N1
+ask
+
+case random_44_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Add after=op6 key=k:M1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 B B1 Leave after=op10 key=k:B1
+op op12 O O1 SetRole after=op10 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op13 O O1 SetRole after=op11 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=member
+op op14 O O1 SetRole after=op12 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+op op15 B B1 Add after=op14 key=k:B1 join=j:C:4 member=C
+op op16 C C1 Devices after=op15 key=k:C1 join=j:C:4 keys=C1:k:C1,C2:k:C2 revoke=-
+op op17 C C1 Leave after=op16 key=k:C1
+op op18 O O1 SetRole after=op16 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op19 M M1 Add after=op18 key=k:M1 join=j:D:5 member=D
+op op20 D D1 Devices after=op19 key=k:D1 join=j:D:5 keys=D1:k:D1,D2:k:D2 revoke=-
+op op21 D D1 Leave after=op20 key=k:D1
+op op22 C C1 SetRole after=op20 key=k:C1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op23 M M1 Add after=op21 key=k:M1 join=j:F:6 member=F
+op op24 F F1 Devices after=op23 key=k:F1 join=j:F:6 keys=F1:k:F1,F2:k:F2 revoke=-
+op op25 F F1 Leave after=op24 key=k:F1
+op op26 O O1 SetRole after=op24 key=k:O1 keys=F1:k:F1,F2:k:F2 member=F role=admin
+op op27 D D1 Remove after=op24 key=k:D1 member=C
+op op28 D D1 Remove after=op26 key=k:D1 member=P
+ask
+
+case random_45_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Leave after=op8 key=k:M1
+op op10 M M1 Remove after=op7 key=k:M1 member=N
+op op11 O O1 SetRole after=op7 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+op op12 N N1 Add after=op6 key=k:N1 join=j:B:4 member=B
+op op13 B B1 Devices after=op12 key=k:B1 join=j:B:4 keys=B1:k:B1,B2:k:B2 revoke=-
+op op14 B B1 Leave after=op13 key=k:B1
+op op15 P P1 SetRole after=op13 key=k:P1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op16 B B1 Mute after=op14,op15 key=k:B1 member=P
+op op17 N N1 Leave after=op5 key=k:N1
+op op18 N N2 Devices after=op5 key=k:N2 join=- keys=- revoke=N1
+ask
+
+case random_46_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op8 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=member
+op op10 N N1 Leave after=op9 key=k:N1
+op op11 P P1 Add after=op10 key=k:P1 join=j:B:3 member=B
+op op12 B B1 Devices after=op11 key=k:B1 join=j:B:3 keys=B1:k:B1,B2:k:B2 revoke=-
+op op13 O O1 SetRole after=op12 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op14 O O1 Remove after=op13 key=k:O1 member=B
+op op15 P P1 Add after=op14 key=k:P1 join=j:C:6 member=C
+op op16 C C1 Devices after=op15 key=k:C1 join=j:C:6 keys=C1:k:C1,C2:k:C2 revoke=-
+op op17 O O1 SetRole after=op16 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=member
+op op18 M M1 SetRole after=op17 key=k:M1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+ask
+
+case random_47_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 Remove after=op7 key=k:O1 member=N
+op op10 O O1 SetRole after=op9 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=member
+op op11 N N1 Add after=op5 key=k:N1 join=j:B:3 member=B
+op op12 B B1 Devices after=op11 key=k:B1 join=j:B:3 keys=B1:k:B1,B2:k:B2 revoke=-
+op op13 B B1 Leave after=op12 key=k:B1
+op op14 O O1 SetRole after=op12 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op15 B B1 Add after=op13,op14 key=k:B1 join=j:C:3 member=C
+op op16 B B1 Add after=op10 key=k:B1 join=j:D:4 member=D
+op op17 D D1 Devices after=op16 key=k:D1 join=j:D:4 keys=D1:k:D1,D2:k:D2 revoke=-
+op op18 D D1 Leave after=op17 key=k:D1
+op op19 O O1 SetRole after=op17 key=k:O1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op20 D D1 Add after=op18,op19 key=k:D1 join=j:E:4 member=E
+op op21 M M1 Remove after=op7 key=k:M1 member=E
+ask
+
+case random_48_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op8 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=member
+op op10 P P2 Devices after=op9 key=k:P2 join=- keys=- revoke=P1
+op op11 M M1 Add after=op10 key=k:M1 join=j:B:3 member=B
+op op12 B B1 Devices after=op11 key=k:B1 join=j:B:3 keys=B1:k:B1,B2:k:B2 revoke=-
+op op13 N N1 Add after=op12 key=k:N1 join=j:C:4 member=C
+op op14 O O1 SetRole after=op13 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=member
+op op15 N N1 Leave after=op14 key=k:N1
+op op16 B B1 Leave after=op15 key=k:B1
+op op17 C C1 Remove after=op16 key=k:C1 member=P
+ask
+
+case random_49_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Remove after=op8 key=k:M1 member=N
+op op10 P P1 Add after=op9 key=k:P1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 B B1 Leave after=op11 key=k:B1
+op op13 O O1 SetRole after=op11 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op14 B B1 SetRole after=op11 key=k:B1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op15 P P1 Remove after=op12 key=k:P1 member=B
+op op16 B B1 Add after=op15 key=k:B1 join=j:C:5 member=C
+op op17 C C1 Devices after=op16 key=k:C1 join=j:C:5 keys=C1:k:C1,C2:k:C2 revoke=-
+op op18 C C1 Leave after=op17 key=k:C1
+op op19 O O1 SetRole after=op17 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op20 C C1 Leave after=op19 key=k:C1
+op op21 N N1 Add after=op18 key=k:N1 join=j:D:7 member=D
+op op22 D D1 Devices after=op21 key=k:D1 join=j:D:7 keys=D1:k:D1,D2:k:D2 revoke=-
+op op23 D D1 Leave after=op22 key=k:D1
+op op24 O O1 SetRole after=op22 key=k:O1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+ask
+
+case random_50_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Add after=op8 key=k:M1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 B B1 Leave after=op10 key=k:B1
+op op12 O O1 SetRole after=op10 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op13 B B1 Remove after=op11,op12 key=k:B1 member=N
+op op14 N N1 Add after=op4 key=k:N1 join=j:C:2 member=C
+op op15 C C1 Devices after=op14 key=k:C1 join=j:C:2 keys=C1:k:C1,C2:k:C2 revoke=-
+op op16 C C1 Leave after=op15 key=k:C1
+op op17 B B1 SetRole after=op15 key=k:B1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op18 C C1 Mute after=op16,op17 key=k:C1 member=P
+op op19 P P1 Add after=op12 key=k:P1 join=j:D:3 member=D
+op op20 D D1 Devices after=op19 key=k:D1 join=j:D:3 keys=D1:k:D1,D2:k:D2 revoke=-
+op op21 D D1 Leave after=op20 key=k:D1
+op op22 O O1 SetRole after=op20 key=k:O1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op23 D D1 Add after=op21,op22 key=k:D1 join=j:E:3 member=E
+op op24 B B1 Add after=op12 key=k:B1 join=j:F:4 member=F
+op op25 F F1 Devices after=op24 key=k:F1 join=j:F:4 keys=F1:k:F1,F2:k:F2 revoke=-
+op op26 F F1 Leave after=op25 key=k:F1
+op op27 B B1 SetRole after=op25 key=k:B1 keys=F1:k:F1,F2:k:F2 member=F role=admin
+op op28 F F1 Remove after=op26,op27 key=k:F1 member=M
+op op29 E E1 Leave after=op18 key=k:E1
+ask
+
+case random_51_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 N N1 Remove after=op5 key=k:N1 member=M
+op op10 P P1 Leave after=op8 key=k:P1
+op op11 P P2 Devices after=op3 key=k:P2 join=- keys=- revoke=P1
+op op12 M M1 Add after=op3 key=k:M1 join=j:B:4 member=B
+op op13 B B1 Devices after=op12 key=k:B1 join=j:B:4 keys=B1:k:B1,B2:k:B2 revoke=-
+op op14 B B1 Leave after=op13 key=k:B1
+op op15 O O1 SetRole after=op13 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op16 B B1 Remove after=op14,op15 key=k:B1 member=P
+op op17 B B1 Remove after=op6 key=k:B1 member=N
+ask
+
+case random_52_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 P P1 Remove after=op8 key=k:P1 member=M
+op op10 O O1 SetRole after=op8 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op11 P P2 Devices after=op8 key=k:P2 join=- keys=- revoke=P1
+op op12 P P1 Add after=op9 key=k:P1 join=j:B:4 member=B
+op op13 B B1 Devices after=op12 key=k:B1 join=j:B:4 keys=B1:k:B1,B2:k:B2 revoke=-
+op op14 B B1 Leave after=op13 key=k:B1
+op op15 M M1 SetRole after=op13 key=k:M1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op16 B B1 SetRole after=op14 key=k:B1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op17 M M1 Remove after=op16 key=k:M1 member=P
+op op18 B B1 Remove after=op17 key=k:B1 member=N
+ask
+
+case random_53_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op8 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=member
+op op10 N N1 Add after=op8 key=k:N1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 B B1 Leave after=op11 key=k:B1
+op op13 O O1 SetRole after=op11 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op14 O O1 SetRole after=op13 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=member
+op op15 B B1 SetRole after=op13 key=k:B1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+op op16 B B1 SetRole after=op15 key=k:B1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+ask
+
+case random_54_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 P P1 Remove after=op6 key=k:P1 member=M
+op op10 O O1 Remove after=op7 key=k:O1 member=M
+op op11 O O1 SetRole after=op8 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op12 P P1 Remove after=op10 key=k:P1 member=N
+op op13 N N1 Remove after=op10 key=k:N1 member=P
+op op14 M M1 SetRole after=op12 key=k:M1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+ask
+
+case random_55_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 N N1 Leave after=op8 key=k:N1
+op op10 N N1 Leave after=op3 key=k:N1
+op op11 O O1 SetRole after=op5 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op12 P P2 Devices after=op10 key=k:P2 join=- keys=- revoke=P1
+op op13 M M1 SetRole after=op7 key=k:M1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op14 P P1 Leave after=op7 key=k:P1
+ask
+
+case random_56_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 N N1 Add after=op6 key=k:N1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 B B1 Leave after=op10 key=k:B1
+op op12 O O1 SetRole after=op10 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op13 B B1 SetRole after=op10 key=k:B1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op14 B B1 Add after=op13 key=k:B1 join=j:C:3 member=C
+op op15 C C1 Devices after=op14 key=k:C1 join=j:C:3 keys=C1:k:C1,C2:k:C2 revoke=-
+op op16 C C1 Leave after=op15 key=k:C1
+op op17 O O1 SetRole after=op15 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op18 B B1 Add after=op17 key=k:B1 join=j:D:4 member=D
+op op19 D D1 Devices after=op18 key=k:D1 join=j:D:4 keys=D1:k:D1,D2:k:D2 revoke=-
+op op20 D D1 Leave after=op19 key=k:D1
+op op21 O O1 SetRole after=op19 key=k:O1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op22 C C1 SetRole after=op21 key=k:C1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+op op23 P P2 Devices after=op21 key=k:P2 join=- keys=- revoke=P1
+op op24 C C1 Add after=op22 key=k:C1 join=j:E:7 member=E
+op op25 E E1 Devices after=op24 key=k:E1 join=j:E:7 keys=E1:k:E1,E2:k:E2 revoke=-
+op op26 E E1 Leave after=op25 key=k:E1
+op op27 N N1 SetRole after=op25 key=k:N1 keys=E1:k:E1,E2:k:E2 member=E role=admin
+op op28 F F1 Leave after=op25 key=k:F1
+op op29 F F1 Remove after=op28 key=k:F1 member=M
+ask
+
+case random_57_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 N N1 Add after=op8 key=k:N1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 O O1 SetRole after=op10 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=member
+op op12 B B1 Add after=op11 key=k:B1 join=j:C:3 member=C
+op op13 C C1 Devices after=op12 key=k:C1 join=j:C:3 keys=C1:k:C1,C2:k:C2 revoke=-
+op op14 O O1 SetRole after=op13 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op15 B B1 Add after=op14 key=k:B1 join=j:D:5 member=D
+op op16 D D1 Devices after=op15 key=k:D1 join=j:D:5 keys=D1:k:D1,D2:k:D2 revoke=-
+op op17 M M1 Remove after=op16 key=k:M1 member=D
+op op18 M M1 Add after=op17 key=k:M1 join=j:E:7 member=E
+ask
+
+case random_58_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 Remove after=op8 key=k:O1 member=N
+op op10 P P1 Add after=op9 key=k:P1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 O O1 SetRole after=op11 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op13 B B2 Devices after=op12 key=k:B2 join=- keys=- revoke=B1
+op op14 M M1 Leave after=op13 key=k:M1
+op op15 M M1 SetRole after=op14 key=k:M1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+ask
+
+case random_59_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Add after=op8 key=k:M1 join=j:B:1 member=B
+op op10 O O1 SetRole after=op9 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=member
+op op11 O O1 SetRole after=op10 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op12 P P1 Remove after=op11 key=k:P1 member=M
+op op13 M M2 Devices after=op12 key=k:M2 join=- keys=- revoke=M1
+ask
+
+case random_60_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 N N1 Add after=op8 key=k:N1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 B B1 Add after=op10 key=k:B1 join=j:C:2 member=C
+op op12 C C1 Devices after=op11 key=k:C1 join=j:C:2 keys=C1:k:C1,C2:k:C2 revoke=-
+op op13 P P1 Add after=op12 key=k:P1 join=j:D:3 member=D
+op op14 D D1 Devices after=op13 key=k:D1 join=j:D:3 keys=D1:k:D1,D2:k:D2 revoke=-
+op op15 O O1 SetRole after=op14 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op16 D D1 Add after=op15 key=k:D1 join=j:E:5 member=E
+op op17 E E1 Devices after=op16 key=k:E1 join=j:E:5 keys=E1:k:E1,E2:k:E2 revoke=-
+op op18 E E1 Add after=op17 key=k:E1 join=j:F:6 member=F
+op op19 F F1 Devices after=op18 key=k:F1 join=j:F:6 keys=F1:k:F1,F2:k:F2 revoke=-
+op op20 E E1 Leave after=op19 key=k:E1
+op op21 N N1 Leave after=op20 key=k:N1
+ask
+
+case random_61_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 P P1 Leave after=op2 key=k:P1
+op op10 N N1 Leave after=op6 key=k:N1
+op op11 P P1 Add after=op6 key=k:P1 join=j:B:3 member=B
+op op12 B B1 Devices after=op11 key=k:B1 join=j:B:3 keys=B1:k:B1,B2:k:B2 revoke=-
+op op13 B B1 Leave after=op12 key=k:B1
+op op14 O O1 SetRole after=op12 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op15 B B1 Mute after=op13,op14 key=k:B1 member=M
+op op16 M M2 Devices after=op9 key=k:M2 join=- keys=- revoke=M1
+op op17 B B1 Remove after=op16 key=k:B1 member=P
+op op18 P P1 Remove after=op6 key=k:P1 member=B
+op op19 B B1 Leave after=op2 key=k:B1
+op op20 M M1 Remove after=op2 key=k:M1 member=B
+ask
+
+case random_62_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op6 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+op op10 P P1 Add after=op9 key=k:P1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 B B1 Leave after=op11 key=k:B1
+op op13 P P1 SetRole after=op11 key=k:P1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op14 M M1 Add after=op13 key=k:M1 join=j:C:3 member=C
+op op15 C C1 Devices after=op14 key=k:C1 join=j:C:3 keys=C1:k:C1,C2:k:C2 revoke=-
+op op16 C C1 Leave after=op15 key=k:C1
+op op17 P P1 SetRole after=op15 key=k:P1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op18 B B1 SetRole after=op15 key=k:B1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op19 N N1 Remove after=op17 key=k:N1 member=B
+op op20 C C1 Leave after=op19 key=k:C1
+ask
+
+case random_63_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 N N1 Add after=op8 key=k:N1 join=j:B:1 member=B
+op op10 M M1 Add after=op9 key=k:M1 join=j:C:2 member=C
+op op11 C C1 Devices after=op10 key=k:C1 join=j:C:2 keys=C1:k:C1,C2:k:C2 revoke=-
+op op12 N N1 Add after=op11 key=k:N1 join=j:D:3 member=D
+op op13 D D1 Devices after=op12 key=k:D1 join=j:D:3 keys=D1:k:D1,D2:k:D2 revoke=-
+op op14 N N2 Devices after=op13 key=k:N2 join=- keys=- revoke=N1
+op op15 M M1 Add after=op14 key=k:M1 join=j:E:5 member=E
+op op16 E E1 Devices after=op15 key=k:E1 join=j:E:5 keys=E1:k:E1,E2:k:E2 revoke=-
+ask
+
+case random_64_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 P P2 Devices after=op4 key=k:P2 join=- keys=- revoke=P1
+op op10 M M1 Leave after=op7 key=k:M1
+op op11 M M1 Remove after=op8 key=k:M1 member=P
+op op12 P P1 Add after=op8 key=k:P1 join=j:B:4 member=B
+op op13 B B1 Devices after=op12 key=k:B1 join=j:B:4 keys=B1:k:B1,B2:k:B2 revoke=-
+op op14 B B1 Leave after=op13 key=k:B1
+op op15 O O1 SetRole after=op13 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op16 B B1 Remove after=op14,op15 key=k:B1 member=P
+op op17 O O1 SetRole after=op8 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op18 N N1 Add after=op17 key=k:N1 join=j:C:6 member=C
+op op19 C C1 Devices after=op18 key=k:C1 join=j:C:6 keys=C1:k:C1,C2:k:C2 revoke=-
+op op20 C C1 Leave after=op19 key=k:C1
+op op21 O O1 SetRole after=op19 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op22 C C1 Remove after=op20,op21 key=k:C1 member=P
+op op23 P P1 Remove after=op5 key=k:P1 member=C
+op op24 M M1 Add after=op12 key=k:M1 join=j:D:8 member=D
+op op25 D D1 Devices after=op24 key=k:D1 join=j:D:8 keys=D1:k:D1,D2:k:D2 revoke=-
+op op26 D D1 Leave after=op25 key=k:D1
+op op27 C C1 SetRole after=op25 key=k:C1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op28 D D1 Add after=op26,op27 key=k:D1 join=j:E:8 member=E
+ask
+
+case random_65_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Add after=op6 key=k:M1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 B B1 Leave after=op10 key=k:B1
+op op12 O O1 SetRole after=op10 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op13 C C1 Add after=op11 key=k:C1 join=j:D:2 member=D
+op op14 D D1 Devices after=op13 key=k:D1 join=j:D:2 keys=D1:k:D1,D2:k:D2 revoke=-
+op op15 D D1 Leave after=op14 key=k:D1
+op op16 B B1 SetRole after=op14 key=k:B1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op17 N N1 Remove after=op14 key=k:N1 member=C
+op op18 D D1 Remove after=op16 key=k:D1 member=B
+op op19 O O1 SetRole after=op16 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=member
+op op20 B B1 SetRole after=op17 key=k:B1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op21 O O1 SetRole after=op19 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=member
+ask
+
+case random_66_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 P P1 Add after=op7 key=k:P1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 B B1 Leave after=op10 key=k:B1
+op op12 O O1 SetRole after=op10 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op13 B B1 SetRole after=op10 key=k:B1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op14 B B1 Remove after=op11 key=k:B1 member=N
+op op15 B B1 Leave after=op13 key=k:B1
+op op16 P P1 Add after=op14 key=k:P1 join=j:C:5 member=C
+op op17 C C1 Devices after=op16 key=k:C1 join=j:C:5 keys=C1:k:C1,C2:k:C2 revoke=-
+op op18 C C1 Leave after=op17 key=k:C1
+op op19 M M1 SetRole after=op17 key=k:M1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op20 P P1 Add after=op17 key=k:P1 join=j:E:6 member=E
+op op21 E E1 Devices after=op20 key=k:E1 join=j:E:6 keys=E1:k:E1,E2:k:E2 revoke=-
+op op22 E E1 Leave after=op21 key=k:E1
+op op23 C C1 SetRole after=op21 key=k:C1 keys=E1:k:E1,E2:k:E2 member=E role=admin
+op op24 P P1 Add after=op23 key=k:P1 join=j:F:7 member=F
+op op25 F F1 Devices after=op24 key=k:F1 join=j:F:7 keys=F1:k:F1,F2:k:F2 revoke=-
+op op26 F F1 Leave after=op25 key=k:F1
+op op27 O O1 SetRole after=op25 key=k:O1 keys=F1:k:F1,F2:k:F2 member=F role=admin
+ask
+
+case random_67_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 P P1 Leave after=op8 key=k:P1
+op op10 N N1 Add after=op9 key=k:N1 join=j:B:2 member=B
+op op11 N N1 Leave after=op10 key=k:N1
+op op12 O O1 SetRole after=op11 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+op op13 B B1 Add after=op12 key=k:B1 join=j:C:5 member=C
+op op14 C C1 Devices after=op13 key=k:C1 join=j:C:5 keys=C1:k:C1,C2:k:C2 revoke=-
+ask
+
+case random_68_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Add after=op8 key=k:M1 join=j:B:1 member=B
+op op10 M M1 Add after=op9 key=k:M1 join=j:C:2 member=C
+op op11 C C1 Devices after=op10 key=k:C1 join=j:C:2 keys=C1:k:C1,C2:k:C2 revoke=-
+op op12 P P2 Devices after=op11 key=k:P2 join=- keys=- revoke=P1
+op op13 O O1 SetRole after=op12 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+op op14 M M1 Leave after=op13 key=k:M1
+op op15 M M1 Leave after=op14 key=k:M1
+op op16 C C1 Add after=op15 key=k:C1 join=j:D:7 member=D
+op op17 D D1 Devices after=op16 key=k:D1 join=j:D:7 keys=D1:k:D1,D2:k:D2 revoke=-
+op op18 O O1 SetRole after=op17 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+ask
+
+case random_69_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Remove after=op6 key=k:M1 member=P
+op op10 N N1 Add after=op9 key=k:N1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 B B1 Leave after=op11 key=k:B1
+op op13 O O1 SetRole after=op11 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op14 M M1 Remove after=op11 key=k:M1 member=B
+op op15 P P1 Add after=op14 key=k:P1 join=j:C:4 member=C
+op op16 C C1 Devices after=op15 key=k:C1 join=j:C:4 keys=C1:k:C1,C2:k:C2 revoke=-
+op op17 C C1 Leave after=op16 key=k:C1
+op op18 O O1 SetRole after=op16 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op19 O O1 Remove after=op18 key=k:O1 member=N
+op op20 P P1 Remove after=op18 key=k:P1 member=N
+op op21 N N1 Add after=op20 key=k:N1 join=j:D:7 member=D
+op op22 D D1 Devices after=op21 key=k:D1 join=j:D:7 keys=D1:k:D1,D2:k:D2 revoke=-
+op op23 D D1 Leave after=op22 key=k:D1
+op op24 C C1 SetRole after=op22 key=k:C1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+ask
+
+case random_70_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 P P1 Add after=op8 key=k:P1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 B B1 Add after=op10 key=k:B1 join=j:C:2 member=C
+op op12 C C1 Devices after=op11 key=k:C1 join=j:C:2 keys=C1:k:C1,C2:k:C2 revoke=-
+op op13 N N1 Add after=op12 key=k:N1 join=j:D:3 member=D
+op op14 N N1 Leave after=op13 key=k:N1
+op op15 C C1 Add after=op14 key=k:C1 join=j:E:5 member=E
+op op16 E E1 Devices after=op15 key=k:E1 join=j:E:5 keys=E1:k:E1,E2:k:E2 revoke=-
+op op17 O O1 SetRole after=op16 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op18 M M2 Devices after=op17 key=k:M2 join=- keys=- revoke=M1
+op op19 E E1 Add after=op18 key=k:E1 join=j:F:8 member=F
+op op20 M M1 Remove after=op19 key=k:M1 member=C
+ask
+
+case random_71_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 N N1 Leave after=op7 key=k:N1
+op op10 N N1 Remove after=op7 key=k:N1 member=P
+op op11 M M2 Devices after=op10 key=k:M2 join=- keys=- revoke=M1
+op op12 N N2 Devices after=op9 key=k:N2 join=- keys=- revoke=N1
+op op13 P P1 Remove after=op10 key=k:P1 member=N
+op op14 O O1 SetRole after=op13 key=k:O1 keys=N1:k:N1,N2:k:N2 member=N role=member
+op op15 P P2 Devices after=op12 key=k:P2 join=- keys=- revoke=P1
+ask
+
+case random_72_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 P P1 Remove after=op8 key=k:P1 member=M
+op op10 P P1 Remove after=op9 key=k:P1 member=M
+op op11 P P1 Leave after=op10 key=k:P1
+op op12 M M1 Remove after=op11 key=k:M1 member=P
+op op13 P P2 Devices after=op12 key=k:P2 join=- keys=- revoke=P1
+ask
+
+case random_73_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 P P1 Add after=op6 key=k:P1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 B B1 Leave after=op10 key=k:B1
+op op12 O O1 SetRole after=op10 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op13 M M1 Add after=op12 key=k:M1 join=j:C:2 member=C
+op op14 C C1 Devices after=op13 key=k:C1 join=j:C:2 keys=C1:k:C1,C2:k:C2 revoke=-
+op op15 C C1 Leave after=op14 key=k:C1
+op op16 O O1 SetRole after=op14 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op17 P P1 Add after=op14 key=k:P1 join=j:E:3 member=E
+op op18 E E1 Devices after=op17 key=k:E1 join=j:E:3 keys=E1:k:E1,E2:k:E2 revoke=-
+op op19 E E1 Leave after=op18 key=k:E1
+op op20 O O1 SetRole after=op18 key=k:O1 keys=E1:k:E1,E2:k:E2 member=E role=admin
+op op21 O O1 SetRole after=op19 key=k:O1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op22 D D1 Add after=op19 key=k:D1 join=j:F:5 member=F
+op op23 F F1 Devices after=op22 key=k:F1 join=j:F:5 keys=F1:k:F1,F2:k:F2 revoke=-
+op op24 F F1 Leave after=op23 key=k:F1
+op op25 O O1 SetRole after=op23 key=k:O1 keys=F1:k:F1,F2:k:F2 member=F role=admin
+op op26 F F2 Devices after=op24 key=k:F2 join=- keys=- revoke=F1
+op op27 C C1 Remove after=op24 key=k:C1 member=F
+op op28 D D1 Remove after=op26 key=k:D1 member=P
+op op29 D D1 Remove after=op26 key=k:D1 member=N
+ask
+
+case random_74_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Add after=op8 key=k:M1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 N N1 Leave after=op10 key=k:N1
+op op12 N N1 Leave after=op11 key=k:N1
+op op13 O O1 SetRole after=op12 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=member
+op op14 O O1 SetRole after=op13 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=member
+op op15 P P1 Add after=op14 key=k:P1 join=j:C:6 member=C
+op op16 C C1 Devices after=op15 key=k:C1 join=j:C:6 keys=C1:k:C1,C2:k:C2 revoke=-
+op op17 P P1 Add after=op16 key=k:P1 join=j:D:7 member=D
+op op18 D D1 Devices after=op17 key=k:D1 join=j:D:7 keys=D1:k:D1,D2:k:D2 revoke=-
+op op19 N N1 Leave after=op18 key=k:N1
+op op20 N N1 Add after=op19 key=k:N1 join=j:E:9 member=E
+ask
+
+case random_75_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 Remove after=op5 key=k:O1 member=P
+op op10 N N1 Add after=op5 key=k:N1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 B B1 Leave after=op11 key=k:B1
+op op13 O O1 SetRole after=op11 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op14 B B1 Mute after=op12,op13 key=k:B1 member=N
+op op15 O O1 SetRole after=op12 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op16 P P1 Remove after=op13 key=k:P1 member=M
+op op17 B B1 SetRole after=op8 key=k:B1 keys=N1:k:N1,N2:k:N2 member=N role=admin
+ask
+
+case random_76_honest
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Remove after=op8 key=k:M1 member=P
+op op10 M M1 Leave after=op9 key=k:M1
+op op11 O O1 SetRole after=op10 key=k:O1 keys=P1:k:P1,P2:k:P2 member=P role=admin
+op op12 N N1 Add after=op11 key=k:N1 join=j:B:4 member=B
+op op13 B B1 Devices after=op12 key=k:B1 join=j:B:4 keys=B1:k:B1,B2:k:B2 revoke=-
+op op14 N N1 Remove after=op13 key=k:N1 member=B
+op op15 M M1 Remove after=op14 key=k:M1 member=B
+op op16 P P1 Leave after=op15 key=k:P1
+op op17 O O1 SetRole after=op16 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op18 N N1 Remove after=op17 key=k:N1 member=M
+ask
+
+case random_77_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 N N1 Add after=op8 key=k:N1 join=j:B:1 member=B
+op op10 B B1 Devices after=op9 key=k:B1 join=j:B:1 keys=B1:k:B1,B2:k:B2 revoke=-
+op op11 B B1 Leave after=op10 key=k:B1
+op op12 O O1 SetRole after=op10 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op13 M M1 Add after=op12 key=k:M1 join=j:D:2 member=D
+op op14 D D1 Devices after=op13 key=k:D1 join=j:D:2 keys=D1:k:D1,D2:k:D2 revoke=-
+op op15 D D1 Leave after=op14 key=k:D1
+op op16 O O1 SetRole after=op14 key=k:O1 keys=D1:k:D1,D2:k:D2 member=D role=admin
+op op17 E E1 Add after=op16 key=k:E1 join=j:F:3 member=F
+op op18 F F1 Devices after=op17 key=k:F1 join=j:F:3 keys=F1:k:F1,F2:k:F2 revoke=-
+op op19 F F1 Leave after=op18 key=k:F1
+op op20 B B1 SetRole after=op18 key=k:B1 keys=F1:k:F1,F2:k:F2 member=F role=admin
+op op21 D D1 Leave after=op19 key=k:D1
+op op22 F F1 Leave after=op21 key=k:F1
+op op23 C C1 Leave after=op20 key=k:C1
+op op24 D D1 SetRole after=op23 key=k:D1 keys=F1:k:F1,F2:k:F2 member=F role=admin
+ask
+
+case random_78_beside
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 M M1 Remove after=op8 key=k:M1 member=P
+op op10 P P1 Remove after=op9 key=k:P1 member=N
+op op11 O O1 SetRole after=op10 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op12 P P1 Add after=op11 key=k:P1 join=j:B:4 member=B
+op op13 B B1 Devices after=op12 key=k:B1 join=j:B:4 keys=B1:k:B1,B2:k:B2 revoke=-
+op op14 B B1 Leave after=op13 key=k:B1
+op op15 O O1 SetRole after=op13 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op16 O O1 SetRole after=op15 key=k:O1 keys=B1:k:B1,B2:k:B2 member=B role=member
+ask
+
+case random_79_back
+op op0 O O1 Create after=- key=k:O1 name=g
+op op1 O O1 Devices after=op0 key=k:O1 join=- keys=O1:k:O1,O2:k:O2 revoke=-
+op op2 O O1 SetPolicy after=op1 key=k:O1 add_members=all
+op op3 O O1 Add after=op2 key=k:O1 join=j:M member=M
+op op4 M M1 Devices after=op3 key=k:M1 join=j:M keys=M1:k:M1,M2:k:M2 revoke=-
+op op5 O O1 Add after=op4 key=k:O1 join=j:N member=N
+op op6 N N1 Devices after=op5 key=k:N1 join=j:N keys=N1:k:N1,N2:k:N2 revoke=-
+op op7 O O1 Add after=op6 key=k:O1 join=j:P member=P
+op op8 P P1 Devices after=op7 key=k:P1 join=j:P keys=P1:k:P1,P2:k:P2 revoke=-
+op op9 O O1 SetRole after=op3 key=k:O1 keys=M1:k:M1,M2:k:M2 member=M role=admin
+op op10 M M1 Add after=op4 key=k:M1 join=j:B:2 member=B
+op op11 B B1 Devices after=op10 key=k:B1 join=j:B:2 keys=B1:k:B1,B2:k:B2 revoke=-
+op op12 B B1 Leave after=op11 key=k:B1
+op op13 M M1 SetRole after=op11 key=k:M1 keys=B1:k:B1,B2:k:B2 member=B role=admin
+op op14 B B1 Remove after=op12,op13 key=k:B1 member=P
+op op15 M M2 Devices after=op3 key=k:M2 join=- keys=- revoke=M1
+op op16 B B1 Add after=op2 key=k:B1 join=j:C:4 member=C
+op op17 C C1 Devices after=op16 key=k:C1 join=j:C:4 keys=C1:k:C1,C2:k:C2 revoke=-
+op op18 C C1 Leave after=op17 key=k:C1
+op op19 M M1 SetRole after=op17 key=k:M1 keys=C1:k:C1,C2:k:C2 member=C role=admin
+op op20 C C1 Remove after=op18,op19 key=k:C1 member=B
+op op21 C C1 Leave after=op9 key=k:C1
+op op22 O O1 Remove after=op13 key=k:O1 member=P
+op op23 P P1 Remove after=op3 key=k:P1 member=C
+op op24 P P1 Remove after=op7 key=k:P1 member=N
+ask

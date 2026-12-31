@@ -24,6 +24,8 @@ from model import Log
 READ = {"V11": K.V11, "V12": K.V12, "V12on": K.V12_ON}
 if "v" in sys.argv:                    # (iv) on and my (v) in place of V12 off
     READ["V12"] = K.V12_V
+if "13" in sys.argv:                   # V13 in place of V12 off
+    READ["V12"] = K.V13
 if "bare" in sys.argv:                 # V11 without its third sentence and without (i): what (i) is for
     READ["V12on"] = K.replace(K.V11, against_effect=False)
 
