@@ -729,6 +729,12 @@ The mobile renderer passes the surface configuration required by the locked vers
 - **With `HP_NETSIM_DHT=real`** `a_client_that_restarts_three_times_within_the_timeout_gets_its_tags_again` fails in 4 of 6 seeds, without this change too: its control wants three restarts within 30 s, and with the DHT's measured times they take longer.
 - **Not touched:** an announcement that fails waits for the next round, as before. The ports of tags that were announced before a port mapping came are right only from the next round on.
 
+**A message doesn't wait behind everything else in the engine's queue (orch's implementor, 2026-12-31, for `orch/train-6`).** `engine/inputs.rs` in `hp-node`, `Engine::take_round`; M3 §5.2. No wire change, no store change.
+- **What was wrong:** during a restore's pull a slow device's engine is busy without a break (15.9: 0.87 s a round, some 200 inputs left behind it). A message waited there twice, as a command and as a bundle that had its stamp: 2 to 3 of the 3.3 to 4.3 s that it took.
+- **Now** each round empties the channel into the engine's own queue. The app's commands and what is minted go ahead, in a round of their own; the next round takes others too. A command that stops, leaves, revokes, blocks, restores or links passes nothing, and nothing later passes it. `heard_to` is set only when both queues are empty.
+- **Measured** (M10's paced run at the slow end of 2018, 1 251 contacts, ten online, one run each): the four messages of one bundle were made 2.6, 2.3, 2.3 and 2.3 s after they were written, before 3.7, 3.3, 3.3 and 4.3 s; the first message with its setup for two devices after 12.9 s, before 16.1 s.
+- **Ran (Windows, release; passed/failed/ignored):** `hp-node` whole 803/0/7, once with `--all-features` and once with `crash-points` alone; clippy on `hp-node`, `hp-identity`, `hp-net`, `hp-netsim`. Each of five rules was taken out in turn, and each was caught. *Not run:* `hp-netsim`, debug, Linux.
+
 **What the user writes gets its stamps first (orch's implementor, 2026-12-31, for `orch/train-6`).** `stamps.rs` in `hp-node` (it replaces `late.rs` and `engine/sim_turns.rs`); `Minter`, `Whom`, `Revoked` in `engine.rs`; M4 §15.15, "whose postage is minted next". No wire change, no store change.
 - **What was wrong:** each step's bundles were minted by a task of their own, and tasks that overlapped shared the processor. After a restore the notices to all contacts stood between the stamps of a user's first message.
 - **Now** one queue holds all stamps, by rank: the user's own first, then what strangers cause (by turns between them), a revocation to the contacts, everything else, the notices, the backup, late stamps. A rank that waited 60 s gets one stamp.
@@ -747,7 +753,7 @@ The mobile renderer passes the surface configuration required by the locked vers
 - **Known gap:** the notices to 1 250 contacts take about 13 min there.
 - **The command,** alone on the machine: `HP_NETSIM_DHT=real HP_M10_PROFILE=2018-slow HP_M10_MINUTES=60 cargo test --release -p hp-netsim --test app -- --ignored --test-threads=1 --nocapture m10_restore_speed`. `HP_M10_ONLINE`, `SEND`, `PACED` and `LATE` are in the test's comment. It says each minute how far it is.
 - **The model was wrong twice,** and both are cured: bursts of stamps that overlapped had the whole phone each, and a stamp's time went by how fast the test PC was in the test's first second. The tables of first contacts on slowed phones (M4, M4c, M5a step 8) carry a mark until they are run again.
-- **Open, in orch's order:** one bundle takes 4 to 7 s during the pull; whether late stamps go to backup pieces that the mailbox has confirmed.
+- **Open:** whether late stamps go to backup pieces that the mailbox has confirmed.
 
 **The first full run, on the PC with a DHT that answers at once (orch's implementor, 2026-12-29).** With train 4's engine (0f2e5d8d) and nobody online the restored device had the keys of the 32 most active contacts after 8.0 s and of all 1 251 after 62.8 s; the last of 1 250 notices was stamped after 104.9 s. `main` gave 8.2, 61.2 and 103.6 s. One run each. `crates/hp-netsim/tests/app/restore_speed.rs`, the ignored test `m10_restore_speed` (command and settings in its comment). The table is in `docs/reports/M5a.md`, "M10".
 

@@ -250,6 +250,13 @@ impl<T> Stamps<T> {
         self.open() == 0
     }
 
+    /// Whether nothing is being minted, waits or is about to come.
+    #[cfg(test)]
+    pub(crate) fn done(&self) -> bool {
+        let st = self.state();
+        !st.worker && st.held == 0
+    }
+
     /// How many wait in the queue; what is about to come doesn't count.
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {

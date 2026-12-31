@@ -237,7 +237,8 @@ The base rate is the share of the bundles a mailbox receives that came first-han
 | from 208, which didn't know the new device yet | 60.9 s | 20 | 13.2 s |
 | from 625, which knew it | 300.4 s | 1 | 1.1 s |
 
-- One bundle took 4 to 7 s during the pull, though its stamp takes half a second. Why is open.
+- One bundle took 4 to 7 s during the pull, though its stamp takes half a second. It waited in the engine's queue twice, behind what came for the pull. **Since then the user's commands and stamped bundles go ahead** (M3 §5.2; 15:58, right stamp rate, one run): the four messages of one bundle were there after 2.8, 2.3, 2.4 and 2.3 s, the first one after 12.9 s and on the second device after 13.0 s, the one from 208 after 7.5 s. Without that, but with the right rate: 3.8, 3.3, 3.3 and 5.3 s, and 16.1 s for the first. In the run of 15:58 the 32 most active had their keys after 52.3 s, all after 341.7 s, and the last notice was stamped after 741.0 s.
+- **The next place to look, if the pull ever has to be faster:** the engine's commits. They go by the contacts' object pieces: 1.3 ms of the PC's work for each, some 21 ms on that phone. A contact has about 4.5, so some 90 ms, half of what the pull takes for each. Whether that is checking signatures, the store or the disk is open.
 
 **A first message among the notices** (from 330 s on, to contacts without a session; until all its bundles are made; one run each):
 
@@ -249,7 +250,7 @@ The base rate is the share of the bundles a mailbox receives that came first-han
 | 40 (two devices) | 65.0 s | **21.3 s** |
 | 20 | 33.6 s | **9.0 s** |
 
-**The limit under load:** 32 first messages at once took 1 392 stamps, and the last had left after 22.7 min (before the stamps' order, with stamps a third too long). No case from life. Every message that had left within 10 min took 22 stamps for each device. The 15 that hadn't took 41: a setup that nobody has answered after 10 min goes once more (M1b §3.7 rule 4), and here the first copy was still waiting for its stamps.
+**The limit under load:** 32 first messages at once took 1 392 stamps, and the last had left after 22.7 min (before the stamps' order, with stamps a third too long). No case from life. Every message that had left within 10 min took 22 stamps for each device. The 15 that hadn't took 41: a setup that nobody has answered after 10 min goes once more (M1b §3.7 rule 4), and here the first copy was still waiting for its stamps. With the stamps' order and the right rate (13:04) all 32 had left after 437.6 s, with 1 013 stamps and none of the setups twice; the 32 most active had their keys after 62.3 s, all after 528.1 s.
 
 **Not looked into:** in one of the three first runs with nobody online a contact that came back had its message at the restored device only after 62.4 s, the others after 5 to 37 s.
 

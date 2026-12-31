@@ -682,15 +682,15 @@ fn an_answer_that_lies_in_the_engines_queue_is_waited_for() {
     let (ask, keys) = asks.into_iter().find_map(|c| if let NetCmd::ReadBeacon { ask, keys } = c { Some((ask, keys)) } else { None }).expect("the read");
     let (at, (seq, v)) = keys.iter().enumerate().find_map(|(at, k)| Some((at, net.items.get(k)?))).expect("E's item");
     // the queue is empty now, and then it fills
-    p.m.e.take_round(EngineInput::Tick, &mut mpsc::unbounded_channel().1);
+    p.m.e.take_round(Some(EngineInput::Tick), &mut mpsc::unbounded_channel().1);
     let mut rx = queue(EngineInput::Net(NetEvent::BeaconItem { ask, at, seq: *seq, value: Sealed(v.clone()) }));
     let now = net.at(&p.clock, t + crate::beacon::READ_WAIT_MS + 1_000);
     p.m.round(&mut rx);
-    assert!(!rx.is_empty(), "the answer still waits");
+    assert!(p.m.waits(&rx), "the answer still waits");
     p.m.e.beacon_work(true, now);
     assert!(p.m.live().beacon.reader.busy(&ek), "and so does its read");
     p.m.round(&mut rx);
-    assert!(rx.is_empty());
+    assert!(!p.m.waits(&rx));
     let asks = p.m.e.beacon_work(true, now);
     assert!(asks.iter().any(|c| matches!(c, NetCmd::AskObject { from: Holder::Anchor(a), .. } if a.node_key == [E; 32])), "the object is asked for");
 }

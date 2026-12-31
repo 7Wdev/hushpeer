@@ -352,6 +352,8 @@ loop:
       result returns as an EngineInput (BundlesBuilt)
 ```
 
+- **What the user waits for goes ahead** (orch, 2026-12-31; `engine/inputs.rs`): the app's commands and what comes back from minting are taken before all else that waits, in the order they came, in an iteration of their own. The next iteration takes others too. On a slow device in a restore's pull a message waited 2 to 3 s behind other inputs, once as a command and once as a stamped bundle.
+  - *What passes nothing:* a command that stops, leaves, revokes, blocks, restores or links something, and whatever else isn't named in `passes`. What came before it is taken in before it, and no later command passes it. So the order among commands stays.
 - **One tick an iteration** (2026-12-30): of the ticks that wait, an iteration takes one, after all else that it takes. The timer sends one every 250 ms, whether the last was done or not, so a device whose tick takes longer would fall further and further behind.
 - **Receiving.** A burst of incoming bundles is processed in one iteration. Routing acks (`AckProduced`) reach the router only after the commit (M1b §11).
 - **The relay transaction comes before the frames** (M5a §5.3, 2026-12-23), also when an iteration had nothing to commit on the main DB, and at the tick. What a neighbour has seen of a bundle, a stop must not undo. If it fails, its frames wait for the next one, and no more are pulled meanwhile (`Engine::store_and_flush`). What it writes: M5a §5.4, "Written: what has changed".
