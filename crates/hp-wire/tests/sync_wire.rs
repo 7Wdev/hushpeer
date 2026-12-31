@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use common::*;
 use hp_wire::backup::*;
+use hp_wire::block::Marks;
 use hp_wire::consts::*;
 use hp_wire::devrecord::*;
 use hp_wire::identity::{AddressKeySet, OwnAddressKeySet, SecretKey32};
@@ -46,6 +47,7 @@ fn contact() -> ContactRow {
         origin_invite_tag: Some(pat(0x43)),
         added_ms: 1_770_000_000_001,
         reintro_secret: Some(sk(0x44)),
+        unanswered: false,
     }
 }
 
@@ -55,6 +57,7 @@ fn invite() -> InviteRow {
         kind: 2,
         seed: sk(0x51),
         access_key: Some(sk(0x52)),
+        key_secret: Some(sk(0x55)),
         label: UserText(b"conference badge".to_vec()),
         created_ms: 1_770_000_000_002,
         expiry_min: 0,
@@ -106,13 +109,49 @@ fn aks_list() -> SyncList {
     }
 }
 
+fn block() -> BlockOp {
+    let mut told = vec![pat::<16>(0x57), pat(0x58)];
+    told.sort();
+    BlockOp { account_id: pat(0x45), blocked_ms: 1_770_000_000_003, source: 1, again: true, secret: sk(0x56), told }
+}
+
+/// A key's number, with its kind on top.
+const GIVEN: u32 = 0x1234_5678;
+const PUBLIC: u32 = 1 << 30 | 0x0234_5678;
+
+fn came(way: Way) -> SyncBody {
+    SyncBody::Came { account_id: pat(0x40), at_ms: 1_770_000_000_020, way }
+}
+
+fn by_friend() -> Way {
+    Way::Friend { friend: pat(0x59), day: 20_452, n: 9, named: true }
+}
+
+fn shared() -> LinkShared {
+    LinkShared { number: GIVEN, link: pat(0x50), shared_ms: 1_770_000_000_021, public: false, to: SharedTo::Account(pat(0x40)), app: UserText(b"WhatsApp".to_vec()), note: UserText(b"for Bea".to_vec()) }
+}
+
+fn door_places() -> DoorPlaces {
+    let mut p = Box::new([([0u8; 8], 0u32); MARK_SLOTS]);
+    for (i, x) in p.iter_mut().enumerate() {
+        x.0 = pat(0x5A + i as u8);
+        x.0[0] = 2 * i as u8;
+        x.1 = 20_452 + i as u32;
+    }
+    DoorPlaces::new(p).unwrap()
+}
+
+fn blocked_by(state: BlockedState) -> SyncBody {
+    SyncBody::BlockedBy { account_id: pat(0x40), s_id: pat(0x5B), day: 20_453, state }
+}
+
 fn bodies() -> Vec<(&'static str, SyncBody)> {
     vec![
         ("sync_contact_added", SyncBody::ContactAdded(ContactAdded { row: contact(), manifest: manifest_max(), aks: vec![aks(2), aks(1)] })),
         ("sync_contact_prekey", SyncBody::ContactPrekey { account_id: pat(0x40), record: prekey() }),
         ("sync_contact_update", SyncBody::ContactUpdate { account_id: pat(0x40), nickname: UserText(b"Bee".to_vec()), verified: true }),
         ("sync_contact_removed", SyncBody::ContactRemoved { account_id: pat(0x40) }),
-        ("sync_block", SyncBody::Block { account_id: pat(0x45), blocked_ms: 1_770_000_000_003, source: 1 }),
+        ("sync_block", SyncBody::Block(block())),
         ("sync_unblock", SyncBody::Unblock { undoes: OpId { counter: 41, device_id: pat(0x71) }, account_id: pat(0x45) }),
         ("sync_aks_update", SyncBody::AksUpdate(own_aks(3))),
         ("sync_invite_created", SyncBody::InviteCreated(invite())),
@@ -139,6 +178,13 @@ fn bodies() -> Vec<(&'static str, SyncBody)> {
         ),
         ("sync_digest", SyncBody::SyncDigest(digest())),
         ("sync_list", SyncBody::SyncList(list())),
+        ("sync_came", came(by_friend())),
+        ("sync_mark", SyncBody::Mark { account_id: pat(0x40), device_id: pat(0x5C), marks: Marks::new(vec![pat(0x5D), pat(0x5E)]).unwrap() }),
+        ("sync_answered", SyncBody::Answered { account_id: pat(0x40) }),
+        ("sync_link_shared", SyncBody::LinkShared(shared())),
+        ("sync_door_opened", SyncBody::DoorOpened { group: pat(0x5F), at_ms: 1_770_000_000_022 }),
+        ("sync_door_list", SyncBody::DoorList(door_places())),
+        ("sync_blocked_by", blocked_by(BlockedState::Stands(sk(0x62)))),
     ]
 }
 
@@ -150,7 +196,8 @@ fn op_err(b: &[u8]) -> ErrorKind {
 fn sync_golden_and_round_trips() {
     let all = bodies();
     let kinds: Vec<u8> = all.iter().map(|(_, b)| b.kind()).collect();
-    assert_eq!(kinds, (sync_kind::CONTACT_ADDED..=sync_kind::SYNC_LIST).collect::<Vec<_>>(), "every kind has a vector, in order");
+    let want = (sync_kind::CONTACT_ADDED..=sync_kind::BLOCKED_BY).filter(|&k| k != 28 && k != 30);
+    assert_eq!(kinds, want.collect::<Vec<_>>(), "every kind has a vector, in order");
     for (i, (name, body)) in all.into_iter().enumerate() {
         let op = SyncOp { id: id(1_000 + i as u64), body };
         let v = op.encode().unwrap();
@@ -195,14 +242,14 @@ fn op_ids_order_by_counter_then_device() {
 fn sync_rejections() {
     let op = |body| SyncOp { id: id(7), body };
     let base = op(SyncBody::ContactRemoved { account_id: pat(1) }).encode().unwrap().to_vec();
-    // version (0x01 was never released and is refused), kind
-    assert_eq!(SYNC_VERSION, 0x02);
-    for ver in [0u8, 1, 3, 0xFF] {
+    // version (those before M5c were never released and are refused), kind (30 is kept for piece 4)
+    assert_eq!(SYNC_VERSION, 0x03);
+    for ver in [0u8, 1, 2, 4, 0xFF] {
         let mut v = base.clone();
         v[0] = ver;
         assert_eq!(op_err(&v), ErrorKind::UnknownVersion, "{ver}");
     }
-    for k in [0u8, 23, 0xFF] {
+    for k in [0u8, 30, 32, 0xFF] {
         let mut v = base.clone();
         v[1] = k;
         assert_eq!(op_err(&v), ErrorKind::OutOfRange(Field::SyncKind), "{k}");
@@ -258,7 +305,7 @@ fn sync_rejections() {
     assert_eq!(op_err(&v), ErrorKind::OutOfRange(Field::DevlinkValue));
     // the shared row checks still hold inside an op
     assert!(op(SyncBody::MailboxChoice(mailbox_own(5))).encode().is_err());
-    assert!(op(SyncBody::Block { account_id: pat(1), blocked_ms: 1, source: 4 }).encode().is_err());
+    assert!(op(SyncBody::Block(BlockOp { source: 4, ..block() })).encode().is_err());
     assert!(op(SyncBody::DeviceLabel { device_id: [0; 16], label: UserText::default() }).encode().is_err());
     assert!(op(SyncBody::ConversationSetting { conv_id: [0; 16], peer: pat(1), disappearing_s: 0 }).encode().is_err());
     assert!(op(SyncBody::ContactUpdate { account_id: pat(1), nickname: UserText(vec![b'x'; DISPLAY_NAME_MAX + 1]), verified: false }).encode().is_err());
@@ -268,24 +315,27 @@ fn sync_rejections() {
 /// sizes.
 #[test]
 fn sync_digest_and_list() {
-    // kinds 12, 19, 20 (and the repair kinds) are not in the digest
-    assert_eq!(DIGEST_KINDS.len(), 17);
-    for k in 1..=sync_kind::SYNC_LIST {
+    // kinds 12, 19, 20 (and the repair kinds) are not in the digest, all of M5c's are
+    assert_eq!(DIGEST_KINDS.len(), 24);
+    for k in (1..=sync_kind::BLOCKED_BY).filter(|&k| k != 28 && k != 30) {
         let left_out = [sync_kind::REQUEST_DONE, sync_kind::BACKUP_POSTED, sync_kind::CONTACT_PRESENCE, sync_kind::SYNC_DIGEST, sync_kind::SYNC_LIST];
         assert_eq!(in_digest(k), !left_out.contains(&k), "{k}");
     }
     assert!(DIGEST_KINDS.windows(2).all(|w| w[0] < w[1]));
-    // the digest: 290 B, 320 as an op
+    // the digest: 409 B, 439 as an op
     let d = digest();
-    assert_eq!(SYNC_DIGEST_BODY_LEN, 290);
+    assert_eq!(SYNC_DIGEST_BODY_LEN, 409);
     let op = SyncOp { id: id(5), body: SyncBody::SyncDigest(d.clone()) };
-    assert_eq!(op.encoded_len(), 320);
+    assert_eq!(op.encoded_len(), 439);
     let v = op.encode().unwrap();
     assert_eq!(&v[SYNC_HEADER_LEN..], &d.encode()[..]);
     assert_eq!(SyncDigest::decode(&d.encode()).unwrap(), d);
     assert_eq!(d.get(sync_kind::CONTACT_ADDED), Some(&pat(0x80)));
     assert_eq!(d.get(sync_kind::SETTING), Some(&pat(0x80 + 11)));
-    assert_eq!(d.get(sync_kind::REQUEST_DONE), None);
+    assert_eq!(d.get(sync_kind::CAME), Some(&pat(0x80 + 17)));
+    assert_eq!(d.get(sync_kind::BLOCKED_BY), Some(&pat(0x80 + 23)));
+    assert_eq!((d.get(sync_kind::REQUEST_DONE), d.get(30)), (None, None));
+    assert!(!in_digest(30) && !in_digest(32));
     // the kind 7 list: 40-byte entries, the version pair in place of the counter
     let a = aks_list();
     let op = SyncOp { id: id(6), body: SyncBody::SyncList(a.clone()) };
@@ -333,6 +383,186 @@ fn sync_digest_and_list() {
     assert!(!dbg.contains(&format!("{:?}", list_entries()[0].key_hash)[1..20]), "{dbg}");
 }
 
+/// M5c's kinds (`docs/spec/M5c-layouts.md` §4): the other shapes of each, and what is refused.
+#[test]
+fn blocking_ops() {
+    const B: usize = SYNC_HEADER_LEN;
+    let op = |body| SyncOp { id: id(7), body };
+    let bytes = |body| op(body).encode().unwrap().to_vec();
+    let refused = |v: &[u8], at: usize, new: &[u8]| {
+        let mut x = v.to_vec();
+        x[B + at..B + at + new.len()].copy_from_slice(new);
+        match SyncOp::decode(&x) {
+            Err(e) => e.kind,
+            Ok(o) => panic!("taken: kind {}, byte {at} = {new:?}", o.body.kind()),
+        }
+    };
+    // lengths, by the table
+    let mut lens: Vec<(u8, usize)> = bodies().iter().map(|(_, b)| (b.kind(), b.body_len())).filter(|(k, _)| *k == 5 || *k >= 23).collect();
+    lens.sort_unstable();
+    assert_eq!(lens, [(5, 203), (23, 79), (24, 65), (25, 32), (26, 152), (27, 40), (29, 1_536), (31, 77)]);
+
+    // the shapes that `bodies` doesn't have
+    let more = [
+        ("sync_block_first", SyncBody::Block(BlockOp { again: false, source: 3, told: vec![], ..block() })),
+        ("sync_came_given", came(Way::Given { number: GIVEN })),
+        ("sync_came_public", came(Way::Public { number: PUBLIC })),
+        ("sync_came_group", came(Way::Group { group: pat(0x5F) })),
+        ("sync_mark_one", SyncBody::Mark { account_id: pat(0x40), device_id: pat(0x5C), marks: Marks::new(vec![pat(0x5D)]).unwrap() }),
+        ("sync_link_shared_public", SyncBody::LinkShared(LinkShared { number: PUBLIC, public: true, to: SharedTo::Unknown, app: UserText::default(), note: UserText::default(), ..shared() })),
+        ("sync_link_shared_group", SyncBody::LinkShared(LinkShared { public: true, to: SharedTo::Group(pat(0x5F)), ..shared() })),
+        ("sync_door_opened_public", SyncBody::DoorOpened { group: [0; 32], at_ms: 1_770_000_000_022 }),
+        ("sync_blocked_by_ended", blocked_by(BlockedState::Ended)),
+        ("sync_setting_ask_first", SyncBody::Setting(Setting::AskFirst(true))),
+    ];
+    for (name, body) in more {
+        let o = op(body);
+        let v = golden(name, &o.encode().unwrap());
+        assert_eq!(v.len(), o.encoded_len(), "{name}");
+        assert_eq!(SyncOp::decode(&v).unwrap().encode().unwrap().to_vec(), v, "{name}");
+    }
+
+    // Block: source, again, S, and the devices that were told
+    let v = bytes(SyncBody::Block(block()));
+    for (at, new, want) in [
+        (40, vec![0u8], ErrorKind::OutOfRange(Field::DevlinkValue)),
+        (40, vec![4], ErrorKind::OutOfRange(Field::DevlinkValue)),
+        (41, vec![2], ErrorKind::OutOfRange(Field::DevlinkValue)),
+        (42, vec![0; 32], ErrorKind::OutOfRange(Field::BlockSecret)),
+        (74, vec![9], ErrorKind::OutOfRange(Field::DeviceCount)),
+        (74, vec![1], ErrorKind::PaddingNonZero),
+        (74, vec![3], ErrorKind::OutOfRange(Field::Device)),
+        (75, vec![0; 16], ErrorKind::OutOfRange(Field::Device)),
+        (75, vec![0xFF; 16], ErrorKind::NotSorted(Field::Device)),
+        (75, v[B + 91..B + 107].to_vec(), ErrorKind::NotSorted(Field::Device)),
+        (202, vec![1], ErrorKind::PaddingNonZero),
+    ] {
+        assert_eq!(refused(&v, at, &new), want, "block, byte {at}");
+    }
+    let nine = (1..=9).map(|i| [i; 16]).collect();
+    let backwards = block().told.into_iter().rev().collect();
+    for told in [nine, backwards, vec![[0; 16]]] {
+        assert!(op(SyncBody::Block(BlockOp { told, ..block() })).encode().is_err());
+    }
+    let full: Vec<_> = (1..=8).map(|i| [i; 16]).collect();
+    let v = bytes(SyncBody::Block(BlockOp { told: full.clone(), ..block() }));
+    assert!(matches!(SyncOp::decode(&v).unwrap().body, SyncBody::Block(b) if b.told == full));
+    assert!(op(SyncBody::Block(BlockOp { secret: SecretKey32::from_bytes([0; 32]), ..block() })).encode().is_err());
+
+    // Came: the way, what goes with it, and nothing that doesn't
+    let v = bytes(came(by_friend()));
+    for w in [0u8, 5, 0xFF] {
+        refused(&v, 40, &[w]);
+    }
+    for (at, new) in [(41, vec![0u8; 32]), (77, vec![INTRO_A_DAY]), (78, vec![2])] {
+        refused(&v, at, &new);
+    }
+    for (name, way) in [("given", Way::Given { number: GIVEN }), ("public", Way::Public { number: PUBLIC }), ("group", Way::Group { group: pat(0x5F) })] {
+        let v = bytes(came(way));
+        for at in 73..79 {
+            refused(&v, at, &[1]);
+        }
+        if name != "group" {
+            // the number's kind has to fit the way, and nothing follows it
+            refused(&v, 41, &[v[B + 41] ^ 0x40]);
+            refused(&v, 41, &[v[B + 41] | 0x80]);
+            refused(&v, 45, &[1]);
+            refused(&v, 72, &[1]);
+        } else {
+            refused(&v, 41, &[0; 32]);
+        }
+    }
+    for bad in [
+        Way::Given { number: PUBLIC },
+        Way::Public { number: GIVEN },
+        Way::Given { number: 2 << 30 },
+        Way::Group { group: [0; 32] },
+        Way::Friend { friend: [0; 32], day: 1, n: 0, named: false },
+        Way::Friend { friend: pat(1), day: 1, n: INTRO_A_DAY, named: false },
+    ] {
+        assert!(op(came(bad)).encode().is_err());
+        assert!(bad.encode().is_err());
+    }
+    // a way by itself is those bytes of the body, and nothing else is one
+    for way in [by_friend(), Way::Given { number: GIVEN }, Way::Public { number: PUBLIC }, Way::Group { group: pat(0x5F) }] {
+        let w = way.encode().unwrap();
+        assert_eq!((&w[..], Way::decode(&w).unwrap()), (&bytes(came(way))[B + 40..], way));
+        assert!(Way::decode(&[&[5], &w[1..]].concat().try_into().unwrap()).is_err());
+        assert!(Way::decode(&[&w[..WAY_LEN - 1], &[2]].concat().try_into().unwrap()).is_err());
+    }
+    // its key: `account ‖ at_ms ‖ way ‖ by[..15]`; two ways, two times or two accounts are two rows
+    let k = came_key(&pat(0x40), 5, &by_friend());
+    assert_eq!(k.to_vec(), [&pat::<32>(0x40)[..], &5u64.to_be_bytes(), &[4], &pat::<32>(0x59)[..15]].concat());
+    assert_eq!(whole_op_key(&op(came(by_friend()))).unwrap(), came_key(&pat(0x40), 1_770_000_000_020, &by_friend()));
+    let keys = [k, came_key(&pat(0x40), 6, &by_friend()), came_key(&pat(0x41), 5, &by_friend()), came_key(&pat(0x40), 5, &Way::Given { number: GIVEN }), came_key(&pat(0x40), 5, &Way::Given { number: GIVEN + 1 })];
+    assert_eq!(keys.iter().collect::<std::collections::BTreeSet<_>>().len(), 5);
+
+    // Mark
+    let v = bytes(bodies().remove(23).1);
+    assert_eq!(v[1], sync_kind::MARK);
+    for (at, new) in [(32, vec![0u8; 16]), (48, vec![0]), (48, vec![3]), (48, vec![1]), (57, v[B + 49..B + 57].to_vec())] {
+        refused(&v, at, &new);
+    }
+    assert!(op(SyncBody::Mark { account_id: pat(1), device_id: [0; 16], marks: Marks::new(vec![pat(1)]).unwrap() }).encode().is_err());
+
+    // LinkShared
+    let v = bytes(SyncBody::LinkShared(shared()));
+    for (at, new) in [
+        (0, vec![0x80u8]),
+        (4, vec![0; 8]),
+        (20, vec![2]),
+        (21, vec![0]),
+        (21, vec![3]),
+        (22, vec![0; 32]),
+        (54, vec![LINK_APP_MAX as u8 + 1]),
+        (55 + LINK_APP_MAX - 1, vec![1]),
+        (87, vec![LINK_NOTE_MAX as u8 + 1]),
+        (151, vec![1]),
+    ] {
+        refused(&v, at, &new);
+    }
+    refused(&bytes(SyncBody::LinkShared(LinkShared { number: PUBLIC, public: true, ..shared() })), 20, &[0]);
+    for bad in [
+        LinkShared { number: PUBLIC, ..shared() },
+        LinkShared { number: 3 << 30, public: true, ..shared() },
+        LinkShared { link: [0; 8], ..shared() },
+        LinkShared { to: SharedTo::Account([0; 32]), ..shared() },
+        LinkShared { to: SharedTo::Group([0; 32]), ..shared() },
+        LinkShared { app: UserText(vec![b'x'; LINK_APP_MAX + 1]), ..shared() },
+        LinkShared { note: UserText(vec![b'x'; LINK_NOTE_MAX + 1]), ..shared() },
+    ] {
+        assert!(op(SyncBody::LinkShared(bad)).encode().is_err());
+    }
+
+    // DoorList: strictly ascending by mark, whatever the days say
+    let v = bytes(SyncBody::DoorList(door_places()));
+    assert_eq!(refused(&v, 0, &v[B + 12..B + 24]), ErrorKind::NotSorted(Field::Mark));
+    assert_eq!(refused(&v, 0, &v[B + 12..B + 20]), ErrorKind::NotSorted(Field::Mark), "one mark twice");
+    let mut p = Box::new(*door_places().places());
+    p.swap(3, 4);
+    assert!(DoorPlaces::new(p).is_err());
+
+    // BlockedBy: a secret exactly while it stands; the state is in the key
+    let v = bytes(blocked_by(BlockedState::Stands(sk(0x62))));
+    refused(&v, 44, &[0]);
+    refused(&v, 44, &[3]);
+    refused(&v, 44, &[2]);
+    refused(&v, 45, &[0; 32]);
+    refused(&bytes(blocked_by(BlockedState::Ended)), 44, &[1]);
+    assert!(op(blocked_by(BlockedState::Stands(SecretKey32::from_bytes([0; 32])))).encode().is_err());
+    let key = |s| whole_op_key(&op(blocked_by(s))).unwrap();
+    let (one, two) = (key(BlockedState::Stands(sk(0x62))), key(BlockedState::Ended));
+    assert_eq!((one[..40].to_vec(), one[40], two[40]), ([&pat::<32>(0x40)[..], &pat::<8>(0x5B)].concat(), 1, 2));
+    assert_eq!(one[..40], two[..40]);
+
+    // which ops go whole to a new device
+    for (_, body) in bodies() {
+        let k = body.kind();
+        assert_eq!(whole_op_key(&op(body)).is_some(), whole_op_kind(k), "{k}");
+        assert!(!backup_op_kind(k) || whole_op_kind(k), "{k}");
+    }
+}
+
 fn list_err(b: &[u8]) -> ErrorKind {
     SyncList::decode(b).unwrap_err().kind
 }
@@ -341,8 +571,8 @@ fn list_err(b: &[u8]) -> ErrorKind {
 fn sync_digest_rejections() {
     let d = digest().encode();
     let op = SyncOp { id: id(5), body: SyncBody::SyncDigest(digest()) }.encode().unwrap().to_vec();
-    // the count is exactly the 17 kinds
-    for n in [0u8, 1, 16, 18, 32, 0xFF] {
+    // the count is exactly the 24 kinds
+    for n in [0u8, 1, 17, 23, 25, 32, 0xFF] {
         let mut v = d.clone();
         v[0] = n;
         assert_eq!(SyncDigest::decode(&v).unwrap_err().kind, ErrorKind::OutOfRange(Field::SyncLen), "{n}");
@@ -351,7 +581,7 @@ fn sync_digest_rejections() {
         assert_eq!(op_err(&v), ErrorKind::OutOfRange(Field::SyncLen), "{n}");
     }
     // each kind in its place: no kind left out, swapped, repeated or out of the digest
-    for (i, bad) in [(0usize, 0u8), (0, 2), (6, 12), (11, 12), (16, 19), (16, 20), (16, 21), (16, 22), (1, 1)] {
+    for (i, bad) in [(0usize, 0u8), (0, 2), (6, 12), (11, 12), (16, 19), (16, 20), (16, 21), (16, 22), (1, 1), (17, 22), (22, 28), (23, 28), (23, 30), (23, 32)] {
         let mut v = d.clone();
         v[1 + i * 17] = bad;
         assert_eq!(SyncDigest::decode(&v).unwrap_err().kind, ErrorKind::OutOfRange(Field::SyncKind), "{i} {bad}");
@@ -369,7 +599,7 @@ fn sync_digest_rejections() {
 fn sync_list_rejections() {
     let l = list().encode().unwrap();
     // only kinds of the digest
-    for k in [0u8, sync_kind::REQUEST_DONE, sync_kind::BACKUP_POSTED, sync_kind::CONTACT_PRESENCE, sync_kind::SYNC_DIGEST, sync_kind::SYNC_LIST, 0xFF] {
+    for k in [0u8, sync_kind::REQUEST_DONE, sync_kind::BACKUP_POSTED, sync_kind::CONTACT_PRESENCE, sync_kind::SYNC_DIGEST, sync_kind::SYNC_LIST, 30, 32, 0xFF] {
         let mut v = l.clone();
         v[0] = k;
         assert_eq!(list_err(&v), ErrorKind::OutOfRange(Field::SyncKind), "{k}");
@@ -575,8 +805,8 @@ fn mailbox_content() {
     }
     let bad = ContentObject { ctype: ctype::MAILBOX_ASK, sent_ms: 1, parents: vec![], payload: vec![9; 41] };
     assert!(ContentObject::decode(&bad.encode().unwrap()).is_err());
-    // 0x1B is `HAVE_IDS` (M5a §4.5), 0x1C the mailbox's answer, 0x1D `PAIR_KEY` (§4.6), 0x1E what an owner's device got; the next type is the first unknown
-    let unknown = ContentObject { ctype: 0x1F, sent_ms: 1, parents: vec![], payload: vec![] };
+    // 0x1B is `HAVE_IDS` (M5a §4.5), 0x1C the mailbox's answer, 0x1D `PAIR_KEY` (§4.6), 0x1E what an owner's device got, 0x1F to 0x21 M5c's; the next type is the first unknown
+    let unknown = ContentObject { ctype: 0x22, sent_ms: 1, parents: vec![], payload: vec![] };
     assert_eq!(ContentObject::decode(&unknown.encode().unwrap()).unwrap_err().kind, ErrorKind::UnknownType);
     assert_eq!((ctype::SYNC, ctype::MAILBOX_ASK, ctype::MAILBOX_ANSWER, ctype::MAILBOX_RELEASE, ctype::MAILBOX_BACKUP, ctype::MAILBOX_BACKUP_RETAG), (0x15, 0x16, 0x17, 0x18, 0x19, 0x1A));
     assert_eq!((ctype::HAVE_IDS, ctype::MAILBOX_BACKUP_HELD, ctype::PAIR_KEY, ctype::MAILBOX_FETCHED), (0x1B, 0x1C, 0x1D, 0x1E));
@@ -595,7 +825,30 @@ fn backup_contact(i: u16, name_len: usize) -> BackupContact {
         aks: aks(1),
         device_ids: vec![pat(0x21), pat(0x22)],
         reintro_secret: Some(sk(0x23)),
+        unanswered: false,
     }
+}
+
+fn backup_block(counter: u64) -> BackupBlock {
+    BackupBlock { id: OpId { counter, device_id: pat(0x4D) }, account_id: pat(0x45), blocked_ms: 1_770_000_000_003, source: 2, again: true, secret: sk(0x56) }
+}
+
+/// One op of each kind that a backup has, in order.
+fn backup_ops() -> Vec<SyncOp> {
+    let marks = Marks::new(vec![pat(0x5D)]).unwrap();
+    let mut at = 50;
+    let bodies = vec![
+        came(by_friend()),
+        SyncBody::Mark { account_id: pat(0x45), device_id: pat(0x5C), marks },
+        SyncBody::DoorOpened { group: [0; 32], at_ms: 1_770_000_000_022 },
+        SyncBody::DoorList(door_places()),
+        blocked_by(BlockedState::Ended),
+    ];
+    let next = |body| {
+        at += 1;
+        SyncOp { id: id(at), body }
+    };
+    bodies.into_iter().map(next).collect()
 }
 
 fn backup() -> AccountBackupV2 {
@@ -604,14 +857,15 @@ fn backup() -> AccountBackupV2 {
         seq_device: pat(0x0d),
         made_week: 2_920,
         own_aks: own_aks(5),
-        contacts: vec![backup_contact(1, 3), BackupContact { nickname: UserText(b"B".to_vec()), reintro_secret: None, device_ids: vec![pat(0x24)], ..backup_contact(2, 0) }],
-        blocks: vec![BackupBlock { account_id: pat(0x45), blocked_ms: 1_770_000_000_003, source: 2 }],
+        contacts: vec![backup_contact(1, 3), BackupContact { nickname: UserText(b"B".to_vec()), reintro_secret: None, device_ids: vec![pat(0x24)], unanswered: true, ..backup_contact(2, 0) }],
+        blocks: vec![backup_block(97), backup_block(98)],
         mailboxes: vec![mailbox_own(0), mailbox_own(4)],
         invites: vec![invite()],
         invite_prekeys: vec![BackupInvitePrekey { invite_tag: pat(0x50), prekey_id: 7, created_s: 1_770_000_004, seed: sk(0x54), superseded_ms: None, delete_after_ms: None }],
         settings: vec![Setting::ReadReceipts(true), Setting::DisappearDefault(0), Setting::DisplayName(UserText(b"Ada".to_vec()))],
         manifest_floor: 9,
         left_out: 3,
+        ops: backup_ops(),
     }
 }
 
@@ -626,6 +880,9 @@ fn backup_v2_golden_and_round_trip() {
     assert_eq!(back.encode().unwrap().to_vec(), v.to_vec());
     assert_eq!((back.contacts.len(), back.manifest_floor, back.left_out), (2, 9, 3));
     assert!(back.contacts[1].reintro_secret.is_none());
+    assert_eq!((back.contacts[0].unanswered, back.contacts[1].unanswered), (false, true));
+    assert_eq!((v[0], back.blocks.len(), back.ops.len()), (3, 2, 5));
+    assert_eq!((back.blocks[1].id, back.blocks[1].again, back.blocks[1].secret.expose_secret()), (OpId { counter: 98, device_id: pat(0x4D) }, true, sk(0x56).expose_secret()));
     // the body is exactly as long as its header says
     const H: usize = BACKUP_V2_HEADER_LEN;
     assert_eq!(H, 33);
@@ -637,7 +894,7 @@ fn backup_v2_golden_and_round_trip() {
     assert_eq!(body_len, b.body_len());
     assert!(v[H + body_len..].iter().all(|&x| x == 0));
     // an empty account still has a body
-    let empty = AccountBackupV2 { contacts: vec![], blocks: vec![], mailboxes: vec![], invites: vec![], invite_prekeys: vec![], settings: vec![], ..backup() };
+    let empty = AccountBackupV2 { contacts: vec![], blocks: vec![], mailboxes: vec![], invites: vec![], invite_prekeys: vec![], settings: vec![], ops: vec![], ..backup() };
     let e = empty.encode().unwrap();
     assert_eq!(e.len(), BACKUP_V2_STEP);
     assert_eq!(AccountBackupV2::decode(&e).unwrap().contacts.len(), 0);
@@ -686,8 +943,10 @@ fn backup_v2_rejections() {
     assert!(AccountBackupV2 { seq_device: [0; 16], ..backup() }.encode().is_err());
     // version, total length, body length, padding
     let mut x = v.clone();
-    x[0] = 1;
-    assert_eq!(err(&x), ErrorKind::UnknownVersion);
+    for ver in [1, 2, 4] {
+        x[0] = ver;
+        assert_eq!(err(&x), ErrorKind::UnknownVersion, "{ver}");
+    }
     assert_eq!(err(&v[..v.len() - 1]), ErrorKind::OutOfRange(Field::BackupLen));
     assert_eq!(err(&[]), ErrorKind::OutOfRange(Field::BackupLen));
     let mut x = v.clone();
@@ -717,7 +976,7 @@ fn backup_v2_rejections() {
     assert_eq!(err(&x), ErrorKind::OutOfRange(Field::Name));
     let flags = c0 + 32 + 1 + 3 + 1;
     let mut x = v.clone();
-    x[flags] |= 4;
+    x[flags] |= 8;
     assert_eq!(err(&x), ErrorKind::ReservedNonZero);
     let dc = flags + 1 + ADDRESS_KEY_SET_LEN;
     let mut x = v.clone();
@@ -729,6 +988,64 @@ fn backup_v2_rejections() {
     let mut x = v.clone();
     x[dc + 33..dc + 65].fill(0);
     assert_eq!(err(&x), ErrorKind::OutOfRange(Field::DevlinkValue));
+    // a block (M5c layouts §6): its op's id, source, `again`, a secret; in order, none twice
+    let b0 = H + 3 + OWN_ADDRESS_KEY_SET_LEN + 3 + backup().contacts.iter().map(BackupContact::encoded_len).sum::<usize>() + 3;
+    assert_eq!((&v[b0..b0 + 8], BACKUP_BLOCK_LEN), (&97u64.to_be_bytes()[..], 98));
+    for (at, n, bad) in [(0, 8, 0u8), (0, 8, 0xFF), (8, 16, 0), (64, 1, 0), (64, 1, 4), (65, 1, 2), (66, 32, 0)] {
+        let mut x = v.clone();
+        x[b0 + at..b0 + at + n].fill(bad);
+        assert_eq!(err(&x), ErrorKind::OutOfRange(Field::DevlinkValue), "{at} {bad}");
+    }
+    for (counter, order) in [(98u64, "twice"), (99, "backwards")] {
+        let mut x = v.clone();
+        x[b0..b0 + 8].copy_from_slice(&counter.to_be_bytes());
+        assert_eq!(err(&x), ErrorKind::NotSorted(Field::BackupSection), "{order}");
+    }
+    for bad in [vec![backup_block(98), backup_block(97)], vec![backup_block(98), backup_block(98)], vec![BackupBlock { source: 0, ..backup_block(1) }], vec![BackupBlock { secret: SecretKey32::from_bytes([0; 32]), ..backup_block(1) }]] {
+        assert!(AccountBackupV2 { blocks: bad, ..backup() }.encode().is_err());
+    }
+    // the ops: of five kinds, ascending by kind and key, each as long as it says
+    let ops_len: usize = backup_ops().iter().map(|o| 2 + o.encoded_len()).sum();
+    let o0 = H + body_len - ops_len;
+    assert_eq!((v[o0 - 3], &v[o0 - 2..o0]), (section::OPS, &5u16.to_be_bytes()[..]));
+    let first = usize::from(u16::from_be_bytes([v[o0], v[o0 + 1]]));
+    assert_eq!(first, backup_ops()[0].encoded_len());
+    for n in [0, first - 1, first + 1, 0xFFFF] {
+        let mut x = v.clone();
+        x[o0..o0 + 2].copy_from_slice(&(n as u16).to_be_bytes());
+        assert!(AccountBackupV2::decode(&x).is_err(), "{n}");
+    }
+    let mut x = v.clone();
+    x[o0 + 2] = SYNC_VERSION - 1;
+    assert_eq!(err(&x), ErrorKind::UnknownVersion);
+    let with = |ops: Vec<SyncOp>| AccountBackupV2 { ops, ..backup() }.encode();
+    let mut ops = backup_ops();
+    ops.swap(0, 1);
+    assert_eq!(with(ops).unwrap_err().kind, ErrorKind::NotSorted(Field::SyncKind));
+    let mut ops = backup_ops();
+    ops[1] = SyncOp { id: id(60), body: came(by_friend()) };
+    assert!(with(ops).is_err(), "one key twice");
+    for (k, body) in [(5, SyncBody::Block(block())), (25, SyncBody::Answered { account_id: pat(1) }), (26, SyncBody::LinkShared(shared())), (4, SyncBody::ContactRemoved { account_id: pat(1) })] {
+        assert!(!backup_op_kind(k) && body.kind() == k);
+        assert!(with(vec![SyncOp { id: id(1), body }]).is_err(), "kind {k} isn't in a backup so");
+    }
+    // the same, written by a changed app: a kind that has no place there, and the wrong order
+    let one = SyncOp { id: id(1), body: SyncBody::Answered { account_id: pat(1) } }.encode().unwrap();
+    let mut x = v.clone();
+    let from = o0 + 2;
+    x[o0..o0 + 2].copy_from_slice(&(one.len() as u16).to_be_bytes());
+    x[from..from + one.len()].copy_from_slice(&one);
+    assert!(AccountBackupV2::decode(&x).is_err());
+    let twice = SyncOp { id: id(51), body: came(by_friend()) }.encode().unwrap();
+    let mut alone = AccountBackupV2 { ops: vec![SyncOp { id: id(51), body: came(by_friend()) }], ..backup() }.encode().unwrap().to_vec();
+    let end = alone.iter().rposition(|&b| b != 0).unwrap() + 1;
+    let again = [&(twice.len() as u16).to_be_bytes()[..], &twice[..]].concat();
+    alone[end..end + again.len()].copy_from_slice(&again);
+    let n = end - (2 + twice.len()) - 2;
+    alone[n..n + 2].copy_from_slice(&2u16.to_be_bytes());
+    let l = u32::from_be_bytes(alone[H - 4..H].try_into().unwrap()) + again.len() as u32;
+    alone[H - 4..H].copy_from_slice(&l.to_be_bytes());
+    assert_eq!(err(&alone), ErrorKind::NotSorted(Field::SyncKind));
     // encoder checks
     let mut b = backup();
     b.mailboxes = vec![mailbox_own(1), mailbox_own(1)];
@@ -737,7 +1054,7 @@ fn backup_v2_rejections() {
     b.mailboxes = (0..6).map(|_| mailbox_own(0)).collect();
     assert!(b.encode().is_err(), "more than MAILBOXES_MAX");
     let mut b = backup();
-    b.invites = vec![InviteRow { kind: 1, access_key: None, ..invite() }];
+    b.invites = vec![InviteRow { kind: 1, access_key: None, key_secret: None, ..invite() }];
     assert_eq!(b.encode().unwrap_err().kind, ErrorKind::OutOfRange(Field::Kind), "single-use invites are not backed up");
     let mut b = backup();
     b.contacts[0].device_ids = vec![];
@@ -874,7 +1191,9 @@ fn constants() {
     assert_eq!(BACKUP_FULL_REPOST, Duration::from_secs(28 * DAY));
     assert_eq!(BACKUP_V2_STEP, 16 * 1024);
     assert_eq!(BACKUP_V2_SEAL_OVERHEAD, 28);
-    assert_eq!(BACKUP_PIECE_MAX, INVITE_BUNDLE_MAX);
+    // a number of its own since M5c: the invite bundle has grown, a piece hasn't
+    assert_eq!((BACKUP_PIECE_MAX, INVITE_BUNDLE_MAX), (7_200, 8_224));
+    const { assert!(BACKUP_PIECE_MAX <= INVITE_BUNDLE_MAX) };
     assert_eq!(SYNC_KEY_HASH_LEN, 8);
     assert_eq!(SYNC_DIGEST_LEN, 16);
     assert_eq!(SYNC_LIST_MAX, 1_984);
@@ -894,7 +1213,11 @@ fn secrets_and_user_text_are_not_printed() {
     let secret = format!("{:?}", [0x5Au8; 32]);
     let items = [
         format!("{:?}", SyncOp { id: id(1), body: SyncBody::ContactAdded(ContactAdded { row: ContactRow { reintro_secret: Some(hot()), display_name: UserText(b"Beatrice".to_vec()), ..contact() }, manifest: manifest_min(), aks: vec![aks(1)] }) }),
-        format!("{:?}", SyncOp { id: id(1), body: SyncBody::InviteCreated(InviteRow { seed: hot(), access_key: Some(hot()), label: UserText(b"Beatrice".to_vec()), ..invite() }) }),
+        format!("{:?}", SyncOp { id: id(1), body: SyncBody::InviteCreated(InviteRow { seed: hot(), access_key: Some(hot()), key_secret: Some(hot()), label: UserText(b"Beatrice".to_vec()), ..invite() }) }),
+        format!("{:?}", SyncOp { id: id(1), body: SyncBody::Block(BlockOp { secret: hot(), ..block() }) }),
+        format!("{:?}", SyncOp { id: id(1), body: blocked_by(BlockedState::Stands(hot())) }),
+        format!("{:?}", SyncOp { id: id(1), body: SyncBody::LinkShared(LinkShared { app: UserText(b"Beatrice".to_vec()), note: UserText(b"Beatrice".to_vec()), ..shared() }) }),
+        format!("{:?}", BackupBlock { secret: hot(), ..backup_block(1) }),
         format!("{:?}", SyncOp { id: id(1), body: SyncBody::InvitePrekey { invite_tag: pat(1), prekey_id: 1, created_s: 1, seed: hot(), superseded_ms: None, delete_after_ms: None } }),
         format!("{:?}", SyncOp { id: id(1), body: SyncBody::MailboxChoice(MailboxOwn { key: hot(), ..mailbox_own(0) }) }),
         format!("{:?}", SyncOp { id: id(1), body: SyncBody::ContactUpdate { account_id: pat(1), nickname: UserText(b"Beatrice".to_vec()), verified: true } }),

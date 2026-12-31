@@ -178,7 +178,7 @@ fn messages_golden_and_round_trips() {
         let data = m.encode().unwrap();
         assert_eq!(data.len(), size, "{name}");
         assert_eq!(data[0], DEVLINK_VERSION);
-        assert_eq!(DEVLINK_VERSION, 0x02);
+        assert_eq!(DEVLINK_VERSION, 0x03);
         golden(name, &data);
         assert_eq!(DevlinkMsg::decode(m.msg_type(), &data).unwrap(), m, "{name}");
         let tb = m.transcript_bytes().unwrap();
@@ -188,7 +188,7 @@ fn messages_golden_and_round_trips() {
         t.push(0);
         assert!(DevlinkMsg::decode(m.msg_type(), &t).is_err(), "{name}: trailing byte");
         assert!(DevlinkMsg::decode(m.msg_type(), &data[..data.len() - 1]).is_err(), "{name}: truncated");
-        for ver in [0x01, DEVLINK_VERSION + 1] {
+        for ver in [0x01, 0x02, DEVLINK_VERSION + 1] {
             let mut v = data.clone();
             v[0] = ver;
             assert_eq!(DevlinkMsg::decode(m.msg_type(), &v).unwrap_err().kind, ErrorKind::UnknownVersion, "{name}: ver {ver}");
@@ -352,13 +352,13 @@ fn inner_rejections() {
     assert!(SealedInner::StateRecords(vec![]).encode().is_err());
     assert_eq!(kind(&[inner_type::STATE_RECORDS, 0, 0]), ErrorKind::OutOfRange(Field::DevlinkCount));
     let good = enc(SealedInner::StateRecords(vec![rec(state_kind::SETTING, vec![5; 4])]));
-    for k in [0u8, 24, 0xFE] {
+    for k in [0u8, 9, 25, 0xFE] {
         let mut v = good.clone();
         v[3] = k;
         assert_eq!(kind(&v), ErrorKind::OutOfRange(Field::DevlinkRecordKind), "{k}");
     }
     // a record `ver` other than `DEVLINK_VERSION`, the unreleased 0x01 included (§7.2)
-    for ver in [0x01, DEVLINK_VERSION + 1] {
+    for ver in [0x01, 0x02, DEVLINK_VERSION + 1] {
         let mut v = good.clone();
         v[4] = ver;
         assert_eq!(kind(&v), ErrorKind::UnknownVersion, "{ver}");

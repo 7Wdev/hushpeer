@@ -7171,7 +7171,7 @@ impl Live {
                 self.end_join(acc, &joins, now, rng);
                 self.stop_sending(acc, Default::default(), now, rng);
             }
-            refresh |= self.sync_effect(f, ev, rng);
+            refresh |= self.sync_effect(f, ev, now, rng);
         }
         if !set_up.is_empty() {
             self.set_up_contacts(&set_up, now, rng);
@@ -7571,7 +7571,7 @@ impl Live {
     /// What an own device's op changed in the tables, in memory (as the matching command does
     /// here, but without rotating keys: the device that made the op rotates them, and the new set
     /// comes by its own op).
-    fn sync_effect(&mut self, f: hp_identity::syncstore::Effect, ev: &mpsc::UnboundedSender<Event>, rng: &mut dyn CryptoRng) -> bool {
+    fn sync_effect(&mut self, f: hp_identity::syncstore::Effect, ev: &mpsc::UnboundedSender<Event>, now: u64, rng: &mut dyn CryptoRng) -> bool {
         use hp_identity::syncstore::Effect as S;
         match f {
             S::Blocked(acc) => {
@@ -7618,7 +7618,7 @@ impl Live {
             // an invite another own device made or changed (opkinds): a reusable one's bundle is
             // sealed here with this account, and the invite tags are refreshed
             S::InviteChanged(tag) => {
-                if let Err(e) = account::reseal_invite(&mut self.store, &self.account, &tag, rng) {
+                if let Err(e) = account::reseal_invite(&mut self.store, &self.account, &tag, now, rng) {
                     trace(format_args!("sync: invite bundle: {e:?}"));
                 }
                 self.backup_changed();
@@ -7651,6 +7651,19 @@ impl Live {
             }
             // serving an owner: the router gets the whole duty set again (`repair_step`)
             S::DutyChanged(_) => false,
+            // M5c §3.2: the list behind the personal link, made on another own device
+            S::DoorList => {
+                if let Err(e) = account::reseal_links(&mut self.store, &self.account, now, rng) {
+                    trace(format_args!("sync: the list behind the link: {e:?}"));
+                }
+                self.backup_dirty = true;
+                true
+            }
+            // M5c §2.2: who has blocked this account; shown by piece 3
+            S::BlockedBy(_) => {
+                self.backup_dirty = true;
+                false
+            }
             S::Other => false,
         }
     }
@@ -9429,6 +9442,7 @@ impl Live {
             reply_key: *reply.1.expose_secret(),
             access_mac: None,
             tokens: if reusable { hp_identity::lanes::make_tokens(&[], &self.account.account_id, &link.account_id, rng) } else { Vec::new() },
+            word: link.word.map(|w| w.word),
         };
         let Ok(body) = body.encode(link.kind) else { return };
         let Ok(body_arr) = <[u8; hp_wire::consts::REQUEST_BODY_LEN]>::try_from(body.as_slice()) else { return };
@@ -10073,7 +10087,7 @@ mod binding_step_tests {
                 for t in ["contact", "manifest"] {
                     live.store.conn().execute(&format!("DELETE FROM {t} WHERE account_id = ?1"), params![&c[..]]).unwrap();
                 }
-                assert!(live.sync_effect(SyncEffect::ContactRemoved(c), &ev, &mut TestRng::seeded(5)));
+                assert!(live.sync_effect(SyncEffect::ContactRemoved(c), &ev, T0, &mut TestRng::seeded(5)));
                 eng.refresh_contacts();
             }
             eng.commit_and_release();
@@ -11556,7 +11570,7 @@ mod repair_tests {
         let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
         assert!(re.has_key() && rn.has_key(), "linking gave N the hash key");
         re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: true }, T0 + 1, &mut o.rng);
-        re.made(&mut o.store_e, &o.e, SyncBody::Block { account_id: X, blocked_ms: T0 + 2, source: 1 }, T0 + 2, &mut o.rng);
+        re.made(&mut o.store_e, &o.e, crate::repair::a_block(X, T0 + 2), T0 + 2, &mut o.rng);
         assert_eq!((nickname(&o.store_e).as_deref(), account::blocked(&o.store_e, &X).unwrap()), (Some("Bee"), true));
         assert_eq!(pending(&o.store_e, &nd), 2);
         // both leave E with the next step, and are lost on the way
@@ -11591,7 +11605,7 @@ mod repair_tests {
         let mut o = linked("rp-unblock", 72);
         let own = o.e.account_id;
         let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
-        re.made(&mut o.store_e, &o.e, SyncBody::Block { account_id: X, blocked_ms: T0 + 1, source: 1 }, T0 + 1, &mut o.rng);
+        re.made(&mut o.store_e, &o.e, crate::repair::a_block(X, T0 + 1), T0 + 1, &mut o.rng);
         let (b1, _) = lww(&o.store_e, sync_kind::BLOCK, &X).unwrap();
         let body = syncstore::unblock_bodies(o.store_e.conn(), &X).unwrap().pop().unwrap();
         re.made(&mut o.store_e, &o.e, body, T0 + 2, &mut o.rng);
@@ -11600,7 +11614,7 @@ mod repair_tests {
         assert!(!account::blocked(&o.store_e, &X).unwrap());
         // N blocks X again, and its op reaches E before E's waiting ops leave
         o.store_n.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET counter = excluded.counter", [u1.counter as i64]).unwrap();
-        rn.made(&mut o.store_n, &o.n, SyncBody::Block { account_id: X, blocked_ms: T0 + 3, source: 1 }, T0 + 3, &mut o.rng);
+        rn.made(&mut o.store_n, &o.n, crate::repair::a_block(X, T0 + 3), T0 + 3, &mut o.rng);
         let (b2, _) = lww(&o.store_n, sync_kind::BLOCK, &X).unwrap();
         assert!(b2 > u1);
         let sn = rn.step(&mut o.store_n, &o.n, &mut o.dev_n, false, T0 + 4, &mut o.rng);
@@ -11823,7 +11837,7 @@ mod repair_tests {
     fn a_contacts_sync_is_never_heard() {
         let mut o = linked("rp-contact", 73);
         let own = o.e.account_id;
-        let op = SyncOp { id: OpId { counter: 5, device_id: BD }, body: SyncBody::Block { account_id: X, blocked_ms: T0, source: 1 } };
+        let op = SyncOp { id: OpId { counter: 5, device_id: BD }, body: crate::repair::a_block(X, T0) };
         let payload = ControlPayload(zeroize::Zeroizing::new(op.encode().unwrap().to_vec()));
         assert!(own_sync(&own, &B, BD, &payload).is_none(), "a SYNC from a contact goes nowhere");
         assert!(own_sync(&own, &own, o.n.device.device_id, &payload).is_some());
@@ -11853,7 +11867,7 @@ mod repair_tests {
         for i in 0..1_000u64 {
             let mut a = [7; 32];
             a[..8].copy_from_slice(&i.to_be_bytes());
-            r.heard(e_id, op(i + 1, SyncBody::Block { account_id: a, blocked_ms: T0, source: 1 }));
+            r.heard(e_id, op(i + 1, crate::repair::a_block(a, T0)));
         }
         let step = |r: &mut Repair, o: &mut Own| r.step(&mut o.store_n, &o.n, &mut o.dev_n, false, T0 + 1, &mut o.rng);
         let out = step(&mut r, &mut o);
@@ -12346,7 +12360,7 @@ mod linkonly_tests {
         let Own { dirs, vault_e, mut store_e, e, mut dev_e, mut store_n, n, mut dev_n, mut rng, .. } = o;
         let (own, ed, nd) = (e.account_id, e.device.device_id, n.device.device_id);
         // E blocked X and the op was lost on the way to N: their block digests differ
-        Repair::new(&store_e, T0).made(&mut store_e, &e, SyncBody::Block { account_id: X, blocked_ms: T0, source: 1 }, T0, &mut rng);
+        Repair::new(&store_e, T0).made(&mut store_e, &e, crate::repair::a_block(X, T0), T0, &mut rng);
         store_e.conn().execute("DELETE FROM sync_pending", []).unwrap();
         store_n.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET counter = max(counter, 1)", []).unwrap();
         hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
@@ -13127,6 +13141,7 @@ mod forget_hold_tests {
             mbox_count: 0,
             mbox_first_epoch: 0,
             mbox_tags: Box::new([[[0; 8]; 5]; 8]),
+            marks: None,
         };
         s.conn()
             .execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, bundle, created_ms) VALUES (?1, x'00', zeroblob(8), 4, ?2, ?3)", params![&d.account[..], b.encode().unwrap(), T0 as i64])
@@ -13667,7 +13682,7 @@ mod forget_hold_tests {
                 }
 
                 if by_op {
-                    op_on_n(&mut eng, &mut n, SyncBody::Block { account_id: pa, blocked_ms: at, source: 1 }, at, &mut rng);
+                    op_on_n(&mut eng, &mut n, crate::repair::a_block(pa, at), at, &mut rng);
                 } else {
                     eng.command(3, Command::Block { conv });
                     eng.commit_and_release();
@@ -18404,6 +18419,32 @@ mod forward_tests {
         assert_eq!(forward::queue_resends(&mut o.store_e, &own, &ed, &B, &conv_of(&B), &[BN], t + 3).unwrap(), 0);
         let acked: i64 = o.store_e.conn().query_row("SELECT count(*) FROM message WHERE acked = 1", [], |r| r.get(0)).unwrap();
         assert_eq!(acked, 3);
+        o.cleanup();
+    }
+
+    /// What the user wrote to somebody before a block isn't sent again once they are unblocked and a contact
+    /// again (M5c §2.4): neither the resend at their new manifest nor the look for who was written to finds it.
+    #[test]
+    fn what_was_written_before_a_block_is_not_sent_again() {
+        let mut o = linked("rule-b-block", 76);
+        let (own, ed) = (o.e.account_id, o.e.device.device_id);
+        let mut rows = Vec::new();
+        for (i, w) in ["one", "two"].iter().enumerate() {
+            let t = T0 + i as u64;
+            let evs = o.dev_e.send_content(&B, &text(&o.dev_e, &B, w, t), t, &mut o.rng).unwrap();
+            rows.extend(out_rows(&B, &own, &evs).0);
+        }
+        sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &rows, T0 + 2, &mut o.rng, |_| Ok(())).unwrap();
+        assert_eq!(queued_for(&o.store_e, &BD), 2);
+        let open = |s: &Store| -> i64 { s.conn().query_row("SELECT count(*) FROM message WHERE acked = 0", [], |r| r.get(0)).unwrap() };
+        assert_eq!(open(&o.store_e), 2);
+        hp_identity::syncstore::block_with_op(&mut o.store_e, None, &o.e, &B, 1, T0 + 10, &mut o.rng).unwrap();
+        assert_eq!((queued_for(&o.store_e, &BD), open(&o.store_e)), (0, 0));
+        hp_identity::syncstore::unblock_with_op(&mut o.store_e, None, &o.e, &B, T0 + 20, &mut o.rng).unwrap();
+        assert_eq!(forward::queue_resends(&mut o.store_e, &own, &ed, &B, &conv_of(&B), &[BN], T0 + 30).unwrap(), 0);
+        // both stay in the chat, not delivered
+        let kept: i64 = o.store_e.conn().query_row("SELECT count(*) FROM message WHERE delivery < 2 AND deleted = 0", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 2);
         o.cleanup();
     }
 

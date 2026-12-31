@@ -7,7 +7,7 @@ use crate::error::StoreError;
 use crate::Result;
 
 /// Migrations of the main database, in order; migration `i + 1` is `MAIN[i]`.
-const MAIN: &[&str] = &[include_str!("sql/main_v1.sql"), include_str!("sql/main_v2.sql"), include_str!("sql/main_v3.sql"), include_str!("sql/main_v4.sql"), include_str!("sql/main_v5.sql"), include_str!("sql/main_v6.sql"), include_str!("sql/main_v7.sql"), include_str!("sql/main_v8.sql")];
+const MAIN: &[&str] = &[include_str!("sql/main_v1.sql"), include_str!("sql/main_v2.sql"), include_str!("sql/main_v3.sql"), include_str!("sql/main_v4.sql"), include_str!("sql/main_v5.sql"), include_str!("sql/main_v6.sql"), include_str!("sql/main_v7.sql"), include_str!("sql/main_v8.sql"), include_str!("sql/main_v9.sql")];
 /// Migrations of the relay store.
 const RELAY: &[&str] = &[include_str!("sql/relay_v1.sql"), include_str!("sql/relay_v2.sql")];
 
@@ -46,20 +46,28 @@ pub(crate) fn migrate(c: &mut Connection, db: Db) -> Result<u32> {
 /// The first main-database version written by a suite-`0x02` build (migration 7, M4c).
 const SUITE_V2_FROM: u32 = 7;
 
+/// The first main-database version whose sync rows hold what M5c's blocking needs (migration 9).
+const BLOCKING_FROM: u32 = 9;
+
 /// M4c (owner Q1): a main database from before migration 7 that holds an account or invite
 /// prekeys holds suite-`0x01` keys, which this build cannot use. Migration 7 would fail on them
 /// with a bare constraint error; this says so plainly first (`RetiredSuite`), and the store is
 /// left exactly as it was.
+///
+/// M5c: one from before migration 9 that holds an account has blocks without their secret and links
+/// without the secret for their copies. Nothing could make them up for all own devices alike, so it's
+/// refused too (`RetiredStore`).
 fn refuse_retired_suite(c: &Connection) -> Result<()> {
     let found = version(c)?;
-    if found == 0 || found >= SUITE_V2_FROM {
+    if found == 0 || found >= BLOCKING_FROM {
         return Ok(());
     }
     let rows: i64 = c.query_row("SELECT (SELECT count(*) FROM account) + (SELECT count(*) FROM invite_prekey)", [], |r| r.get(0))?;
-    if rows > 0 {
-        return Err(StoreError::RetiredSuite);
+    match rows {
+        0 => Ok(()),
+        _ if found < SUITE_V2_FROM => Err(StoreError::RetiredSuite),
+        _ => Err(StoreError::RetiredStore),
     }
-    Ok(())
 }
 
 fn run(c: &mut Connection, steps: &[&str]) -> Result<u32> {
@@ -182,7 +190,7 @@ mod tests {
         .unwrap();
         c.execute("INSERT INTO account (id, account_id, aik_pub, root_seed_sealed, display_name, created_ms) VALUES (1, ?1, zeroblob(2016), x'03', 'a', 5)", [&[7u8; 32][..]])
             .unwrap();
-        assert_eq!(migrate(&mut c, Db::Main).unwrap(), 8);
+        assert_eq!(run(&mut c, &MAIN[..8]).unwrap(), 8);
         // step 6a: a set stored before ranks with manifest version 0 and no sending device
         let (mv, from): (i64, Option<Vec<u8>>) = c.query_row("SELECT manifest_version, from_device FROM address_key_set", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((mv, from), (0, None));
@@ -478,6 +486,69 @@ mod tests {
         assert!(ok("INSERT INTO session_day (id, last_ms) VALUES (2, 1)").is_err());
         // every new table carries `ver` (§7.1)
         for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "link_setup_pending", "mailbox_own", "own_aks_lag", "own_rebuild", "own_again", "own_pair_key", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "backup_heard", "backup_post", "backup_out", "backup_retag", "backup_mailbox", "restore_state", "restored_device", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "identity_due", "pending_receipt", "link_contact_device", "held_setup", "prekey_waiting", "session_day", "session_number", "identity_sent", "history_out", "history_out_conv", "history_in", "identity_pending", "backup_none", "beacon_object", "beacon_read", "beacon_old", "beacon_alert"] {
+            let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 1, "{t}");
+        }
+    }
+
+    /// Migration 9 (M5c): an account from before it is refused plainly and its store left as it was;
+    /// one without an account migrates.
+    #[test]
+    fn a_store_from_before_blocking_is_refused_plainly_and_left_untouched() {
+        for v in SUITE_V2_FROM..BLOCKING_FROM {
+            let mut old = Connection::open_in_memory().unwrap();
+            run(&mut old, &MAIN[..v as usize]).unwrap();
+            old.execute("INSERT INTO account (id, account_id, aik_pub, root_seed_sealed, display_name, created_ms) VALUES (1, zeroblob(32), zeroblob(2016), x'00', 'a', 5)", []).unwrap();
+            let e = migrate(&mut old, Db::Main).unwrap_err();
+            assert!(matches!(e, StoreError::RetiredStore), "{v}: {e:?}");
+            assert!(e.to_string().contains("create the account again") && !e.to_string().contains("  "), "{e}");
+            assert_eq!(version(&old).unwrap(), v);
+            assert_eq!(old.query_row("SELECT count(*) FROM account", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+            old.execute("DELETE FROM account", []).unwrap();
+            assert_eq!(migrate(&mut old, Db::Main).unwrap(), MAIN_SCHEMA_VERSION);
+        }
+    }
+
+    /// Migration 9: the sync rows of the kinds whose body stands nowhere else hold it, sealed, and no
+    /// other row does; the wire's kinds and no others wait for a device; a personal link alone has a
+    /// secret for its copies.
+    #[test]
+    fn migration_9_checks_its_tables() {
+        let mut c = Connection::open_in_memory().unwrap();
+        run(&mut c, &MAIN[..8]).unwrap();
+        c.execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (zeroblob(32), 'b', 'b', 4)", []).unwrap();
+        assert_eq!(run(&mut c, &MAIN[..9]).unwrap(), 9);
+        let ok = |sql: &str| c.execute(sql, []).map(|_| ()).map_err(|e| format!("{sql}: {e}"));
+        let lww = |kind: u8, key: &str, rest: &str, vals: &str| ok(&format!("INSERT OR REPLACE INTO sync_lww (kind, key, counter, device_id{rest}) VALUES ({kind}, {key}, 1, zeroblob(16){vals})"));
+        let whole = [5u8, 23, 24, 26, 27, 29, 31];
+        for kind in 0..=45u8 {
+            let known = matches!(kind, 1..=20 | 23..=39); // 28 and those from 30 on are free, but for 31
+            let (rest, vals, key) = match kind {
+                5 => (", blocked_ms, source", ", 7, 3", "zeroblob(56)"),
+                6 => (", undoes", ", zeroblob(24)", "zeroblob(56)"),
+                24 => (", stored_ms", ", 9", "x'aa'"),
+                _ => ("", "", "x'aa'"),
+            };
+            assert_eq!(lww(kind, key, rest, vals).is_ok(), known && !whole.contains(&kind), "kind {kind} without its body");
+            assert_eq!(lww(kind, key, &format!("{rest}, body_sealed"), &format!("{vals}, x'01'")).is_ok(), whole.contains(&kind), "kind {kind} with one");
+            assert_eq!(ok(&format!("INSERT INTO sync_pending (to_device, kind, key) VALUES (zeroblob(16), {kind}, x'aa')")).is_ok(), known, "kind {kind} waits");
+        }
+        for (kind, rest, vals) in [(5, ", blocked_ms, source, body_sealed", ", 7, 4, x'01'"), (5, ", body_sealed", ", x'01'"), (24, ", body_sealed", ", x'01'"), (23, ", stored_ms, body_sealed", ", 1, x'01'")] {
+            assert!(lww(kind, "zeroblob(56)", rest, vals).is_err(), "kind {kind}{rest}");
+        }
+        // a contact held before was invited by the user, so it counts as answered
+        assert_eq!(c.query_row("SELECT unanswered FROM contact", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert!(ok("UPDATE contact SET unanswered = 2").is_err());
+        for (len, fits) in [(0, false), (47, false), (54, false), (55, true), (110, true)] {
+            assert_eq!(ok(&format!("UPDATE contact SET came = zeroblob({len})")).is_ok(), fits, "{len} B of ways");
+        }
+        let invite = |kind: u8, tag: &str, secret: &str| {
+            ok(&format!("INSERT INTO invite (kind, seed_sealed, invite_tag, created_ms, expiry_min, state, min_work, bundle_sealed, key_secret_sealed) VALUES ({kind}, x'01', {tag}, 1, 0, 1, 0, x'01', {secret})"))
+        };
+        invite(1, "zeroblob(8)", "NULL").unwrap();
+        invite(2, "x'0101010101010101'", "x'02'").unwrap();
+        assert!(invite(1, "x'0202020202020202'", "x'02'").is_err(), "a one-time link has no copies");
+        for t in ["sync_lww", "sync_pending"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }

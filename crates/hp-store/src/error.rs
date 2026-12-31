@@ -15,6 +15,10 @@ pub enum StoreError {
     /// Hushpeer, whose keys this version no longer uses (M4c: suite `0x01` retired, owner Q1).
     /// Nothing is converted or deleted; the account must be created again.
     RetiredSuite,
+    /// The data directory holds an account from before migration 9 (M5c, blocking): its blocks and
+    /// links lack what every own device needs to agree on. Nothing is converted or deleted; the
+    /// account must be created again.
+    RetiredStore,
     /// A sealed value failed to open, or a stored value has the wrong shape.
     Corrupt(&'static str),
     /// Creating over an existing installation.
@@ -65,7 +69,10 @@ impl core::fmt::Display for StoreError {
             Self::Sql(e) => write!(f, "sql: {e}"),
             Self::Io(e) => write!(f, "io: {e}"),
             Self::RetiredSuite => f.write_str(
-                "this data directory holds an account from an older version of Hushpeer, whose keys this version no longer                  uses; create the account again in a new data directory (the old one is left untouched)",
+                "this data directory holds an account from an older version of Hushpeer, whose keys this version no longer uses; create the account again in a new data directory (the old one is left untouched)",
+            ),
+            Self::RetiredStore => f.write_str(
+                "this data directory holds an account from an older version of Hushpeer, which this version can't read; create the account again in a new data directory (the old one is left untouched)",
             ),
             other => write!(f, "{other:?}"),
         }

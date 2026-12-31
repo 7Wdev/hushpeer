@@ -54,6 +54,23 @@ pub const INVITE_ACCESS: Label = Label("hushpeer/v1/invite/access");
 /// M4 §15.28: `invite_punch_key`, which seals a single-use invite's `InvitePunch`: only holders of
 /// the link can make one its inviter accepts.
 pub const INVITE_PUNCH: Label = Label("hushpeer/v1/invite/punch");
+/// The key in each copy of the user's link: its tag, and the mask over what it says (M5c §3.1).
+pub const INVITE_KEY_TAG: Label = Label("hushpeer/v1/invite/key-tag");
+pub const INVITE_KEY_MASK: Label = Label("hushpeer/v1/invite/key-mask");
+/// M5c layouts §1: where a request with a key goes, `DERIVE(label, key_secret ‖ u8(i))[..8]`, `i` the
+/// lowest two bits of the key's number.
+pub const INVITE_KEY_LISTEN: Label = Label("hushpeer/v1/invite/key-listen");
+/// M5c §3.3: an introduction's word, `KEYED(DERIVE(label, reintro_secret ‖ tag_key), V ‖ day ‖ n ‖
+/// account)[..16]`.
+pub const INTRO_WORD: Label = Label("hushpeer/v1/intro/word");
+/// M5c §3.3: where a request with an introduction goes, `DERIVE(label, tag_key of V ‖ week)[..8]`.
+pub const INTRO_TAG: Label = Label("hushpeer/v1/intro/tag");
+/// M5c §2.1: `s_id = DERIVE(label, s)[..8]`, by which both sides name one block.
+pub const BLOCK_ID: Label = Label("hushpeer/v1/block/id");
+/// M5c §2.4: the tag of the unblock object, `DERIVE(label, s ‖ week)[..8]`.
+pub const BLOCK_TAG: Label = Label("hushpeer/v1/block/tag");
+/// M5c §2.4: its key, `DERIVE(label, s ‖ week)`.
+pub const BLOCK_SEAL: Label = Label("hushpeer/v1/block/seal");
 pub const ACCOUNT_AIK: Label = Label("hushpeer/v1/identity/aik");
 /// M4c spec §3.1: the AIK's SLH-DSA-SHA2-128s seed, `derive_key::<48>(label, root_seed)`.
 pub const ACCOUNT_AIK_SLH: Label = Label("hushpeer/v1/identity/aik-slh");
@@ -191,6 +208,14 @@ pub const ALL: &[Label] = &[
     INVITE_BUNDLE,
     INVITE_ACCESS,
     INVITE_PUNCH,
+    INVITE_KEY_TAG,
+    INVITE_KEY_MASK,
+    INVITE_KEY_LISTEN,
+    INTRO_WORD,
+    INTRO_TAG,
+    BLOCK_ID,
+    BLOCK_TAG,
+    BLOCK_SEAL,
     ACCOUNT_AIK,
     ACCOUNT_AIK_SLH,
     ACCOUNT_BACKUP,

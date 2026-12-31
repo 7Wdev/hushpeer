@@ -106,7 +106,7 @@ fn a_fragments_index_count_and_length_have_to_fit() {
         b[at..at + v.len()].copy_from_slice(v);
         Envelope::decode(&b)
     };
-    // an index is at most 32, and only a `ReintroNotice`'s is always 0
+    // an index is at most 32, and only a `ReintroNotice`'s and an unblock's is always 0
     assert!(with(&fragment(), 9, &[32]).is_ok());
     for i in [33, 64, 255] {
         assert!(with(&fragment(), 9, &[i]).is_err(), "index {i}");
@@ -114,8 +114,11 @@ fn a_fragments_index_count_and_length_have_to_fit() {
     for t in [0x14, 0x15] {
         assert!(with(&fragment(), 0, &[t]).is_ok(), "type {t:#x}");
     }
-    assert!(with(&fragment(), 0, &[0x16]).is_err(), "a second fragment of a notice");
-    assert!(with(&first(), 0, &[0x16]).is_err(), "a notice of more than one");
+    for t in [0x16, 0x18] {
+        assert!(with(&fragment(), 0, &[t]).is_err(), "a second fragment of a notice, type {t:#x}");
+        assert!(with(&first(), 0, &[t]).is_err(), "a notice of more than one, type {t:#x}");
+        assert!(with(&single(), 0, &[t]).is_ok(), "type {t:#x}");
+    }
     // the number of fragments is the smallest that holds the object
     for (count, len) in [(18, SETUP_CONTACT_LEN), (20, SETUP_CONTACT_LEN), (19, 7_192), (19, 6_813), (0, SETUP_CONTACT_LEN), (34, 12_484), (255, 65_535), (19, 0)] {
         let v = [&[count][..], &(len as u16).to_be_bytes()].concat();

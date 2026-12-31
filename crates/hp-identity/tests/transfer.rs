@@ -35,7 +35,7 @@ fn setup(name: &str, seed: u64, n_seed: u64) -> (Node, Vec<u8>, Vec<u8>, hp_cryp
     let c = Node::new(&format!("{name}-c"), seed + 2);
     let set_b = account::own_aks(&b.store, &b.account).unwrap();
     account::add_contact(&mut e.store, &b.account.account_id, "Bea", &set_b, T0, &mut e.rng).unwrap();
-    account::block(&mut e.store, &c.account.account_id, 1, T0).unwrap();
+    hp_identity::syncstore::block_with_op(&mut e.store, None, &e.account, &c.account.account_id, 1, T0, &mut e.rng).unwrap();
     account::create_invite(&mut e.store, &e.account, InviteKind::SingleUse, InviteOptions::default(), T0, &mut e.rng).unwrap();
     let opts = InviteOptions { label: Some("club"), access_word: Some("otter"), expiry_min: 0 };
     account::create_invite(&mut e.store, &e.account, InviteKind::Reusable, opts, T0, &mut e.rng).unwrap();
@@ -100,6 +100,10 @@ fn a_new_device_gets_the_whole_account_and_nothing_it_must_not() {
     assert_eq!(count(&n_store, "SELECT COUNT(*) FROM contact"), 1);
     assert_eq!(count(&n_store, "SELECT COUNT(*) FROM address_key_set WHERE account_id <> (SELECT account_id FROM account)"), 1);
     assert_eq!(count(&n_store, "SELECT COUNT(*) FROM blocklist"), 1);
+    // the block came as its op, whole: with the secret by which its end is told
+    let blocks = |s: &hp_store::Store, a: &Account| hp_identity::backup::contents_v2(s, a, 1, [1; 16], T0).unwrap().blocks.iter().map(|b| (b.id, b.account_id, b.secret.expose_secret().to_vec())).collect::<Vec<_>>();
+    let (on_n, on_e) = (blocks(&n_store, &n_acc), blocks(&e.store, &e.account));
+    assert!(on_n.len() == 1 && on_n == on_e);
     assert_eq!(count(&n_store, "SELECT COUNT(*) FROM invite WHERE kind = 2 AND state = 1 AND length(bundle_sealed) > 0"), 1);
     // the single-use link is there to show and revoke, with E as its maker, but N holds no
     // prekey or bundle for it and never answers it (§4.2)

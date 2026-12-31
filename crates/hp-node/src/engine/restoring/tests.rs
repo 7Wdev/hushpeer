@@ -7,7 +7,7 @@ use crate::engine::backup_tests::{opened, posting, start, At, Node, Pair};
 use hp_crypto::test_rng::TestRng;
 use hp_identity::backup::{build_post, week_of, Backup};
 use hp_platform::{InMemoryVault, KeyVault, UserAuth, VaultError, VaultKind, VaultSlot};
-use hp_wire::backup::{BackupBlock, BackupPiece};
+use hp_wire::backup::BackupPiece;
 use hp_wire::devrecord::Setting;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -208,6 +208,7 @@ fn newer(p: &mut Pair, keys: &RecoveryKeys, by: u64, f: impl FnOnce(&mut Account
     let mut b = opened(p, keys);
     b.seq += by;
     f(&mut b);
+    b.blocks.sort_by_key(|x| (x.account_id, x.id.counter, x.id.device_id));
     posted(keys, &ek, b)
 }
 
@@ -229,7 +230,7 @@ fn needs_unlock(b: &mut AccountBackupV2) {
 /// E blocks X and turns read receipts off; an hour later that is at M.
 fn owner(name: &str, seed: u64) -> (Pair, RecoveryKeys, u64) {
     let (mut p, keys, t) = posting(name, seed);
-    p.e.live().store.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, 1, 1)", [&X[..]]).unwrap();
+    crate::repair::store_blocks(&mut p.e.live().store, [X], &mut TestRng::seeded(seed + 1));
     p.e.e.command(1, Command::SetSetting(api::Setting::ReadReceipts(false)));
     assert!(p.post_at(t + 60 * MIN) > 0);
     (p, keys, t + 61 * MIN)
@@ -340,7 +341,7 @@ fn a_blob_waits_for_the_unlock() {
     let held = newer(&mut p, &keys, 1, needs_unlock);
     let two = newer(&mut p, &keys, 2, |b| {
         needs_unlock(b);
-        b.blocks.push(BackupBlock { account_id: [0xEE; 32], blocked_ms: 1, source: 1 });
+        b.blocks.push(crate::repair::a_kept_block([0xEE; 32], 1));
     });
     let mut r = R::new("unlock", &mut p, t, 532);
     r.user.says(false);
@@ -538,7 +539,7 @@ fn a_newer_blob_replaces_the_restore_in_memory_too() {
     let blocked = newer(&mut p, &keys, 1, |b| {
         b.contacts.clear();
         b.mailboxes.clear();
-        b.blocks.push(BackupBlock { account_id: mk, blocked_ms: 1, source: 1 });
+        b.blocks.push(crate::repair::a_kept_block(mk, 1));
     });
     for (then, is_blocked) in [(gone, false), (blocked, true)] {
         let mut r = R::new("newer", &mut p, t, 602);
@@ -572,7 +573,7 @@ fn a_newer_blob_replaces_the_restore_in_memory_too() {
 fn the_newest_blob_of_a_tick_goes_in() {
     let (mut p, keys, t) = owner("newest", 651);
     let one = held_at(&mut p, &keys);
-    let two = newer(&mut p, &keys, 1, |b| b.blocks.push(BackupBlock { account_id: [0xEE; 32], blocked_ms: 1, source: 1 }));
+    let two = newer(&mut p, &keys, 1, |b| b.blocks.push(crate::repair::a_kept_block([0xEE; 32], 1)));
     let mut r = R::new("newest", &mut p, t, 652);
     r.serve(7, &two);
     r.serve(8, &one);

@@ -24,8 +24,9 @@ use crate::codec::Reader;
 use crate::consts::{
     ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, OWN_ADDRESS_KEY_SET_LEN, BACKUP_PIECES_MAX, DEVICE_ID_LEN, DEVICE_LABEL_MAX, DISPLAY_NAME_MAX, MAILBOXES_MAX,
     MAILBOX_FETCHED_MAX, MAILBOX_QUOTA_PER_OWNER, MANIFEST_MAX_LEN, MANIFEST_MIN_LEN, PREKEY_RECORD_LEN, SYNC_COUNTER_MAX, SYNC_DIGEST_LEN, SYNC_KEY_HASH_LEN, SYNC_LIST_MAX, SYNC_LIST_PAD,
-    SYNC_BLOCK_KEY_LEN, TAG_LEN,
+    SYNC_BLOCK_KEY_LEN, TAG_LEN, BLOCK_TOLD_DEVICES, INTRO_A_DAY, LINK_APP_MAX, LINK_NOTE_MAX, MARKS_PER_DEVICE, MARK_LEN, MARK_SLOTS,
 };
+use crate::block::{Mark, Marks};
 use crate::devrecord::{
     get_aks, get_invite_prekey, get_own_aks, get_prekey, nonzero_id, put_aks, put_own_aks, put_invite_prekey, read_padded, secret, write_padded, ContactRow,
     InviteRow, MailboxDuty, MailboxOwn, Setting, UserText, CONTACT_ROW_LEN, INVITE_PREKEY_LEN, INVITE_ROW_LEN, MAILBOX_ROW_LEN,
@@ -35,9 +36,9 @@ use crate::error::{ErrorKind, Field, Result, WireError};
 use crate::identity::{AddressKeySet, OwnAddressKeySet, SecretKey32};
 use crate::manifest::{Manifest, PrekeyRecord};
 
-/// `ver` of a `SyncOp`. `0x02` since `SyncDigest` and `SyncList` (§4.4); `0x01` was never
-/// released and is accepted nowhere.
-pub const SYNC_VERSION: u8 = 0x02;
+/// `ver` of a `SyncOp`. `0x03` since M5c's kinds (`docs/spec/M5c-layouts.md` §4); the ones before
+/// were never released and are accepted nowhere.
+pub const SYNC_VERSION: u8 = 0x03;
 /// `ver ‖ kind ‖ counter ‖ device_id ‖ len`.
 pub const SYNC_HEADER_LEN: usize = 1 + 1 + 8 + DEVICE_ID_LEN + 4;
 /// Largest encoded `SyncOp`: one content payload (u16 length).
@@ -90,11 +91,26 @@ pub mod sync_kind {
     pub const SYNC_DIGEST: u8 = 21;
     /// Lost-op repair (§4.4): one page of one kind's entries. No key, not stored.
     pub const SYNC_LIST: u8 = 22;
+    // M5c layouts §4. Kind 30 is kept for who waits at the door (piece 4).
+    /// How an account came. Key [`super::came_key`].
+    pub const CAME: u8 = 23;
+    /// The marks of a contact's device. Key `account_id ‖ device_id`.
+    pub const MARK: u8 = 24;
+    /// The user has answered this contact. Key `account_id`.
+    pub const ANSWERED: u8 = 25;
+    /// A copy of the user's link. Key the number.
+    pub const LINK_SHARED: u8 = 26;
+    /// "Open now". Key the whole body.
+    pub const DOOR_OPENED: u8 = 27;
+    /// The list behind the link. Key one zero byte.
+    pub const DOOR_LIST: u8 = 29;
+    /// Who has blocked this account. Key `account_id ‖ s_id ‖ state`.
+    pub const BLOCKED_BY: u8 = 31;
 }
 
 /// The kinds a `SyncDigest` covers and a `SyncList` may name, in order: every op kind but
 /// `RequestDone`, `BackupPosted` and `ContactPresence`, which expire or are merged (§4.4).
-pub const DIGEST_KINDS: [u8; 17] = {
+pub const DIGEST_KINDS: [u8; 24] = {
     use sync_kind::*;
     [
         CONTACT_ADDED,
@@ -114,6 +130,13 @@ pub const DIGEST_KINDS: [u8; 17] = {
         MAILBOX_EXCLUDE,
         MAILBOX_DUTY,
         DEVICE_LABEL,
+        CAME,
+        MARK,
+        ANSWERED,
+        LINK_SHARED,
+        DOOR_OPENED,
+        DOOR_LIST,
+        BLOCKED_BY,
     ]
 };
 
@@ -217,6 +240,167 @@ pub fn split_block_key(key: &[u8]) -> Option<([u8; ACCOUNT_ID_LEN], OpId)> {
     Some((a.try_into().ok()?, id))
 }
 
+/// The length of a [`Way`] as it is encoded.
+pub const WAY_LEN: usize = 1 + 32 + 4 + 1 + 1;
+
+/// How an account came to be a contact (M5c layouts §4). One-time links and people met nearby have
+/// none of these: the user has chosen them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Way {
+    /// By a copy given to one person or group: the key's number with its kind on top.
+    Given { number: u32 },
+    /// By a public copy.
+    Public { number: u32 },
+    /// As a member of a group that both are in.
+    Group { group: [u8; 32] },
+    /// By a friend's introduction, the `n`th of that day.
+    Friend {
+        friend: [u8; ACCOUNT_ID_LEN],
+        day: u32,
+        /// Below `INTRO_A_DAY`.
+        n: u8,
+        /// Whether the account stood in the word.
+        named: bool,
+    },
+}
+
+/// The two bits on top of a key's number say its kind (M5c §3.1).
+const NUMBER_KIND_SHIFT: u32 = 30;
+
+impl Way {
+    /// The number of a key, with its kind on top: 0 given, 1 public.
+    fn number_ok(number: u32, public: bool) -> bool {
+        number >> NUMBER_KIND_SHIFT == u32::from(public)
+    }
+
+    fn is_valid(&self) -> bool {
+        match self {
+            Self::Given { number } => Self::number_ok(*number, false),
+            Self::Public { number } => Self::number_ok(*number, true),
+            Self::Group { group } => group != &[0; 32],
+            Self::Friend { friend, n, .. } => friend != &[0; ACCOUNT_ID_LEN] && *n < INTRO_A_DAY,
+        }
+    }
+
+    /// `way (1) ‖ by (32) ‖ day (4) ‖ n (1) ‖ named (1)`, as in a `Came`.
+    pub fn encode(&self) -> Result<[u8; WAY_LEN]> {
+        if !self.is_valid() {
+            return Err(oor(Field::Way, 0));
+        }
+        let (day, n, named) = match self {
+            Self::Friend { day, n, named, .. } => (*day, *n, *named),
+            _ => (0, 0, false),
+        };
+        let (w, by) = self.put_by();
+        let mut out = [0; WAY_LEN];
+        let bytes = core::iter::once(w).chain(by).chain(day.to_be_bytes()).chain([n, u8::from(named)]);
+        for (x, y) in out.iter_mut().zip(bytes) {
+            *x = y;
+        }
+        Ok(out)
+    }
+
+    /// What [`Self::encode`] made, and nothing else.
+    pub fn decode(bytes: &[u8; WAY_LEN]) -> Result<Self> {
+        let mut r = Reader::new(bytes);
+        let way = get_way(&mut r)?;
+        r.finish()?;
+        Ok(way)
+    }
+
+    /// `way (1) ‖ by (32)`.
+    fn put_by(&self) -> (u8, [u8; 32]) {
+        let of = |number: &u32| {
+            let mut by = [0u8; 32];
+            if let Some(b) = by.first_chunk_mut::<4>() {
+                *b = number.to_be_bytes();
+            }
+            by
+        };
+        match self {
+            Self::Given { number } => (1, of(number)),
+            Self::Public { number } => (2, of(number)),
+            Self::Group { group } => (3, *group),
+            Self::Friend { friend, .. } => (4, *friend),
+        }
+    }
+}
+
+/// The key of a `Came` row: `account_id ‖ at_ms (8, BE) ‖ way ‖ by[..15]`, 56 B. So two devices that
+/// let the same account in by two ways have a row each.
+pub fn came_key(account_id: &[u8; ACCOUNT_ID_LEN], at_ms: u64, way: &Way) -> [u8; SYNC_BLOCK_KEY_LEN] {
+    let mut k = [0u8; SYNC_BLOCK_KEY_LEN];
+    let (w, by) = way.put_by();
+    let parts = account_id.iter().chain(&at_ms.to_be_bytes()).chain(core::iter::once(&w)).chain(&by).copied().collect::<Vec<u8>>();
+    for (x, y) in k.iter_mut().zip(parts) {
+        *x = y;
+    }
+    k
+}
+
+/// To whom a copy of the link went, as far as the user has said (M5c layouts §4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedTo {
+    Unknown,
+    Account([u8; ACCOUNT_ID_LEN]),
+    Group([u8; 32]),
+}
+
+/// `LinkShared` (M5c layouts §4). `Debug` of what the user typed shows its length only.
+#[derive(Debug)]
+pub struct LinkShared {
+    /// The key's number, with its kind on top.
+    pub number: u32,
+    /// The invite tag of the link; not zero.
+    pub link: [u8; TAG_LEN],
+    pub shared_ms: u64,
+    /// The user has made this copy public. A public one always says so.
+    pub public: bool,
+    pub to: SharedTo,
+    /// The app through which it went.
+    pub app: UserText,
+    pub note: UserText,
+}
+
+const LINK_SHARED_LEN: usize = 4 + TAG_LEN + 8 + 1 + 1 + 32 + 1 + LINK_APP_MAX + 1 + LINK_NOTE_MAX;
+
+/// The list behind the link as own devices share it: 128 marks, each with the day on which its place
+/// ends, strictly ascending by mark. Which ones are real isn't said.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DoorPlaces(Box<[(Mark, u32); MARK_SLOTS]>);
+
+impl core::fmt::Debug for DoorPlaces {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("DoorPlaces")
+    }
+}
+
+const DOOR_PLACES_LEN: usize = MARK_SLOTS * (MARK_LEN + 4);
+
+impl DoorPlaces {
+    /// Refuses a list that isn't strictly ascending by mark.
+    pub fn new(places: Box<[(Mark, u32); MARK_SLOTS]>) -> Result<Self> {
+        for (i, w) in places.windows(2).enumerate() {
+            if w.first().map(|p| p.0) >= w.last().map(|p| p.0) {
+                return Err(WireError::new(ErrorKind::NotSorted(Field::Mark), SYNC_HEADER_LEN + (i + 1) * (MARK_LEN + 4)));
+            }
+        }
+        Ok(Self(places))
+    }
+
+    pub fn places(&self) -> &[(Mark, u32); MARK_SLOTS] {
+        &self.0
+    }
+}
+
+/// The state of a [`SyncBody::BlockedBy`].
+#[derive(Debug)]
+pub enum BlockedState {
+    /// It stands, and this is its secret; not zero.
+    Stands(SecretKey32),
+    Ended,
+}
+
 /// `ContactAdded` (§4.2): `ContactRow (251) ‖ manifest_len (4) ‖ manifest ‖ aks_count (1, 1..=2) ‖
 /// AddressKeySet × aks_count`. The contact's prekey records follow as `ContactPrekey` ops.
 #[derive(Debug)]
@@ -251,15 +435,16 @@ pub enum SyncBody {
     ContactUpdate { account_id: [u8; ACCOUNT_ID_LEN], nickname: UserText, verified: bool },
     /// `account_id (32)`.
     ContactRemoved { account_id: [u8; ACCOUNT_ID_LEN] },
-    /// `account_id (32) ‖ blocked_ms (8) ‖ source (1: 1 contact, 2 group member, 3 request)`.
-    Block { account_id: [u8; ACCOUNT_ID_LEN], blocked_ms: u64, source: u8 },
+    /// M5c layouts §4: `account_id (32) ‖ blocked_ms (8) ‖ source (1: 1 contact, 2 group member, 3
+    /// request) ‖ again (1) ‖ S (32) ‖ told_count (1) ‖ device_id (16) × 8`.
+    Block(BlockOp),
     /// `undone counter (8) ‖ undone device_id (16) ‖ account_id (32)`: the `Block` op it undoes.
     Unblock { undoes: OpId, account_id: [u8; ACCOUNT_ID_LEN] },
     /// The new own address key set with its `beacon_seed` (318 + 32).
     AksUpdate(OwnAddressKeySet),
-    /// `InviteRow` (169).
+    /// `InviteRow` (201).
     InviteCreated(InviteRow),
-    /// `InviteRow` (169).
+    /// `InviteRow` (201).
     InviteChanged(InviteRow),
     /// `invite_tag (8) ‖ prekey_id (4) ‖ created_s (8) ‖ seed (32) ‖ superseded_ms (8) ‖
     /// delete_after_ms (8)`.
@@ -289,6 +474,105 @@ pub enum SyncBody {
     SyncDigest(SyncDigest),
     /// `kind (1) ‖ page (1) ‖ pages (1) ‖ n (2) ‖ entry × n ‖ pad` (§4.4).
     SyncList(SyncList),
+    /// `account_id (32) ‖ at_ms (8) ‖ way (1) ‖ by (32) ‖ day (4) ‖ n (1) ‖ named (1)` (M5c layouts
+    /// §4, as all below).
+    Came { account_id: [u8; ACCOUNT_ID_LEN], at_ms: u64, way: Way },
+    /// `account_id (32) ‖ device_id (16) ‖ count (1) ‖ mark (8) × 2`.
+    Mark { account_id: [u8; ACCOUNT_ID_LEN], device_id: [u8; DEVICE_ID_LEN], marks: Marks },
+    /// `account_id (32)`.
+    Answered { account_id: [u8; ACCOUNT_ID_LEN] },
+    /// `number (4) ‖ link (8) ‖ shared_ms (8) ‖ public (1) ‖ to_kind (1) ‖ to (32) ‖ app (1 + 32) ‖
+    /// note (1 + 64)`.
+    LinkShared(LinkShared),
+    /// `group (32) ‖ at_ms (8)`; the zero group is the public copies' door.
+    DoorOpened { group: [u8; 32], at_ms: u64 },
+    /// `(mark (8) ‖ until (4)) × 128`.
+    DoorList(DoorPlaces),
+    /// `account_id (32) ‖ s_id (8) ‖ day (4) ‖ state (1: 1 stands, 2 ended) ‖ s (32)`.
+    BlockedBy { account_id: [u8; ACCOUNT_ID_LEN], s_id: [u8; 8], day: u32, state: BlockedState },
+}
+
+/// `Block` (kind 5; M5c layouts §4).
+#[derive(Debug)]
+pub struct BlockOp {
+    pub account_id: [u8; ACCOUNT_ID_LEN],
+    /// The maker's clock.
+    pub blocked_ms: u64,
+    /// 1 contact, 2 group member, 3 request.
+    pub source: u8,
+    /// It's somebody who was blocked before and came back: the door shuts for it.
+    pub again: bool,
+    /// The person's secret, `S`: blocks with the same one are one person. Not zero.
+    pub secret: SecretKey32,
+    /// The devices for which the maker has made a notice: at most 8, strictly ascending, none zero.
+    pub told: Vec<[u8; DEVICE_ID_LEN]>,
+}
+
+/// A `Block`'s body.
+pub const BLOCK_BODY_LEN: usize = ACCOUNT_ID_LEN + 8 + 1 + 1 + 32 + 1 + BLOCK_TOLD_DEVICES * DEVICE_ID_LEN;
+const TOLD_AT: usize = SYNC_HEADER_LEN + ACCOUNT_ID_LEN + 8 + 1 + 1 + 32;
+
+fn told_ok(told: &[[u8; DEVICE_ID_LEN]]) -> Result<()> {
+    if told.len() > BLOCK_TOLD_DEVICES {
+        return Err(oor(Field::DeviceCount, TOLD_AT));
+    }
+    for (i, d) in told.iter().enumerate() {
+        let at = TOLD_AT + 1 + i * DEVICE_ID_LEN;
+        if d == &[0; DEVICE_ID_LEN] {
+            return Err(oor(Field::Device, at));
+        }
+        if i.checked_sub(1).and_then(|p| told.get(p)).is_some_and(|before| before >= d) {
+            return Err(WireError::new(ErrorKind::NotSorted(Field::Device), at));
+        }
+    }
+    Ok(())
+}
+
+impl BlockOp {
+    fn check(&self) -> Result<()> {
+        if !(1..=3).contains(&self.source) {
+            return Err(oor(Field::DevlinkValue, SYNC_HEADER_LEN + 40));
+        }
+        if self.secret.expose_secret() == &[0; 32] {
+            return Err(oor(Field::BlockSecret, SYNC_HEADER_LEN + 42));
+        }
+        told_ok(&self.told)
+    }
+
+    fn put(&self, v: &mut Vec<u8>) -> Result<()> {
+        self.check()?;
+        v.extend_from_slice(&self.account_id);
+        v.extend_from_slice(&self.blocked_ms.to_be_bytes());
+        v.extend_from_slice(&[self.source, u8::from(self.again)]);
+        v.extend_from_slice(self.secret.expose_secret());
+        v.push(self.told.len() as u8);
+        for d in &self.told {
+            v.extend_from_slice(d);
+        }
+        v.resize(v.len() + (BLOCK_TOLD_DEVICES - self.told.len()) * DEVICE_ID_LEN, 0);
+        Ok(())
+    }
+
+    fn get(r: &mut Reader<'_>) -> Result<Self> {
+        let account_id = *r.array()?;
+        let blocked_ms = r.u64()?;
+        let source = r.u8()?;
+        let again = flag(r)?;
+        let secret = SecretKey32::from_bytes(*r.array()?);
+        let at = r.offset();
+        let n = usize::from(r.u8()?);
+        if n > BLOCK_TOLD_DEVICES {
+            return Err(oor(Field::DeviceCount, at));
+        }
+        let mut told = Vec::with_capacity(n);
+        for _ in 0..n {
+            told.push(*r.array()?);
+        }
+        r.zeros((BLOCK_TOLD_DEVICES - n) * DEVICE_ID_LEN, ErrorKind::PaddingNonZero)?;
+        let b = Self { account_id, blocked_ms, source, again, secret, told };
+        b.check()?;
+        Ok(b)
+    }
 }
 
 impl SyncBody {
@@ -299,7 +583,7 @@ impl SyncBody {
             Self::ContactPrekey { .. } => CONTACT_PREKEY,
             Self::ContactUpdate { .. } => CONTACT_UPDATE,
             Self::ContactRemoved { .. } => CONTACT_REMOVED,
-            Self::Block { .. } => BLOCK,
+            Self::Block(_) => BLOCK,
             Self::Unblock { .. } => UNBLOCK,
             Self::AksUpdate(_) => AKS_UPDATE,
             Self::InviteCreated(_) => INVITE_CREATED,
@@ -317,6 +601,13 @@ impl SyncBody {
             Self::ContactPresence(_) => CONTACT_PRESENCE,
             Self::SyncDigest(_) => SYNC_DIGEST,
             Self::SyncList(_) => SYNC_LIST,
+            Self::Came { .. } => CAME,
+            Self::Mark { .. } => MARK,
+            Self::Answered { .. } => ANSWERED,
+            Self::LinkShared(_) => LINK_SHARED,
+            Self::DoorOpened { .. } => DOOR_OPENED,
+            Self::DoorList(_) => DOOR_LIST,
+            Self::BlockedBy { .. } => BLOCKED_BY,
         }
     }
 
@@ -326,7 +617,7 @@ impl SyncBody {
             Self::ContactPrekey { .. } => ACCOUNT_ID_LEN + PREKEY_RECORD_LEN,
             Self::ContactUpdate { .. } => ACCOUNT_ID_LEN + 1 + DISPLAY_NAME_MAX + 1,
             Self::ContactRemoved { .. } => ACCOUNT_ID_LEN,
-            Self::Block { .. } => ACCOUNT_ID_LEN + 8 + 1,
+            Self::Block(_) => BLOCK_BODY_LEN,
             Self::Unblock { .. } => 8 + DEVICE_ID_LEN + ACCOUNT_ID_LEN,
             Self::AksUpdate(_) => OWN_ADDRESS_KEY_SET_LEN,
             Self::InviteCreated(_) | Self::InviteChanged(_) => INVITE_ROW_LEN,
@@ -342,6 +633,13 @@ impl SyncBody {
             Self::ContactPresence(_) => ACCOUNT_ID_LEN + 42 + 14 + 42 + 8,
             Self::SyncDigest(_) => SYNC_DIGEST_BODY_LEN,
             Self::SyncList(l) => l.encoded_len(),
+            Self::Came { .. } => ACCOUNT_ID_LEN + 8 + 1 + 32 + 4 + 1 + 1,
+            Self::Mark { .. } => ACCOUNT_ID_LEN + DEVICE_ID_LEN + 1 + MARKS_PER_DEVICE * MARK_LEN,
+            Self::Answered { .. } => ACCOUNT_ID_LEN,
+            Self::LinkShared(_) => LINK_SHARED_LEN,
+            Self::DoorOpened { .. } => 32 + 8,
+            Self::DoorList(_) => DOOR_PLACES_LEN,
+            Self::BlockedBy { .. } => ACCOUNT_ID_LEN + 8 + 4 + 1 + 32,
         }
     }
 
@@ -370,14 +668,7 @@ impl SyncBody {
                 v.push(u8::from(*verified));
             }
             Self::ContactRemoved { account_id } => v.extend_from_slice(account_id),
-            Self::Block { account_id, blocked_ms, source } => {
-                if !(1..=3).contains(source) {
-                    return Err(oor(Field::DevlinkValue, SYNC_HEADER_LEN + 40));
-                }
-                v.extend_from_slice(account_id);
-                v.extend_from_slice(&blocked_ms.to_be_bytes());
-                v.push(*source);
-            }
+            Self::Block(b) => b.put(v)?,
             Self::Unblock { undoes, account_id } => {
                 undoes.check()?;
                 undoes.put(v);
@@ -425,6 +716,70 @@ impl SyncBody {
             }
             Self::SyncDigest(d) => d.put(v),
             Self::SyncList(l) => l.put(v, SYNC_HEADER_LEN)?,
+            Self::Came { account_id, at_ms, way } => {
+                let way = way.encode().map_err(|_| oor(Field::Way, SYNC_HEADER_LEN + WAY_AT))?;
+                v.extend_from_slice(account_id);
+                v.extend_from_slice(&at_ms.to_be_bytes());
+                v.extend_from_slice(&way);
+            }
+            Self::Mark { account_id, device_id, marks } => {
+                if device_id == &[0; DEVICE_ID_LEN] {
+                    return Err(oor(Field::Device, SYNC_HEADER_LEN + ACCOUNT_ID_LEN));
+                }
+                v.extend_from_slice(account_id);
+                v.extend_from_slice(device_id);
+                let m = marks.marks();
+                v.push(m.len() as u8);
+                for x in m {
+                    v.extend_from_slice(x);
+                }
+                v.resize(v.len() + (MARKS_PER_DEVICE - m.len()) * MARK_LEN, 0);
+            }
+            Self::Answered { account_id } => v.extend_from_slice(account_id),
+            Self::LinkShared(l) => {
+                l.check()?;
+                v.extend_from_slice(&l.number.to_be_bytes());
+                v.extend_from_slice(&l.link);
+                v.extend_from_slice(&l.shared_ms.to_be_bytes());
+                v.push(u8::from(l.public));
+                let (k, to) = match &l.to {
+                    SharedTo::Unknown => (0, [0; 32]),
+                    SharedTo::Account(a) => (1, *a),
+                    SharedTo::Group(g) => (2, *g),
+                };
+                v.push(k);
+                v.extend_from_slice(&to);
+                write_padded(v, &l.app.0, LINK_APP_MAX, Field::Name)?;
+                write_padded(v, &l.note.0, LINK_NOTE_MAX, Field::Name)?;
+            }
+            Self::DoorOpened { group, at_ms } => {
+                v.extend_from_slice(group);
+                v.extend_from_slice(&at_ms.to_be_bytes());
+            }
+            Self::DoorList(l) => {
+                for (m, until) in l.places() {
+                    v.extend_from_slice(m);
+                    v.extend_from_slice(&until.to_be_bytes());
+                }
+            }
+            Self::BlockedBy { account_id, s_id, day, state } => {
+                v.extend_from_slice(account_id);
+                v.extend_from_slice(s_id);
+                v.extend_from_slice(&day.to_be_bytes());
+                match state {
+                    BlockedState::Stands(s) => {
+                        if s.expose_secret() == &[0; 32] {
+                            return Err(oor(Field::BlockSecret, SYNC_HEADER_LEN + STATE_AT + 1));
+                        }
+                        v.push(STANDS);
+                        v.extend_from_slice(s.expose_secret());
+                    }
+                    BlockedState::Ended => {
+                        v.push(ENDED);
+                        v.extend_from_slice(&[0; 32]);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -457,16 +812,7 @@ impl SyncBody {
                 Self::ContactUpdate { account_id: *r.array()?, nickname: read_padded(r, DISPLAY_NAME_MAX, Field::Name)?, verified: flag(r)? }
             }
             CONTACT_REMOVED => Self::ContactRemoved { account_id: *r.array()? },
-            BLOCK => {
-                let account_id = *r.array()?;
-                let blocked_ms = r.u64()?;
-                let at = r.offset();
-                let source = r.u8()?;
-                if !(1..=3).contains(&source) {
-                    return Err(oor(Field::DevlinkValue, at));
-                }
-                Self::Block { account_id, blocked_ms, source }
-            }
+            BLOCK => Self::Block(BlockOp::get(r)?),
             UNBLOCK => Self::Unblock { undoes: OpId::get(r)?, account_id: *r.array()? },
             AKS_UPDATE => Self::AksUpdate(get_own_aks(r)?),
             INVITE_CREATED => Self::InviteCreated(InviteRow::decode_from(r)?),
@@ -497,9 +843,152 @@ impl SyncBody {
             }),
             SYNC_DIGEST => Self::SyncDigest(SyncDigest::read(r)?),
             SYNC_LIST => Self::SyncList(SyncList::read(r)?),
+            CAME => {
+                let account_id = *r.array()?;
+                let at_ms = r.u64()?;
+                Self::Came { account_id, at_ms, way: get_way(r)? }
+            }
+            MARK => {
+                let account_id = *r.array()?;
+                let device_id = nonzero_id(r, Field::Device)?;
+                let at = r.offset();
+                let n = usize::from(r.u8()?);
+                if n == 0 || n > MARKS_PER_DEVICE {
+                    return Err(oor(Field::Mark, at));
+                }
+                let mut m = Vec::with_capacity(n);
+                for _ in 0..n {
+                    m.push(*r.array()?);
+                }
+                r.zeros((MARKS_PER_DEVICE - n) * MARK_LEN, ErrorKind::PaddingNonZero)?;
+                Self::Mark { account_id, device_id, marks: Marks::new(m).map_err(|e| WireError::new(e.kind, e.offset + at))? }
+            }
+            ANSWERED => Self::Answered { account_id: *r.array()? },
+            LINK_SHARED => {
+                let number = r.u32()?;
+                let link = *r.array()?;
+                let shared_ms = r.u64()?;
+                let public = flag(r)?;
+                let at = r.offset();
+                let to = match r.u8()? {
+                    0 => {
+                        r.zeros(32, ErrorKind::PaddingNonZero)?;
+                        SharedTo::Unknown
+                    }
+                    1 => SharedTo::Account(*r.array()?),
+                    2 => SharedTo::Group(*r.array()?),
+                    _ => return Err(oor(Field::DevlinkValue, at)),
+                };
+                let l = LinkShared {
+                    number,
+                    link,
+                    shared_ms,
+                    public,
+                    to,
+                    app: read_padded(r, LINK_APP_MAX, Field::Name)?,
+                    note: read_padded(r, LINK_NOTE_MAX, Field::Name)?,
+                };
+                l.check()?;
+                Self::LinkShared(l)
+            }
+            DOOR_OPENED => Self::DoorOpened { group: *r.array()?, at_ms: r.u64()? },
+            DOOR_LIST => {
+                let mut p = Box::new([([0u8; MARK_LEN], 0u32); MARK_SLOTS]);
+                for x in p.iter_mut() {
+                    *x = (*r.array()?, r.u32()?);
+                }
+                Self::DoorList(DoorPlaces::new(p)?)
+            }
+            BLOCKED_BY => {
+                let account_id = *r.array()?;
+                let s_id = *r.array()?;
+                let day = r.u32()?;
+                let at = r.offset();
+                let state = match r.u8()? {
+                    STANDS => {
+                        let s = SecretKey32::from_bytes(*r.array()?);
+                        if s.expose_secret() == &[0; 32] {
+                            return Err(oor(Field::BlockSecret, at + 1));
+                        }
+                        BlockedState::Stands(s)
+                    }
+                    ENDED => {
+                        r.zeros(32, ErrorKind::PaddingNonZero)?;
+                        BlockedState::Ended
+                    }
+                    _ => return Err(oor(Field::DevlinkValue, at)),
+                };
+                Self::BlockedBy { account_id, s_id, day, state }
+            }
             _ => return Err(oor(Field::SyncKind, 1)),
         })
     }
+}
+
+/// `way` in a `Came`'s body, and `state` in a `BlockedBy`'s.
+const WAY_AT: usize = ACCOUNT_ID_LEN + 8;
+const STATE_AT: usize = ACCOUNT_ID_LEN + 8 + 4;
+const STANDS: u8 = 1;
+const ENDED: u8 = 2;
+
+/// `way (1) ‖ by (32) ‖ day (4) ‖ n (1) ‖ named (1)`.
+fn get_way(r: &mut Reader<'_>) -> Result<Way> {
+    let at = r.offset();
+    let w = r.u8()?;
+    let number = |r: &mut Reader<'_>| -> Result<u32> {
+        let n = r.u32()?;
+        r.zeros(28, ErrorKind::PaddingNonZero)?;
+        Ok(n)
+    };
+    let way = match w {
+        1 => Way::Given { number: number(r)? },
+        2 => Way::Public { number: number(r)? },
+        3 => Way::Group { group: *r.array()? },
+        4 => Way::Friend { friend: *r.array()?, day: r.u32()?, n: r.u8()?, named: flag(r)? },
+        _ => return Err(oor(Field::Way, at)),
+    };
+    if !matches!(way, Way::Friend { .. }) {
+        r.zeros(4 + 1 + 1, ErrorKind::PaddingNonZero)?;
+    }
+    if !way.is_valid() {
+        return Err(oor(Field::Way, at));
+    }
+    Ok(way)
+}
+
+impl LinkShared {
+    fn check(&self) -> Result<()> {
+        let kind = self.number >> NUMBER_KIND_SHIFT;
+        // a public copy always says that it is one
+        if kind > 1 || (kind == 1 && !self.public) {
+            return Err(oor(Field::KeyNumber, SYNC_HEADER_LEN));
+        }
+        if self.link == [0; TAG_LEN] {
+            return Err(oor(Field::DevlinkValue, SYNC_HEADER_LEN + 4));
+        }
+        if matches!(self.to, SharedTo::Account(id) | SharedTo::Group(id) if id == [0; 32]) {
+            return Err(oor(Field::DevlinkValue, SYNC_HEADER_LEN + 22));
+        }
+        Ok(())
+    }
+}
+
+/// The key of an op that goes whole to a new device or into the backup (M5c layouts §4); `None` for
+/// every other kind.
+pub fn whole_op_key(op: &SyncOp) -> Option<Vec<u8>> {
+    Some(match &op.body {
+        SyncBody::Block(b) => block_key(&b.account_id, &op.id).to_vec(),
+        SyncBody::Came { account_id, at_ms, way } => came_key(account_id, *at_ms, way).to_vec(),
+        SyncBody::Mark { account_id, device_id, .. } => [&account_id[..], &device_id[..]].concat(),
+        SyncBody::LinkShared(l) => l.number.to_be_bytes().to_vec(),
+        SyncBody::DoorOpened { group, at_ms } => [&group[..], &at_ms.to_be_bytes()[..]].concat(),
+        SyncBody::DoorList(_) => vec![0],
+        SyncBody::BlockedBy { account_id, s_id, state, .. } => {
+            let state = if matches!(state, BlockedState::Ended) { ENDED } else { STANDS };
+            [&account_id[..], &s_id[..], &[state][..]].concat()
+        }
+        _ => return None,
+    })
 }
 
 /// One sync op (§4.2, §7.4).
@@ -539,7 +1028,7 @@ impl SyncOp {
             return Err(WireError::new(ErrorKind::UnknownVersion, 0));
         }
         let kind = r.u8()?;
-        if !(sync_kind::CONTACT_ADDED..=sync_kind::SYNC_LIST).contains(&kind) {
+        if !(sync_kind::CONTACT_ADDED..=sync_kind::BLOCKED_BY).contains(&kind) || kind == WAITS_KEPT {
             return Err(oor(Field::SyncKind, 1));
         }
         let id = OpId::get(&mut r)?;
@@ -556,7 +1045,10 @@ impl SyncOp {
 
 // ------------------------------------------------------------------------------ lost-op repair
 
-/// `SyncDigest`'s body: `count (1) ‖ (kind (1) ‖ digest (16)) × count`, 290 B.
+/// Kept for who waits at the door (M5c, piece 4).
+const WAITS_KEPT: u8 = 30;
+
+/// `SyncDigest`'s body: `count (1) ‖ (kind (1) ‖ digest (16)) × count`, 409 B.
 pub const SYNC_DIGEST_BODY_LEN: usize = 1 + DIGEST_KINDS.len() * (1 + SYNC_DIGEST_LEN);
 /// `SyncList`'s header: `kind (1) ‖ page (1) ‖ pages (1) ‖ n (2)`.
 pub const SYNC_LIST_HEADER_LEN: usize = 5;

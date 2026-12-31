@@ -18,6 +18,7 @@ use hp_wire::beacon::{manifest_object_ad, AccountBeacon, ManifestObjectSealed, O
 use hp_wire::devrecord::{InviteRow, MailboxOwn, Setting, UserText};
 use hp_wire::consts::SETUP_CONTACT_LEN;
 use hp_wire::presence::Anchor;
+use hp_wire::sync::{OpId, SyncOp};
 use hp_wire::reintro::{msg_type, split, ReintroMsg, ReintroPart, ReintroReassembly, CHANNEL_REINTRO};
 use hp_wire::{AddressKeySet, Endpoint, Frame, FrameSize, OwnAddressKeySet, SecretKey32};
 
@@ -322,16 +323,29 @@ fn backup(c: &Case, o: &mut Out) {
                 aks: set(c, &format!("{p}.aks")),
                 device_ids: c.split(&format!("{p}.devices")).into_iter().map(arr).collect(),
                 reintro_secret: some_key(f("reintro_secret")),
+                unanswered: f("not_answered") == "1",
             }
         })
         .collect();
-    let b = AccountBackupV2 {
+    // the inputs name them in no order; the layout has one (M5c-layouts §6, §7)
+    let account: [u8; 32] = arr(c.s("account_id"));
+    let mut b = AccountBackupV2 {
         seq: c.n("seq"),
         seq_device: arr(c.s("seq_device")),
         made_week: c.n("made_week") as u32,
         own_aks: OwnAddressKeySet { set: set(c, "own"), beacon_seed: key(c.s("own.beacon_seed")) },
         contacts,
-        blocks: rows("block").iter().map(|r| BackupBlock { account_id: arr(&r[0]), blocked_ms: r[1].parse().unwrap(), source: r[2].parse().unwrap() }).collect(),
+        blocks: rows("block")
+            .iter()
+            .map(|r| BackupBlock {
+                id: OpId { counter: r[0].parse().unwrap(), device_id: arr(&r[1]) },
+                account_id: arr(&r[2]),
+                blocked_ms: r[3].parse().unwrap(),
+                source: r[4].parse().unwrap(),
+                again: r[5] == "1",
+                secret: key(&r[6]),
+            })
+            .collect(),
         mailboxes: rows("mailbox")
             .iter()
             .map(|r| MailboxOwn { slot: r[0].parse().unwrap(), account_id: arr(&r[1]), key: key(&r[2]), state: r[3].parse().unwrap(), asked_ms: r[4].parse().unwrap(), listen_until_epoch: some(&r[5]) })
@@ -349,6 +363,7 @@ fn backup(c: &Case, o: &mut Out) {
                 state: r[6].parse().unwrap(),
                 min_work: r[7].parse().unwrap(),
                 creator_device_id: arr(&r[8]),
+                key_secret: some_key(&r[9]),
             })
             .collect(),
         invite_prekeys: rows("invite_prekey")
@@ -371,12 +386,14 @@ fn backup(c: &Case, o: &mut Out) {
             .collect(),
         manifest_floor: c.n("manifest_floor"),
         left_out: c.n("left_out") as u32,
+        ops: rows("op").iter().map(|r| SyncOp::decode(&unhex(&r[1])).unwrap()).inspect(|o| assert!(o.id.counter > 0)).collect(),
     };
+    b.blocks.sort_by_key(|x| (x.account_id, x.id.counter, x.id.device_id));
+    b.ops.sort_by_key(|o| (o.body.kind(), hp_identity::syncstore::key_of(o, &account).unwrap()));
     let plain = b.encode().unwrap();
     assert_eq!(*AccountBackupV2::decode(&plain).unwrap().encode().unwrap(), *plain, "one backup has one encoding");
     let root: SecretBytes<32> = SecretBytes::from_array(arr(c.s("root_seed")));
     let keys = RecoveryKeys::derive(&root);
-    let account = arr(c.s("account_id"));
     let sealed = keys.seal_v2(&account, &plain, &mut Feed::new(&[&unhex(c.s("nonce"))]));
     assert_eq!(*keys.open_v2(&account, &sealed).unwrap(), *plain);
     let pieces = BackupPiece::split(&sealed).unwrap();
@@ -429,7 +446,7 @@ const REFERENCE: [(&str, usize, &str); 4] = [
     ("beacon", 83, "a6a7dc2f4a44bfbe3750341c34cd0b857afdbc196f255999ad774141b849d88c"),
     ("reintro", 31, "a5c8f2d7ef93f77332e0a5dea7ea79e3beca09c9dec347523470cd41769aad08"),
     ("reintro-parts", 80, "59ea9c93d16a4811f0c5e34a94d610dc6482792ccc3b3ed3e1afc2580ee33b53"),
-    ("backupv2", 43, "352c6071553c6ef664840b9d46cdfdb3db70a086c5e7627644767e9caaf76f6c"),
+    ("backupv2", 43, "00f592d9a26a2c36de37601bc1785a8931462db0004b374b9b81994ce2892792"),
 ];
 
 #[test]

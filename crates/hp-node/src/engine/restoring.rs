@@ -325,7 +325,7 @@ impl Engine {
             return;
         }
         let found = s.found;
-        match restore::end_search(&mut live.store, now) {
+        match restore::end_search(&mut live.store, now, &mut *self.plat.rng) {
             Ok(()) => {
                 live.search = None;
                 // from now on this device posts

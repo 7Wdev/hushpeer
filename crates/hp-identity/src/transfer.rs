@@ -10,14 +10,16 @@ use hp_platform::{KeyVault, UserAuth};
 use hp_store::sql::params;
 use hp_store::{seal_value, Store};
 use hp_wire::devrecord::{ContactRow, InviteRow, MailboxDuty, MailboxOwn, OwnAks, Provisional, Setting, StateItem, SyncGone, SyncLww, UserText};
-use hp_wire::sync::{sync_kind, OpId};
-use hp_wire::{InviteKind, Manifest, OwnAddressKeySet, PrekeyRecord, SecretKey32};
+use hp_wire::devrecord::whole_op_kind;
+use hp_wire::sync::OpId;
+use hp_wire::{Manifest, OwnAddressKeySet, PrekeyRecord, SecretKey32};
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
-use crate::account::{aks_row_key, arr, build_bundle, copy32, load_own_aks, own_prekey_record, secs, txn, Account};
+use crate::account::{aks_row_key, arr, copy32, load_own_aks, own_prekey_record, secs, txn, Account};
 use crate::error::{IdentityError, Result};
-use crate::invite::{seal_bundle, InviteSecrets};
+use crate::blockstore;
+use crate::invite::InviteSecrets;
 use crate::keys::{AccountKeys, DeviceKeys};
 use crate::lanes::FloodState;
 use crate::names::{normalize_name, skeleton};
@@ -83,14 +85,14 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
         .collect();
     // not an unproven contact (M1a §6.9): its session is this device's alone, and so is the id it
     // stands under. Once it is proven here, the new device hears of it as of any new contact.
-    type ContactCols = (Vec<u8>, String, Option<String>, i64, i64, Option<i64>, Option<Vec<u8>>, Option<Vec<u8>>, Option<i64>, i64, Option<Vec<u8>>);
+    type ContactCols = (Vec<u8>, String, Option<String>, i64, i64, Option<i64>, Option<Vec<u8>>, Option<Vec<u8>>, Option<i64>, i64, Option<Vec<u8>>, bool);
     let contacts: Vec<ContactCols> = rows(
         store,
-        "SELECT account_id, display_name, nickname, verified, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, origin_invite, added_ms, reintro_secret_sealed \
+        "SELECT account_id, display_name, nickname, verified, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, origin_invite, added_ms, reintro_secret_sealed, unanswered \
          FROM contact WHERE claimed_account_id IS NULL ORDER BY account_id",
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)),
     )?;
-    for (id, name, nick, verified, prov, until, dev, dik, origin, added, reintro) in contacts {
+    for (id, name, nick, verified, prov, until, dev, dik, origin, added, reintro, unanswered) in contacts {
         let account_id: [u8; 32] = arr(&id, "account_id")?;
         let provisional = if prov != 0 {
             Some(Provisional {
@@ -114,6 +116,7 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
             origin_invite_tag: origin.and_then(|i| tags.get(&i).copied()),
             added_ms: added as u64,
             reintro_secret,
+            unanswered,
         }));
         let man: Option<Vec<u8>> = rows(store, &format!("SELECT bytes FROM manifest WHERE account_id = x'{}'", hex(&account_id)), |r| r.get(0))?.pop();
         if let Some(b) = man {
@@ -137,18 +140,14 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
         }
     }
 
-    for (id, ms, source) in rows(store, "SELECT account_id, blocked_ms, source FROM blocklist ORDER BY account_id", |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, u8>(2)?)))? {
-        out.push(StateItem::Block { account_id: arr(&id, "account_id")?, blocked_ms: ms as u64, source });
-    }
-
     // open invites; reusable ones with their prekey seeds
-    type InviteCols = (i64, i64, Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<String>, i64, i64, u8, u8, Option<Vec<u8>>);
+    type InviteCols = (i64, i64, Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<String>, i64, i64, u8, u8, Option<Vec<u8>>, Option<Vec<u8>>);
     let invites: Vec<InviteCols> = rows(
         store,
-        "SELECT invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, creator_device_id FROM invite WHERE state = 1 ORDER BY invite_id",
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
+        "SELECT invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, creator_device_id, key_secret_sealed FROM invite WHERE state = 1 ORDER BY invite_id",
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)),
     )?;
-    for (iid, kind, seed, tag, access, label, created, expiry, state, min_work, creator) in invites {
+    for (iid, kind, seed, tag, access, label, created, expiry, state, min_work, creator, key_secret) in invites {
         let creator_device_id = match creator {
             Some(c) => arr(&c, "creator_device_id")?,
             None => account.device.device_id,
@@ -158,6 +157,10 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
         let seed = store.sealer().open_array::<32>("invite", "seed_sealed", &rk, &seed)?;
         let access_key = match access {
             Some(a) => Some(key32(&store.sealer().open_array::<32>("invite", "access_key_sealed", &rk, &a)?)),
+            None => None,
+        };
+        let key_secret = match key_secret {
+            Some(s) => Some(key32(&store.sealer().open_array::<32>("invite", "key_secret_sealed", &rk, &s)?)),
             None => None,
         };
         out.push(StateItem::Invite(InviteRow {
@@ -171,6 +174,7 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
             state,
             min_work,
             creator_device_id,
+            key_secret,
         }));
         // a single-use link's prekey seed never leaves the device that made it (orch, §2.5): N
         // gets the invite seed to show and revoke the link, never the seed that opens a request
@@ -202,6 +206,9 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
     if let Some(v) = setting("disappear_default")? {
         let s: [u8; 4] = arr(&v, "disappear_default")?;
         out.push(StateItem::Setting(Setting::DisappearDefault(u32::from_be_bytes(s))));
+    }
+    if let Some(v) = setting("ask_first")? {
+        out.push(StateItem::Setting(Setting::AskFirst(v.first().is_some_and(|&b| b != 0))));
     }
     out.push(StateItem::Setting(Setting::DisplayName(UserText(account.display_name.clone().into_bytes()))));
     for (conv, peer, d) in rows(
@@ -238,10 +245,18 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
     if let Some(c) = rows(store, "SELECT counter FROM sync_clock WHERE id = 1", |r| r.get::<_, i64>(0))?.pop() {
         out.push(StateItem::SyncClock(c as u64));
     }
-    type LwwRow = (u8, Vec<u8>, i64, Vec<u8>, Option<i64>, Option<Vec<u8>>, Option<i64>, Option<u8>);
-    for (kind, key, counter, dev, until, undoes, blocked_ms, source) in rows(store, "SELECT kind, key, counter, device_id, tombstone_until_ms, undoes, blocked_ms, source FROM sync_lww ORDER BY kind, key", |r| {
-        Ok::<LwwRow, _>((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+    // a row that has its op's whole body goes as that op (M5c layouts §6)
+    let mut whole = Vec::new();
+    type LwwRow = (u8, Vec<u8>, i64, Vec<u8>, Option<i64>, Option<Vec<u8>>, Option<Vec<u8>>);
+    for (kind, key, counter, dev, until, undoes, body) in rows(store, "SELECT kind, key, counter, device_id, tombstone_until_ms, undoes, body_sealed FROM sync_lww ORDER BY kind, key", |r| {
+        Ok::<LwwRow, _>((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
     })? {
+        if whole_op_kind(kind) {
+            let id = crate::syncstore::id_of(counter, &dev)?;
+            let sealed = body.ok_or(IdentityError::Corrupt("sync_lww.body_sealed"))?;
+            whole.push(StateItem::Op(Box::new(blockstore::open_whole(store.sealer(), kind, &key, id, &sealed)?)));
+            continue;
+        }
         let undoes = match undoes {
             Some(u) => {
                 let (c, d) = u.split_at_checked(8).ok_or(IdentityError::Corrupt("sync_lww.undoes"))?;
@@ -249,10 +264,7 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
             }
             None => None,
         };
-        // a Block row's own blocked_ms and source go with it (§7.3 row 18), zero for other kinds
-        let blocked_ms = u64::try_from(blocked_ms.unwrap_or(0)).map_err(|_| IdentityError::Corrupt("sync_lww.blocked_ms"))?;
-        let source = source.unwrap_or(0);
-        out.push(StateItem::SyncLww(SyncLww { kind, key, counter: counter as u64, device_id: arr(&dev, "device_id")?, tombstone_until_ms: opt_u64(until), undoes, blocked_ms, source }));
+        out.push(StateItem::SyncLww(SyncLww { kind, key, counter: counter as u64, device_id: arr(&dev, "device_id")?, tombstone_until_ms: opt_u64(until), undoes }));
     }
     // sync_gone (orch, 2026-12-17; §7.3): N derives the same sync_hash_key, so the rows stay
     // valid, and its kind 4, 5, 6 and 11 digests equal E's
@@ -262,6 +274,7 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
         let counter = u64::try_from(counter).map_err(|_| IdentityError::Corrupt("sync_gone.counter"))?;
         out.push(StateItem::SyncGone(SyncGone { kind, key_hash: arr(&kh, "sync_gone.key_hash")?, counter, device_id: arr(&dev, "device_id")? }));
     }
+    out.append(&mut whole);
     for (id, until) in rows(store, "SELECT account_id, until_ms FROM sync_tombstone_contact ORDER BY account_id", |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))? {
         out.push(StateItem::SyncTombstone { account_id: arr(&id, "account_id")?, until_ms: until as u64 });
     }
@@ -462,24 +475,24 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by
         // a single-use invite is answered only by its creator: no prekey, no bundle here
         let pks = if r.kind == 2 { invite_pks.remove(&r.invite_tag).unwrap_or_default() } else { Vec::new() };
         let creator = if r.creator_device_id == account.device.device_id { V::Null } else { b(&r.creator_device_id) };
-        let mut newest: Option<(u32, u64, [u8; hp_wire::consts::XWH_PUBLIC_KEY_LEN])> = None;
         let mut pk_sql = Vec::new();
         for (pid, created_s, s, sup, del) in &pks {
             let pubk = *XwhSecretKey::from_seed(copy32(s)).public_key().as_bytes();
             let mut prk = rk.to_vec();
             prk.extend_from_slice(&pid.to_be_bytes());
             let sealed = store.sealer().seal(rng, "invite_prekey", "seed_sealed", &prk, s.expose_secret())?;
-            if newest.as_ref().is_none_or(|n| *pid > n.0) {
-                newest = Some((*pid, *created_s, pubk));
-            }
             pk_sql.push((
                 "INSERT INTO invite_prekey (invite_id, prekey_id, created_s, pub, seed_sealed, superseded_ms, delete_after_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)".to_string(),
                 vec![i(id), i(i64::from(*pid)), i(*created_s as i64), b(&pubk), V::Blob(sealed), on(*sup), on(*del)],
             ));
         }
-        let bundle = match &newest {
-            Some((pid, created, pubk)) if r.state == 1 => seal_bundle(&build_bundle(account, InviteKind::Reusable, *pid, *created, pubk, r.min_work), &sec.bundle_key, rng)?,
-            _ => Vec::new(),
+        // a personal link's bundle is sealed below, once the list of marks is here
+        if (r.kind == 2) != r.key_secret.is_some() {
+            return Err(IdentityError::Corrupt("invite key secret"));
+        }
+        let key_secret = match &r.key_secret {
+            Some(k) => V::Blob(store.sealer().seal(rng, "invite", "key_secret_sealed", &rk, k.expose_secret())?),
+            None => V::Null,
         };
         let seed_sealed = store.sealer().seal(rng, "invite", "seed_sealed", &rk, seed.expose_secret())?;
         let access = match &r.access_key {
@@ -488,8 +501,8 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by
         };
         let label = if r.label.0.is_empty() { V::Null } else { V::Text(text(&r.label, "invite label")?) };
         sql.push((
-            "INSERT INTO invite (invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, bundle_sealed, creator_device_id) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+            "INSERT INTO invite (invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, bundle_sealed, creator_device_id, key_secret_sealed) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, x'', ?11, ?12)"
                 .to_string(),
             vec![
                 i(id),
@@ -502,8 +515,8 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by
                 i(i64::from(r.expiry_min)),
                 i(i64::from(r.state)),
                 i(i64::from(r.min_work)),
-                V::Blob(bundle),
                 creator,
+                key_secret,
             ],
         ));
         sql.extend(pk_sql);
@@ -561,8 +574,8 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by
                 };
                 let origin = c.origin_invite_tag.and_then(|t| invite_ids.get(&t).copied()).map_or(V::Null, V::Integer);
                 sql.push((
-                    "INSERT INTO contact (account_id, display_name, name_skeleton, nickname, nickname_skeleton, verified, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, origin_invite, added_ms, reintro_secret_sealed) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+                    "INSERT INTO contact (account_id, display_name, name_skeleton, nickname, nickname_skeleton, verified, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, origin_invite, added_ms, reintro_secret_sealed, unanswered) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
                         .to_string(),
                     vec![
                         b(&c.account_id),
@@ -578,6 +591,7 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by
                         origin,
                         i(c.added_ms as i64),
                         reintro,
+                        i(i64::from(c.unanswered)),
                     ],
                 ));
             }
@@ -604,15 +618,14 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by
                     vec![b(account_id), i(set.aks_version as i64), i(set.manifest_version as i64), i(set.effective_epoch as i64), i(i64::from(set.intro_key.is_some())), V::Blob(sealed), i(now_ms as i64)],
                 ));
             }
-            StateItem::Block { account_id, blocked_ms, source } => sql.push((
-                "INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)".to_string(),
-                vec![b(account_id), i(*blocked_ms as i64), i(i64::from(*source))],
-            )),
+            // stored below, whole and with its id; the blocklist follows from the blocks that stand
+            StateItem::Op(_) => {}
             StateItem::Setting(s) => {
                 let (k, v) = match s {
                     Setting::ReadReceipts(x) => ("read_receipts", vec![u8::from(*x)]),
                     Setting::LinkPreviews(x) => ("link_previews", vec![u8::from(*x)]),
                     Setting::DisappearDefault(x) => ("disappear_default", x.to_be_bytes().to_vec()),
+                    Setting::AskFirst(x) => ("ask_first", vec![u8::from(*x)]),
                     Setting::DisplayName(_) => continue,
                 };
                 sql.push(("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)".to_string(), vec![V::Text(k.to_string()), V::Blob(v)]));
@@ -643,15 +656,8 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by
             }
             StateItem::SyncClock(c) => sql.push(("INSERT INTO sync_clock (id, counter) VALUES (1, ?1)".to_string(), vec![i(*c as i64)])),
             StateItem::SyncLww(l) => {
-                // a Block row's own blocked_ms and source come with its record (§7.3 row 18;
-                // orch, 2026-12-17): never taken from elsewhere
-                let (ms, source) = if l.kind == sync_kind::BLOCK {
-                    (i(i64::try_from(l.blocked_ms).map_err(|_| IdentityError::InvalidInput("sync_lww blocked_ms"))?), i(i64::from(l.source)))
-                } else {
-                    (V::Null, V::Null)
-                };
                 sql.push((
-                    "INSERT INTO sync_lww (kind, key, counter, device_id, tombstone_until_ms, undoes, blocked_ms, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)".to_string(),
+                    "INSERT INTO sync_lww (kind, key, counter, device_id, tombstone_until_ms, undoes) VALUES (?1, ?2, ?3, ?4, ?5, ?6)".to_string(),
                     vec![
                         i(i64::from(l.kind)),
                         b(&l.key),
@@ -659,8 +665,6 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by
                         b(&l.device_id),
                         on(l.tombstone_until_ms),
                         l.undoes.map_or(V::Null, |u| V::Blob([&u.counter.to_be_bytes()[..], &u.device_id[..]].concat())),
-                        ms,
-                        source,
                     ],
                 ));
             }
@@ -685,6 +689,13 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by
         for (q, args) in &sql {
             tx.execute(q, hp_store::sql::params_from_iter(args.iter()))?;
         }
+        // rows as E has them, so nothing is judged here: both devices keep and drop by the same rules
+        for item in &items {
+            let StateItem::Op(op) = item else { continue };
+            blockstore::put_whole_in(tx, &mut crate::syncstore::Sealing { sealer, rng: &mut *rng }, op, now_ms)?;
+        }
+        crate::syncstore::list_blocks_in(tx)?;
+        crate::account::reseal_links_in(tx, sealer, account, now_ms, rng)?;
         // the old mailbox keys stay on the device that holds them, and its rows' marks are not in
         // the records: a row's key that is not in the set may be one that a newer set dropped, so
         // this device publishes none of those (§4.3); the set of the device that may tells it

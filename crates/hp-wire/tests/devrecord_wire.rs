@@ -7,7 +7,8 @@ use common::*;
 use hp_wire::consts::*;
 use hp_wire::devlink::{history_kind, state_kind, Record};
 use hp_wire::devrecord::*;
-use hp_wire::sync::{block_key, split_block_key, OpId};
+use hp_wire::block::Marks;
+use hp_wire::sync::{block_key, split_block_key, BlockOp, BlockedState, OpId, SyncBody, SyncOp, SYNC_VERSION};
 use hp_wire::identity::{AddressKeySet, OwnAddressKeySet, SecretKey32};
 use hp_wire::{ErrorKind, Field};
 use zeroize::Zeroizing;
@@ -43,6 +44,7 @@ fn contact(full: bool) -> ContactRow {
         origin_invite_tag: full.then(|| pat(0x43)),
         added_ms: 1_770_000_000_001,
         reintro_secret: full.then(|| sk(0x44)),
+        unanswered: full,
     }
 }
 
@@ -52,6 +54,7 @@ fn invite(reusable: bool) -> InviteRow {
         kind: if reusable { 2 } else { 1 },
         seed: sk(0x51),
         access_key: reusable.then(|| sk(0x52)),
+        key_secret: reusable.then(|| sk(0x55)),
         label: UserText(b"conference badge".to_vec()),
         created_ms: 1_770_000_000_002,
         expiry_min: if reusable { 0 } else { 29_500_000 },
@@ -59,6 +62,11 @@ fn invite(reusable: bool) -> InviteRow {
         min_work: 3,
         creator_device_id: pat(0x53),
     }
+}
+
+fn block_op() -> SyncOp {
+    let body = BlockOp { account_id: pat(0x45), blocked_ms: 1_770_000_000_003, source: 3, again: true, secret: sk(0x56), told: vec![pat(0x57)] };
+    SyncOp { id: OpId { counter: 98, device_id: pat(0x4D) }, body: SyncBody::Block(body) }
 }
 
 fn states() -> Vec<(&'static str, StateItem)> {
@@ -73,7 +81,7 @@ fn states() -> Vec<(&'static str, StateItem)> {
         ("devrec_contact_manifest", StateItem::ContactManifest(manifest_min())),
         ("devrec_contact_prekey", StateItem::ContactPrekey { account_id: pat(0x40), record: prekey() }),
         ("devrec_contact_aks", StateItem::ContactAks { account_id: pat(0x40), set: aks(1) }),
-        ("devrec_block", StateItem::Block { account_id: pat(0x45), blocked_ms: 1_770_000_000_003, source: 3 }),
+        ("devrec_op_block", StateItem::Op(Box::new(block_op()))),
         ("devrec_invite_single", StateItem::Invite(invite(false))),
         ("devrec_invite_reusable", StateItem::Invite(invite(true))),
         (
@@ -83,6 +91,7 @@ fn states() -> Vec<(&'static str, StateItem)> {
         ("devrec_setting_receipts", StateItem::Setting(Setting::ReadReceipts(true))),
         ("devrec_setting_previews", StateItem::Setting(Setting::LinkPreviews(false))),
         ("devrec_setting_disappear", StateItem::Setting(Setting::DisappearDefault(86_400))),
+        ("devrec_setting_ask_first", StateItem::Setting(Setting::AskFirst(true))),
         ("devrec_setting_name", StateItem::Setting(Setting::DisplayName(UserText(b"Ada".to_vec())))),
         ("devrec_conversation_setting", StateItem::ConversationSetting { conv_id: pat(0x60), peer: pat(0x40), disappearing_s: 3_600 }),
         (
@@ -97,11 +106,11 @@ fn states() -> Vec<(&'static str, StateItem)> {
         ("devrec_sync_clock", StateItem::SyncClock(SYNC_COUNTER_MAX - 1)),
         (
             "devrec_sync_lww",
-            StateItem::SyncLww(SyncLww { kind: 4, key: pat::<32>(0x40).to_vec(), counter: 99, device_id: pat(0x4B), tombstone_until_ms: Some(1_770_000_000_009), undoes: None, blocked_ms: 0, source: 0 }),
+            StateItem::SyncLww(SyncLww { kind: 4, key: pat::<32>(0x40).to_vec(), counter: 99, device_id: pat(0x4B), tombstone_until_ms: Some(1_770_000_000_009), undoes: None }),
         ),
         (
             "devrec_sync_lww_prekey",
-            StateItem::SyncLww(SyncLww { kind: 2, key: pat::<48>(0x42).to_vec(), counter: 101, device_id: pat(0x4E), tombstone_until_ms: None, undoes: None, blocked_ms: 0, source: 0 }),
+            StateItem::SyncLww(SyncLww { kind: 2, key: pat::<48>(0x42).to_vec(), counter: 101, device_id: pat(0x4E), tombstone_until_ms: None, undoes: None }),
         ),
         (
             "devrec_sync_lww_unblock",
@@ -112,22 +121,11 @@ fn states() -> Vec<(&'static str, StateItem)> {
                 device_id: pat(0x4C),
                 tombstone_until_ms: Some(1_770_000_000_012),
                 undoes: Some(OpId { counter: 98, device_id: pat(0x4D) }),
-                blocked_ms: 0,
-                source: 0,
             }),
         ),
         (
-            "devrec_sync_lww_block",
-            StateItem::SyncLww(SyncLww {
-                kind: 5,
-                key: block_key(&pat(0x41), &OpId { counter: 98, device_id: pat(0x4D) }).to_vec(),
-                counter: 98,
-                device_id: pat(0x4D),
-                tombstone_until_ms: None,
-                undoes: None,
-                blocked_ms: 1_770_000_000_013,
-                source: 2,
-            }),
+            "devrec_sync_lww_answered",
+            StateItem::SyncLww(SyncLww { kind: 25, key: pat::<32>(0x40).to_vec(), counter: 103, device_id: pat(0x4B), tombstone_until_ms: None, undoes: None }),
         ),
         ("devrec_sync_gone", StateItem::SyncGone(SyncGone { kind: 6, key_hash: pat(0x4F), counter: 102, device_id: pat(0x50) })),
         ("devrec_sync_tombstone", StateItem::SyncTombstone { account_id: pat(0x4C), until_ms: 1_770_000_000_010 }),
@@ -191,6 +189,8 @@ fn state_golden_and_round_trips() {
     let all = states();
     let kinds: std::collections::BTreeSet<u8> = all.iter().map(|(_, s)| s.kind()).collect();
     let mut want: std::collections::BTreeSet<u8> = (state_kind::ROOT_SEED..=state_kind::END).collect();
+    want.remove(&9); // a block's row, until M5c
+    want.insert(state_kind::OP);
     want.insert(state_kind::SYNC_GONE);
     want.insert(state_kind::LINKED_BY);
     want.insert(state_kind::PADDING);
@@ -216,7 +216,7 @@ fn state_golden_and_round_trips() {
     assert_eq!(len(StateItem::Contact(contact(true))), CONTACT_ROW_LEN);
     assert_eq!(CONTACT_ROW_LEN, 251);
     assert_eq!(len(StateItem::Invite(invite(true))), INVITE_ROW_LEN);
-    assert_eq!(INVITE_ROW_LEN, 169);
+    assert_eq!(INVITE_ROW_LEN, 201);
     assert_eq!(len(StateItem::OwnAks(OwnAks { listen_until_epoch: None, set: own_aks(1) })), 8 + OWN_ADDRESS_KEY_SET_LEN);
     assert_eq!(len(StateItem::Setting(Setting::DisplayName(UserText::default()))), 66);
     // contacts and invites of different content have one size
@@ -252,12 +252,14 @@ fn state_rejections() {
     let body = |s: StateItem| s.to_record().unwrap().body.to_vec();
     // unknown kinds
     assert_eq!(state_err(0, &[]), ErrorKind::OutOfRange(Field::DevlinkRecordKind));
-    assert_eq!(state_err(24, &[]), ErrorKind::OutOfRange(Field::DevlinkRecordKind));
+    for k in [9, 25] {
+        assert_eq!(state_err(k, &[]), ErrorKind::OutOfRange(Field::DevlinkRecordKind), "{k}");
+    }
     // contact: unknown flag, padding past the name, zeroed fields that must be zero, a zero secret
     let c = body(StateItem::Contact(contact(false)));
     let flag_at = 32 + 65 + 65;
     let mut v = c.clone();
-    v[flag_at] = 0x10;
+    v[flag_at] = 0x20;
     assert_eq!(state_err(state_kind::CONTACT, &v), ErrorKind::ReservedNonZero);
     let mut v = c.clone();
     v[32 + 1 + 3] = 1;
@@ -290,6 +292,17 @@ fn state_rejections() {
     let mut v = body(StateItem::Invite(invite(false)));
     v[8 + 1 + 32 + 1] = 1;
     assert_eq!(state_err(state_kind::INVITE, &v), ErrorKind::PaddingNonZero);
+    // its key secret (M5c layouts §6): there in a personal link, never zero, and in no other
+    let ks = 8 + 1 + 32 + 1 + 32;
+    let mut v = i.clone();
+    v[ks..ks + 32].fill(0);
+    assert_eq!(state_err(state_kind::INVITE, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    let mut v = body(StateItem::Invite(invite(false)));
+    v[ks + 31] = 1;
+    assert_eq!(state_err(state_kind::INVITE, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    assert!(StateItem::Invite(InviteRow { key_secret: None, ..invite(true) }).to_record().is_err());
+    assert!(StateItem::Invite(InviteRow { key_secret: Some(SecretKey32::from_bytes([0; 32])), ..invite(true) }).to_record().is_err());
+    assert!(StateItem::Invite(InviteRow { key_secret: Some(sk(1)), ..invite(false) }).to_record().is_err());
     let state_at = INVITE_ROW_LEN - 16 - 2;
     for s in [0u8, 5] {
         let mut v = i.clone();
@@ -301,14 +314,10 @@ fn state_rejections() {
     assert_eq!(state_err(state_kind::INVITE, &v), ErrorKind::OutOfRange(Field::Device));
     assert!(StateItem::Invite(InviteRow { access_key: Some(sk(1)), ..invite(false) }).to_record().is_err());
     assert!(StateItem::Invite(InviteRow { label: UserText(vec![b'x'; INVITE_LABEL_MAX + 1]), ..invite(false) }).to_record().is_err());
-    // block source, setting ids and booleans
-    for s in [0u8, 4] {
-        let mut v = body(StateItem::Block { account_id: pat(1), blocked_ms: 1, source: 1 });
-        v[40] = s;
-        assert_eq!(state_err(state_kind::BLOCK, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
-    }
+    // setting ids and booleans
     assert_eq!(state_err(state_kind::SETTING, &[0, 1]), ErrorKind::OutOfRange(Field::DevlinkValue));
-    assert_eq!(state_err(state_kind::SETTING, &[5, 1]), ErrorKind::OutOfRange(Field::DevlinkValue));
+    assert_eq!(state_err(state_kind::SETTING, &[6, 1]), ErrorKind::OutOfRange(Field::DevlinkValue));
+    assert_eq!(state_err(state_kind::SETTING, &[5, 2]), ErrorKind::OutOfRange(Field::DevlinkValue));
     assert_eq!(state_err(state_kind::SETTING, &[1, 2]), ErrorKind::OutOfRange(Field::DevlinkValue));
     assert_eq!(state_err(state_kind::SETTING, &[3, 0, 0, 0]), ErrorKind::Truncated);
     // mailbox slots and states
@@ -329,7 +338,7 @@ fn state_rejections() {
     // the sync clock and counters stay below 2^63; keys are 1..=32 bytes
     assert_eq!(state_err(state_kind::SYNC_CLOCK, &SYNC_COUNTER_MAX.to_be_bytes()), ErrorKind::OutOfRange(Field::DevlinkValue));
     assert!(StateItem::SyncClock(SYNC_COUNTER_MAX).to_record().is_err());
-    let lww = SyncLww { kind: 1, key: vec![7], counter: 1, device_id: pat(1), tombstone_until_ms: None, undoes: None, blocked_ms: 0, source: 0 };
+    let lww = SyncLww { kind: 1, key: vec![7], counter: 1, device_id: pat(1), tombstone_until_ms: None, undoes: None };
     let l = body(StateItem::SyncLww(lww.clone()));
     for n in [0u8, 57] {
         let mut v = l.clone();
@@ -344,8 +353,9 @@ fn state_rejections() {
     assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::Device));
     assert!(StateItem::SyncLww(SyncLww { key: vec![], ..lww.clone() }).to_record().is_err());
     assert!(StateItem::SyncLww(SyncLww { key: vec![0; 57], ..lww.clone() }).to_record().is_err());
-    // kinds 1..=20 only (Q-M5a-30); a 56-byte key (a Block or Unblock, orch 7808384432) goes
-    for k in [0u8, 21, 22, 255] {
+    // kinds 1..=20 only (Q-M5a-30), but `Block`, and `Answered`: the others come whole, as ops (M5c
+    // layouts §6). A 56-byte key (an Unblock's, orch 7808384432) goes
+    for k in [0u8, 5, 21, 22, 23, 24, 26, 27, 28, 29, 30, 31, 32, 255] {
         let mut v = l.clone();
         v[0] = k;
         assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "kind {k}");
@@ -355,7 +365,7 @@ fn state_rejections() {
     assert!(matches!(StateItem::from_record(&rec(state_kind::SYNC_LWW, body(StateItem::SyncLww(wide.clone())))).unwrap(), StateItem::SyncLww(x) if x == wide));
     assert_eq!(SYNC_LWW_KEY_MAX, 56);
     // `undoes` (§7.3 row 18): 24 B after the tombstone, present exactly for kind 6
-    assert_eq!(l.len(), 3 + 8 + 16 + 8 + 24 + 9);
+    assert_eq!(l.len(), 3 + 8 + 16 + 8 + 24);
     let mut v = l.clone();
     v[35..43].copy_from_slice(&5u64.to_be_bytes());
     v[43..59].fill(9);
@@ -363,7 +373,7 @@ fn state_rejections() {
     let named = OpId { counter: 5, device_id: pat(9) };
     let un = SyncLww { kind: 6, key: block_key(&pat(8), &named).to_vec(), undoes: Some(named), ..lww.clone() };
     let u = body(StateItem::SyncLww(un.clone()));
-    assert_eq!(u.len(), 123, "the longest SyncLww row");
+    assert_eq!(u.len(), 114, "the longest SyncLww row");
     assert!(matches!(StateItem::from_record(&rec(state_kind::SYNC_LWW, u.clone())).unwrap(), StateItem::SyncLww(x) if x == un));
     let ua = 2 + 56 + 8 + 16 + 8;
     let mut v = u.clone();
@@ -378,7 +388,7 @@ fn state_rejections() {
     let mut v = u.clone();
     v[ua + 8..ua + 24].fill(0);
     assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "undoes device 0");
-    // a kind 6 key names exactly its undoes, a kind 5 key the row's own id (§4.4, orch 7808384432)
+    // a kind 6 key names exactly its undoes (§4.4, orch 7808384432)
     let mut v = u.clone();
     v[ua + 7] ^= 1;
     assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "undoes other than the key's block");
@@ -389,41 +399,35 @@ fn state_rejections() {
     assert!(StateItem::SyncLww(SyncLww { kind: 1, ..un.clone() }).to_record().is_err());
     assert!(StateItem::SyncLww(SyncLww { key: vec![7], ..un.clone() }).to_record().is_err(), "kind 6 with a short key");
     assert!(StateItem::SyncLww(SyncLww { undoes: Some(OpId { counter: 0, device_id: pat(9) }), kind: 6, ..lww.clone() }).to_record().is_err());
-    let own = OpId { counter: 7, device_id: pat(10) };
-    let bl = SyncLww { kind: 5, key: block_key(&pat(8), &own).to_vec(), counter: 7, device_id: pat(10), tombstone_until_ms: None, undoes: None, blocked_ms: 100, source: 1 };
-    let b = body(StateItem::SyncLww(bl.clone()));
-    assert!(matches!(StateItem::from_record(&rec(state_kind::SYNC_LWW, b.clone())).unwrap(), StateItem::SyncLww(x) if x == bl));
-    let mut v = b.clone();
-    v[2 + 56 + 7] ^= 1;
-    assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "a Block key naming another op");
-    assert!(StateItem::SyncLww(SyncLww { counter: 8, ..bl.clone() }).to_record().is_err());
-    assert!(StateItem::SyncLww(SyncLww { key: pat::<32>(8).to_vec(), ..bl.clone() }).to_record().is_err(), "kind 5 keyed by the account alone");
-    // a Block row's blocked_ms (8) and source (1) after undoes (§7.3 row 18; orch, 2026-12-17):
-    // source 1 to 3 for kind 5, both zero for every other kind
-    let ba = 2 + 56 + 8 + 16 + 8 + 24;
-    assert_eq!(b.len(), ba + 9);
-    assert_eq!((&b[ba..ba + 8], b[ba + 8]), (&100u64.to_be_bytes()[..], 1));
-    for src in [0u8, 4, 255] {
-        let mut v = b.clone();
-        v[ba + 8] = src;
-        assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "kind 5 source {src}");
-        assert!(StateItem::SyncLww(SyncLww { source: src, ..bl.clone() }).to_record().is_err());
+    // an op that comes whole (kind 24; M5c layouts §6): as `SyncOp` encodes it, of the kinds whose
+    // body no other record says
+    let op = block_op();
+    let o = body(StateItem::Op(Box::new(block_op())));
+    assert_eq!(o, op.encode().unwrap().to_vec());
+    let of = |body: SyncBody| StateItem::Op(Box::new(SyncOp { id: OpId { counter: 3, device_id: pat(1) }, body }));
+    let marks = Marks::new(vec![pat(3)]).unwrap();
+    let ended = SyncBody::BlockedBy { account_id: pat(1), s_id: pat(2), day: 20_452, state: BlockedState::Ended };
+    for fine in [
+        SyncBody::Mark { account_id: pat(1), device_id: pat(2), marks },
+        SyncBody::DoorOpened { group: [0; 32], at_ms: 5 },
+        ended,
+    ] {
+        let k = fine.kind();
+        assert!(whole_op_kind(k));
+        let r = of(fine).to_record().unwrap();
+        assert!(matches!(StateItem::from_record(&r).unwrap(), StateItem::Op(x) if x.body.kind() == k && x.id.counter == 3));
     }
-    for (row, at) in [(&l, 3 + 8 + 16 + 8 + 24), (&u, ba)] {
-        let mut v = row.clone();
-        v[at + 3] = 1;
-        assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "blocked_ms on another kind");
-        let mut v = row.clone();
-        v[at + 8] = 1;
-        assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "source on another kind");
+    for other in [SyncBody::Answered { account_id: pat(1) }, SyncBody::ContactRemoved { account_id: pat(1) }, SyncBody::Unblock { undoes: op.id, account_id: pat(1) }] {
+        let k = other.kind();
+        assert!(!whole_op_kind(k));
+        let bytes = SyncOp { id: OpId { counter: 3, device_id: pat(1) }, body: other };
+        assert_eq!(state_err(state_kind::OP, &bytes.encode().unwrap()), ErrorKind::OutOfRange(Field::SyncKind), "kind {k}");
+        assert!(StateItem::Op(Box::new(bytes)).to_record().is_err());
     }
-    assert!(StateItem::SyncLww(SyncLww { blocked_ms: 5, ..lww.clone() }).to_record().is_err());
-    assert!(StateItem::SyncLww(SyncLww { source: 1, ..un.clone() }).to_record().is_err());
-    let mut v = b.clone();
-    v.truncate(ba + 8);
-    assert!(StateItem::from_record(&rec(state_kind::SYNC_LWW, v)).is_err(), "no source");
-    let zero_ms = SyncLww { blocked_ms: 0, ..bl };
-    assert!(matches!(StateItem::from_record(&rec(state_kind::SYNC_LWW, body(StateItem::SyncLww(zero_ms.clone())))).unwrap(), StateItem::SyncLww(x) if x == zero_ms));
+    assert!(StateItem::from_record(&rec(state_kind::OP, vec![])).is_err());
+    let mut v = o.clone();
+    v[0] = SYNC_VERSION - 1;
+    assert_eq!(state_err(state_kind::OP, &v), ErrorKind::UnknownVersion);
     // a sync_gone row (kind 22; orch, 2026-12-17): kind (1) ‖ key_hash (8) ‖ counter (8) ‖
     // device_id (16), 33 B; kinds 4, 5, 6 and 11; counter 1..SYNC_COUNTER_MAX; device not zero
     let gone = SyncGone { kind: 5, key_hash: pat(3), counter: 9, device_id: pat(4) };
@@ -435,7 +439,7 @@ fn state_rejections() {
         let x = SyncGone { kind: k, ..gone.clone() };
         assert!(matches!(StateItem::from_record(&rec(state_kind::SYNC_GONE, body(StateItem::SyncGone(x.clone())))).unwrap(), StateItem::SyncGone(y) if y == x));
     }
-    for k in [0u8, 1, 3, 7, 10, 12, 20, 21, 22, 255] {
+    for k in [0u8, 1, 3, 7, 10, 12, 20, 21, 22, 23, 25, 31, 255] {
         let mut v = g.clone();
         v[0] = k;
         assert_eq!(state_err(state_kind::SYNC_GONE, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "gone kind {k}");
@@ -527,7 +531,8 @@ fn secrets_are_not_printed() {
     let items = [
         StateItem::RootSeed(sk(0xAB)),
         StateItem::Contact(ContactRow { reintro_secret: Some(sk(0xAB)), ..contact(true) }),
-        StateItem::Invite(InviteRow { seed: sk(0xAB), access_key: Some(sk(0xAB)), ..invite(true) }),
+        StateItem::Invite(InviteRow { seed: sk(0xAB), access_key: Some(sk(0xAB)), key_secret: Some(sk(0xAB)), ..invite(true) }),
+        StateItem::Op(Box::new(SyncOp { id: OpId { counter: 1, device_id: pat(1) }, body: SyncBody::Block(BlockOp { account_id: pat(1), blocked_ms: 1, source: 1, again: false, secret: sk(0xAB), told: vec![] }) })),
         StateItem::InvitePrekey { invite_tag: pat(1), prekey_id: 1, created_s: 1, seed: sk(0xAB), superseded_ms: None, delete_after_ms: None },
         StateItem::MailboxOwn(MailboxOwn { slot: 0, account_id: pat(1), key: sk(0xAB), state: 1, asked_ms: 1, listen_until_epoch: None }),
         StateItem::MailboxDuty(MailboxDuty { owner: pat(1), key: sk(0xAB), slot: 0, accepted_ms: 1, last_owner_seen_ms: 1, state: 1 }),

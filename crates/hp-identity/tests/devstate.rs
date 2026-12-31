@@ -74,8 +74,8 @@ fn own() -> Vec<StateItem> {
     vec![vector("devrec_root_seed"), vector("devrec_own_manifest"), StateItem::LinkedBy(e_id()), vector("devrec_own_prekey"), vector("devrec_own_aks")]
 }
 
-/// A full account: own part, two contacts (one with every record), a block, an invite with
-/// its prekey, settings, the clock, a sync_lww and a sync_gone row and a device label.
+/// A full account: own part, two contacts (one with every record), an invite with its
+/// prekey, settings, the clock, a sync_lww and a sync_gone row, a block's whole op and a device label.
 fn account() -> Vec<StateItem> {
     let a = manifest_account();
     let mut b = a;
@@ -83,10 +83,10 @@ fn account() -> Vec<StateItem> {
     let mut v = own();
     v.extend([contact(a), vector("devrec_contact_manifest"), contact_prekey(a), contact_aks(a), contact_aks(a)]);
     v.extend([contact(b), contact_prekey(b)]);
-    v.extend([vector("devrec_block"), vector("devrec_invite_single"), invite_prekey(invite_tag()), invite_prekey(invite_tag())]);
+    v.extend([vector("devrec_invite_single"), invite_prekey(invite_tag()), invite_prekey(invite_tag())]);
     v.extend([vector("devrec_setting_receipts"), vector("devrec_setting_name"), vector("devrec_conversation_setting")]);
     v.extend([vector("devrec_mailbox_own"), vector("devrec_mailbox_exclude"), vector("devrec_mailbox_duty")]);
-    v.extend([vector("devrec_sync_clock"), vector("devrec_sync_lww"), vector("devrec_sync_gone"), vector("devrec_sync_tombstone"), vector("devrec_device_label")]);
+    v.extend([vector("devrec_sync_clock"), vector("devrec_sync_lww"), vector("devrec_sync_gone"), vector("devrec_op_block"), vector("devrec_sync_tombstone"), vector("devrec_device_label")]);
     v
 }
 
@@ -188,8 +188,8 @@ fn the_writer_refuses_what_the_reader_would() {
     for i in own() {
         w.push(&i).unwrap();
     }
-    w.push(&vector("devrec_block")).unwrap();
-    assert!(w.push(&contact(manifest_account())).is_err(), "contacts before blocks");
+    w.push(&vector("devrec_op_block")).unwrap();
+    assert!(w.push(&contact(manifest_account())).is_err(), "contacts before the ops");
     let w = StateWriter::new();
     assert!(w.finish().is_err(), "no own part, no End");
     let mut w = StateWriter::new();
@@ -252,8 +252,8 @@ fn the_reader_refuses_order_and_group_breaks() {
     v.truncate(3);
     cases.push(("the stream cut right after LinkedBy", v));
     let mut v = own();
-    v.extend([vector("devrec_block"), contact(a)]);
-    cases.push(("contact after a block", v));
+    v.extend([vector("devrec_op_block"), contact(a)]);
+    cases.push(("contact after an op", v));
     let mut v = own();
     v.extend([contact(b), vector("devrec_contact_manifest")]);
     cases.push(("manifest of another account", v));
@@ -273,7 +273,7 @@ fn the_reader_refuses_order_and_group_breaks() {
     v.extend([contact(a), contact(b), contact(a)]);
     cases.push(("contact twice", v));
     let mut v = own();
-    v.extend([vector("devrec_block"), contact_prekey(a)]);
+    v.extend([vector("devrec_invite_single"), contact_prekey(a)]);
     cases.push(("prekey with no contact before it", v));
     let mut v = own();
     v.extend([vector("devrec_invite_single"), invite_prekey([9; 8])]);
@@ -297,6 +297,13 @@ fn the_reader_refuses_order_and_group_breaks() {
     let mut v = own();
     v.extend([vector("devrec_sync_gone"), vector("devrec_sync_clock")]);
     cases.push(("sync_gone before the clock", v));
+    // a whole op (kind 24) comes just after the sync_gone rows (M5c §6)
+    let mut v = own();
+    v.extend([vector("devrec_op_block"), vector("devrec_sync_gone")]);
+    cases.push(("an op before sync_gone", v));
+    let mut v = own();
+    v.extend([vector("devrec_sync_tombstone"), vector("devrec_op_block")]);
+    cases.push(("an op after a contact tombstone", v));
     for (name, items) in cases {
         assert!(read(&with_end(&items)).is_some(), "{name}");
     }

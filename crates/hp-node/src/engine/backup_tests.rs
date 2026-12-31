@@ -685,11 +685,12 @@ fn a_post_that_lost_its_session_goes_again_on_the_same_link() {
     let (mut p, keys, t) = posting("resession", 421);
     let mk = p.m.key();
     // more than one window of pieces
-    for i in 0..1_500u32 {
+    let many = (0..1_500u32).map(|i| {
         let mut a = [0xCC; 32];
         a[..4].copy_from_slice(&i.to_be_bytes());
-        p.e.live().store.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, 1, 1)", [&a[..]]).unwrap();
-    }
+        a
+    });
+    crate::repair::store_blocks(&mut p.e.live().store, many, &mut TestRng::seeded(422));
     let t = t + 2 * HOUR;
     p.tick(t);
     p.round(7);

@@ -11,7 +11,7 @@
 | **Sync ops** | `sync.rs` `sync_kind` | 1 to 22 | – | 23 to 39 | 40 to 59 |
 | **Net messages** (`CHANNEL_NET`) | `net.rs` `msg_type` | 0x01 to 0x15 | 0x16 to 0x18 ("take it there"), 0x19 to 0x1B (circuits) | 0x1C to 0x1F | 0x20 to 0x27 |
 | **Register flags** | `net.rs` | bits 0 and 1 | bit 2 (*held*) | – | – |
-| **Envelope types** | `session.rs` `ETYPE_*` | 0x11 to 0x16 | – | – | 0x17 (sender keys) |
+| **Envelope types** | `session.rs` `ETYPE_*` | 0x11 to 0x16 | – | 0x18 (unblock object) | 0x17 (sender keys) |
 | **Device message types** | `session.rs` `dtype` | 0x01 to 0x05 | – | – | 0x06 (group message) |
 | **Backup sections** | `backup.rs` | 1 to 9 | – | 11 to 15 | 10, 16 to 19 |
 | **Device link, state records** | `devlink.rs` | 1 to 23, 0xFF | – | 24 to 31 | 32 to 47 |

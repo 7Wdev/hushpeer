@@ -328,7 +328,7 @@ fn a_contact_is_compared_marked_and_named() {
     let (ev, mut rng) = (e.eng.ev.clone(), TestRng::seeded(6));
     e.live().store.conn().execute("UPDATE contact SET nickname = 'Bea', verified = 1 WHERE account_id = ?1", params![&B[..]]).unwrap();
     while e.evr.try_recv().is_ok() {}
-    assert!(e.live().sync_effect(hp_identity::syncstore::Effect::ContactChanged(B), &ev, &mut rng));
+    assert!(e.live().sync_effect(hp_identity::syncstore::Effect::ContactChanged(B), &ev, T0, &mut rng));
     assert_eq!(std::iter::from_fn(|| e.evr.try_recv().ok()).collect::<Vec<_>>(), changed(Some("Bea"), true));
 }
 

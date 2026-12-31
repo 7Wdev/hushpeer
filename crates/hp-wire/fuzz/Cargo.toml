@@ -335,3 +335,11 @@ path = "fuzz_targets/pair_key.rs"
 test = false
 doc = false
 bench = false
+
+# M5c layouts §2, §3, §5.
+[[bin]]
+name = "block_object"
+path = "fuzz_targets/block_object.rs"
+test = false
+doc = false
+bench = false

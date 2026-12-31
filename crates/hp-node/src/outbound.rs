@@ -127,9 +127,10 @@ mod tests {
             (ratchet, vec![K::Device, K::Invite, K::Reply]),
             (chunk, vec![K::Device, K::Account, K::Invite, K::Reply]),
             (fragment(ETYPE_SETUP, 7_176), vec![K::Device]),
-            (fragment(ETYPE_REQUEST, 9_326), vec![K::Invite]),
+            (fragment(ETYPE_REQUEST, hp_wire::consts::CONTACT_REQUEST_LEN), vec![K::Invite]),
             (fragment(ETYPE_INVITE_BUNDLE, 7_185), vec![K::Lan]),
             (fragment(ETYPE_REINTRO, 266), vec![K::Device, K::Account]),
+            (fragment(ETYPE_UNBLOCK, hp_wire::consts::UNBLOCK_SEALED_LEN), vec![K::Unblock]),
         ];
         let now = 1_800_000_000_000;
         let mut heads = std::collections::BTreeSet::new();

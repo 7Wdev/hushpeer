@@ -6,6 +6,8 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use hp_crypto::{hash, seed_from_mnemonic, SecretBytes};
+use hp_crypto::test_rng::TestRng;
+use hp_identity::invitekey::{InviteKey, InviteKeyKind};
 use hp_identity::invite::{puzzle_challenge, puzzle_mint, puzzle_verify, InviteSecrets};
 use hp_identity::keys::{backup_key, recovery_dht_public, recovery_tag, AccountKeys};
 use hp_identity::lanes::{access_key, access_mac, token};
@@ -79,6 +81,20 @@ fn render() -> String {
     let _ = writeln!(s, "inviter_id = {}", hex(&[0x22; 32]));
     let _ = writeln!(s, "token = {}", hex(&token(&ik, &[0x11; 32], &[0x22; 32])));
     s.push('\n');
+    for secret_byte in [0x00u8, 0x5a] {
+        let secret = SecretBytes::from_array([secret_byte; 32]);
+        for (n, kind) in [InviteKeyKind::Given, InviteKeyKind::Public].into_iter().enumerate() {
+            let k = InviteKey::draw(kind, |_| false, &mut TestRng::seeded(n as u64 + 1));
+            let word = k.word(&secret);
+            assert_eq!(InviteKey::read(&secret, &word), Some(k));
+            let _ = writeln!(s, "# the key in a copy of a link (M5c §3.1); kind 0 is given, 1 public");
+            let _ = writeln!(s, "invite_key_secret = {}", hex(secret.expose_secret()));
+            let _ = writeln!(s, "invite_key_kind = {n}");
+            let _ = writeln!(s, "invite_key_number = {}", k.number());
+            let _ = writeln!(s, "invite_key_word = {}", hex(&word));
+            s.push('\n');
+        }
+    }
     let core = b"hp-identity puzzle vector core";
     let c = puzzle_challenge(core);
     let (n, evals) = puzzle_mint(core, 3).unwrap();

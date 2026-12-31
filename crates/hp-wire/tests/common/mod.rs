@@ -118,6 +118,7 @@ pub fn invite_single() -> Invite {
         account_id: pat::<32>(0x70),
         seed: InviteSeed::from_bytes(pat::<32>(0x71)),
         expiry: 29_510_000,
+        word: None,
         nodes: vec![Endpoint::ipv4([192, 0, 2, 1], 6881), Endpoint::ipv4([198, 51, 100, 7], 51413), ep(0x72, 443)],
         hints: Hints::default(),
     }
@@ -129,9 +130,15 @@ pub fn invite_reusable() -> Invite {
         account_id: pat::<32>(0x73),
         seed: InviteSeed::from_bytes(pat::<32>(0x74)),
         expiry: 0,
+        word: Some(LinkWord { word: Word { kind: WordKind::Key, word: pat(0x76) }, tag: pat(0x77) }),
         nodes: vec![],
         hints: Hints::default(),
     }
+}
+
+/// A personal link with a friend's introduction (M5c layouts §2).
+pub fn invite_introduced() -> Invite {
+    Invite { expiry: 29_520_000, word: Some(LinkWord { word: Word { kind: WordKind::Intro, word: pat(0x78) }, tag: pat(0x79) }), ..invite_reusable() }
 }
 
 pub fn invite_qr() -> Invite {

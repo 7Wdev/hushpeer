@@ -7,9 +7,10 @@
 //! everything before anything is left out for its size, in a canonical order:
 //! - **user:** what the user decides, and what follows from it: contacts with their nickname,
 //!   verified flag and `reintro_secret`, blocks, the own address key set, mailboxes, reusable
-//!   invites, settings, the manifest floor;
-//! - **drift:** what moves by itself: a contact's name, address key set and devices, an invite's
-//!   work level and prekeys. Alone it is posted at most once a day.
+//!   invites, settings, the manifest floor, "Open now";
+//! - **drift:** what moves by itself: a contact's name, address key set, devices and whether the user
+//!   has answered, an invite's work level and prekeys, who came by which way, marks, the list behind
+//!   the link, who has blocked the user. Alone it is posted at most once a day.
 //!
 //! Neither holds the post's order or week, nor the contacts' order by activity, so a chat never
 //! shows in them. How many contacts cannot be backed up yet is left out too.
@@ -50,7 +51,7 @@ pub fn changes_backup(kind: u8) -> bool {
     use sync_kind::*;
     matches!(
         kind,
-        CONTACT_ADDED | CONTACT_UPDATE | CONTACT_REMOVED | BLOCK | UNBLOCK | AKS_UPDATE | INVITE_CREATED | INVITE_CHANGED | INVITE_REVOKED | SETTING | MAILBOX_CHOICE
+        CONTACT_ADDED | CONTACT_UPDATE | CONTACT_REMOVED | BLOCK | UNBLOCK | AKS_UPDATE | INVITE_CREATED | INVITE_CHANGED | INVITE_REVOKED | SETTING | MAILBOX_CHOICE | DOOR_OPENED
     )
 }
 
@@ -99,18 +100,20 @@ pub fn digests_of(b: &AccountBackupV2) -> Result<Digests> {
         put(&mut user, c.reintro_secret.as_ref().map_or(&[][..], |k| &k.expose_secret()[..]));
         put(&mut drift, &c.account_id);
         put(&mut drift, &c.name.0);
+        put(&mut drift, &[u8::from(c.unanswered)]);
         put(&mut drift, &Zeroizing::new(c.aks.encode()?));
         let mut devices = c.device_ids.clone();
         devices.sort_unstable();
         put(&mut drift, &devices.concat());
     }
     let mut blocks: Vec<_> = b.blocks.iter().collect();
-    blocks.sort_by_key(|x| x.account_id);
+    blocks.sort_by_key(|x| x.order());
     put(&mut user, b"blocks");
     for x in blocks {
-        put(&mut user, &x.account_id);
+        put(&mut user, &x.order());
         put(&mut user, &x.blocked_ms.to_be_bytes());
-        put(&mut user, &[x.source]);
+        put(&mut user, &[x.source, u8::from(x.again)]);
+        put(&mut user, x.secret.expose_secret());
     }
     let mut mailboxes: Vec<_> = b.mailboxes.iter().collect();
     mailboxes.sort_by_key(|m| m.slot);
@@ -128,6 +131,7 @@ pub fn digests_of(b: &AccountBackupV2) -> Result<Digests> {
         put(&mut user, &i.invite_tag);
         put(&mut user, i.seed.expose_secret());
         put(&mut user, i.access_key.as_ref().map_or(&[][..], |k| &k.expose_secret()[..]));
+        put(&mut user, i.key_secret.as_ref().map_or(&[][..], |k| &k.expose_secret()[..]));
         put(&mut user, &i.label.0);
         put(&mut user, &i.created_ms.to_be_bytes());
         put(&mut user, &i.expiry_min.to_be_bytes());
@@ -154,6 +158,11 @@ pub fn digests_of(b: &AccountBackupV2) -> Result<Digests> {
         put(&mut user, &v);
     }
     put(&mut user, &b.manifest_floor.to_be_bytes());
+    put(&mut user, b"ops");
+    put(&mut drift, b"ops");
+    for o in &b.ops {
+        put(if o.body.kind() == sync_kind::DOOR_OPENED { &mut user } else { &mut drift }, &o.encode()?);
+    }
     // the sealed size after the least active contacts made room (`fit_v2`)
     let sealed = b.padded_len().min(BACKUP_V2_MAX) + BACKUP_V2_SEAL_OVERHEAD;
     let pieces = u8::try_from(sealed.div_ceil(BACKUP_PIECE_DATA_MAX)).map_err(|_| IdentityError::InvalidInput("backup piece count"))?;

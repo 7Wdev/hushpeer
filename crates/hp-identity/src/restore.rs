@@ -7,6 +7,14 @@
 //! changes are the differences between the base and the store, plus the own sync ops of a block or
 //! a removal. If in doubt whether the user blocked an account, the block stays.
 //!
+//! **A block is an op again, with the id that it had** (M5c layouts §6), so that an unblock reaches the
+//! devices linked later. As long as the search goes on, a `Block` that the base has is no decision of
+//! the user's on this device; one that the base doesn't have is, and so is every `Unblock`. The block of a
+//! version 1 copy, which names accounts only, gets an op of this device's once the search is over.
+//!
+//! **What the backup says of who came, "Open now" and the list behind the link** stands beside what is
+//! here: these are facts, and a newer backup doesn't take one back.
+//!
 //! **The base kept for the next blob** is the newer blob with every decision of the user taken out
 //! of it (a contact the user removed is in it, one the user added is not), so each decision still
 //! shows as a difference when a third blob comes. It is sealed with the store's own sealer, so a
@@ -20,10 +28,10 @@ use hp_crypto::{hash, SecretBytes, XwhSecretKey};
 use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
 use hp_store::Store;
 use hp_wire::backup::{AccountBackupV2, BackupBlock, BackupContact};
-use hp_wire::consts::{DEVICE_ID_LEN, RESTORE_BEACON_HOLD, SYNC_COUNTER_JUMP, SYNC_COUNTER_MAX, XWH_PUBLIC_KEY_LEN};
+use hp_wire::consts::{DEVICE_ID_LEN, RESTORE_BEACON_HOLD, SYNC_BLOCK_KEY_LEN, SYNC_COUNTER_JUMP, SYNC_COUNTER_MAX};
 use hp_wire::devrecord::{InviteRow, Setting};
-use hp_wire::sync::sync_kind;
-use hp_wire::{InviteKind, Manifest, OwnAddressKeySet};
+use hp_wire::sync::{sync_kind, BlockOp, OpId, SyncBody, SyncOp};
+use hp_wire::{Manifest, OwnAddressKeySet, SecretKey32};
 use rand_core::CryptoRng;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
@@ -32,7 +40,8 @@ use crate::account::{self, aks_row_key, arr, copy32, load_manifest, own_aks, sec
 use crate::aks;
 use crate::backup::{v1_adds_blocks, week_of};
 use crate::error::{IdentityError, Result};
-use crate::invite::{seal_bundle, InviteSecrets};
+use crate::blockstore::{self, HowBlocked};
+use crate::invite::InviteSecrets;
 use crate::keys::AccountKeys;
 use crate::lanes::FloodState;
 use crate::mailbox_store;
@@ -95,8 +104,12 @@ pub fn state(store: &Store) -> Result<Option<RestoreState>> {
         (Some(s), Some(d), Some(w)) => Some((s.max(0) as u64, arr(&d, "restore_state.seq_device")?, w)),
         _ => None,
     };
+    Ok(Some(RestoreState { deadline_ms: deadline.max(0) as u64, chosen, newer: open("newer_sealed", newer)?, base: open("base_sealed", base)?, v1: v1_of(&v1b)? }))
+}
+
+fn v1_of(b: &[u8]) -> Result<BTreeMap<Id, u32>> {
     let mut v1 = BTreeMap::new();
-    let (entries, rest) = v1b.as_chunks::<V1_ENTRY>();
+    let (entries, rest) = b.as_chunks::<V1_ENTRY>();
     if !rest.is_empty() {
         return Err(IdentityError::Corrupt("restore_state.v1_blocks"));
     }
@@ -104,7 +117,7 @@ pub fn state(store: &Store) -> Result<Option<RestoreState>> {
         let (w, a) = e.split_at(4);
         v1.insert(arr(a, "restore_state.v1_blocks")?, u32::from_be_bytes(arr(w, "restore_state.v1_blocks")?));
     }
-    Ok(Some(RestoreState { deadline_ms: deadline.max(0) as u64, chosen, newer: open("newer_sealed", newer)?, base: open("base_sealed", base)?, v1 }))
+    Ok(v1)
 }
 
 fn v1_bytes(v1: &BTreeMap<Id, u32>) -> Vec<u8> {
@@ -148,11 +161,23 @@ fn clock_start(now_ms: u64) -> u64 {
 }
 
 /// The search ends: its state goes, in one transaction with the clock's start. So with no blob
-/// found, this device's posts still rank above the lost device's.
-pub fn end_search(store: &mut Store, now_ms: u64) -> Result<()> {
-    txn(store, |tx, _| {
+/// found, this device's posts still rank above the lost device's. A block that only a version 1 copy
+/// brought becomes an op of this device now: nothing can take it out again but the user.
+pub fn end_search(store: &mut Store, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
+    txn(store, |tx, sealer| {
         syncstore::raise_clock(tx, clock_start(now_ms))?;
+        let v1b: Option<Vec<u8>> = tx.query_row("SELECT v1_blocks FROM restore_state WHERE id = 1", [], |r| r.get(0)).optional()?;
         tx.execute("DELETE FROM restore_state", [])?;
+        let Some(own) = syncstore::OwnDevices::load_here(tx)? else { return Ok(()) };
+        for a in v1_of(&v1b.unwrap_or_default())?.keys() {
+            let source: Option<u8> = tx.query_row("SELECT source FROM blocklist WHERE account_id = ?1", [&a[..]], |r| r.get(0)).optional()?;
+            let Some(source) = source else { continue };
+            if syncstore::block_state(tx, a)?.blocked() {
+                continue;
+            }
+            let body = blockstore::block_body(tx, sealer, rng, a, source, &HowBlocked::default(), now_ms)?;
+            syncstore::make_op_in(tx, sealer, rng, None, &own, body, now_ms)?;
+        }
         Ok(())
     })
 }
@@ -214,13 +239,14 @@ struct Now {
     removed: BTreeSet<Id>,
 }
 
-const SETTINGS: [&str; 4] = ["read_receipts", "link_previews", "disappear_default", "display_name"];
+const SETTINGS: [&str; 5] = ["read_receipts", "link_previews", "disappear_default", "ask_first", "display_name"];
 
 pub(crate) fn setting_row(s: &Setting) -> Result<(&'static str, Vec<u8>)> {
     Ok(match s {
         Setting::ReadReceipts(b) => ("read_receipts", vec![u8::from(*b)]),
         Setting::LinkPreviews(b) => ("link_previews", vec![u8::from(*b)]),
         Setting::DisappearDefault(s) => ("disappear_default", s.to_be_bytes().to_vec()),
+        Setting::AskFirst(b) => ("ask_first", vec![u8::from(*b)]),
         Setting::DisplayName(n) => ("display_name", user_text(n, "backup: display name")?.into_bytes()),
     })
 }
@@ -272,17 +298,26 @@ fn now_of(c: &Connection) -> Result<Now> {
     Ok(Now { contacts, blocks: ids(c, "SELECT account_id FROM blocklist")?, invites, settings, removed })
 }
 
+/// A `Block`'s place among the blocks: its account and its op's id.
+type BlockKey = [u8; SYNC_BLOCK_KEY_LEN];
+
 /// Whether the user's own ops decide `account`'s block: `Some(true)` blocked, `Some(false)`
-/// unblocked. A block that a backup restored has no op.
-fn decided_by_op(c: &Connection, account: &Id) -> Result<Option<bool>> {
+/// unblocked. A block that the backup brought which the restore stands on (`base`) decides nothing.
+fn decided_by_op(c: &Connection, account: &Id, base: &BTreeSet<BlockKey>) -> Result<Option<bool>> {
     let st = syncstore::block_state(c, account)?;
-    Ok(if st.blocked() {
+    Ok(if st.live().any(|id| !base.contains(&hp_wire::sync::block_key(account, id))) {
         Some(true)
-    } else if st.blocks.is_empty() {
+    } else if st.blocks.is_empty() || st.blocked() {
         None
     } else {
         Some(false)
     })
+}
+
+/// The op that a block in a backup is.
+fn block_op(b: &BackupBlock) -> SyncOp {
+    let secret = SecretKey32::from_bytes(*b.secret.expose_secret());
+    SyncOp { id: b.id, body: SyncBody::Block(BlockOp { account_id: b.account_id, blocked_ms: b.blocked_ms, source: b.source, again: b.again, secret, told: Vec::new() }) }
 }
 
 fn nick_of(c: &BackupContact) -> Option<String> {
@@ -324,7 +359,7 @@ struct InviteSeals {
     label: Option<String>,
     seed: Vec<u8>,
     access: Option<Vec<u8>>,
-    bundle: Vec<u8>,
+    key_secret: Option<Vec<u8>>,
     prekeys: Vec<Prekey>,
 }
 
@@ -389,48 +424,68 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
     }
     // the blob as the next base; the user's decisions are taken out of it on the way
     let mut nb = AccountBackupV2::decode(&n.encode()?)?;
+    nb.ops.clear();
     let mut b_contacts: HashMap<Id, BackupContact> = HashMap::new();
     let mut b_blocks: BTreeSet<Id> = BTreeSet::new();
+    let mut b_keys: BTreeSet<BlockKey> = BTreeSet::new();
     let mut b_settings: Vec<Setting> = Vec::new();
     let mut b_invites: HashMap<[u8; 8], InviteRow> = HashMap::new();
     if let Some(b) = base {
         b_contacts = b.contacts.into_iter().map(|c| (c.account_id, c)).collect();
         b_blocks = b.blocks.iter().map(|x| x.account_id).collect();
+        b_keys = b.blocks.iter().map(BackupBlock::order).collect();
         b_settings = b.settings;
         b_invites = b.invites.into_iter().map(|i| (i.invite_tag, i)).collect();
     }
 
     // -- blocks: the user's own decision first, then the blob's. A contact made since decides
     // nothing: the app could not show that the account was blocked (orch)
-    let n_blocks: HashMap<Id, &BackupBlock> = n.blocks.iter().map(|b| (b.account_id, b)).collect();
+    let mut n_blocks: HashMap<Id, Vec<&BackupBlock>> = HashMap::new();
+    for b in &n.blocks {
+        n_blocks.entry(b.account_id).or_default().push(b);
+    }
     let mut all: BTreeSet<Id> = now.blocks.iter().chain(n_blocks.keys()).chain(&b_blocks).chain(v1.keys()).copied().collect();
     all.remove(&me);
     let (mut block, mut unblock) = (Vec::new(), Vec::new());
+    // the ops of this blob's blocks to put in, and those of the base's to take out
+    let (mut put, mut take): (Vec<&BackupBlock>, Vec<BlockKey>) = (Vec::new(), Vec::new());
     let mut blocked: BTreeSet<Id> = BTreeSet::new();
     for a in all {
         let here = now.blocks.contains(&a);
         let based = b_blocks.contains(&a) || v1.contains_key(&a);
-        let user = match decided_by_op(store.conn(), &a)? {
+        let theirs = n_blocks.get(&a);
+        let user = match decided_by_op(store.conn(), &a, &b_keys)? {
             Some(d) => Some(d),
             None if here && !based => Some(true),
             None if !here && based => Some(false),
             None => None,
         };
         let stays = match user {
-            Some(d) => {
+            // the user blocked it here: the blob's blocks stand beside, with what Tom was told by them
+            Some(true) => {
                 nb.blocks.retain(|x| x.account_id != a);
                 v1.remove(&a);
-                if !d {
-                    nb.blocks.push(BackupBlock { account_id: a, blocked_ms: 0, source: 1 });
-                }
-                d
+                put.extend(theirs.into_iter().flatten());
+                true
             }
-            None => match (n_blocks.get(&a), v1.get(&a)) {
-                (Some(x), _) => {
+            // a base with a block that isn't here says that the user undid it
+            Some(false) => {
+                v1.remove(&a);
+                if theirs.is_none() {
+                    let id = OpId { counter: 1, device_id: account.device.device_id };
+                    nb.blocks.push(BackupBlock { id, account_id: a, blocked_ms: 0, source: 1, again: false, secret: SecretKey32::from_bytes([1; 32]) });
+                }
+                false
+            }
+            None => match (theirs, v1.get(&a)) {
+                (Some(xs), _) => {
                     v1.remove(&a);
                     if !here {
-                        block.push((a, to_i64(x.blocked_ms, "backup: block time")?, x.source));
+                        block.push(a);
                     }
+                    put.extend(xs);
+                    let keys: BTreeSet<BlockKey> = xs.iter().map(|x| x.order()).collect();
+                    take.extend(b_keys.iter().filter(|k| k.starts_with(&a) && !keys.contains(*k)));
                     true
                 }
                 // only a version 1 copy of a later week than this blob keeps its blocks (§6.1)
@@ -440,6 +495,7 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
                     if here {
                         unblock.push(a);
                     }
+                    take.extend(b_keys.iter().filter(|k| k.starts_with(&a)));
                     false
                 }
             },
@@ -447,6 +503,10 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
         if stays {
             blocked.insert(a);
         }
+    }
+    nb.blocks.sort_by_key(BackupBlock::order);
+    for b in &put {
+        to_i64(b.blocked_ms, "backup: block time")?;
     }
 
     // -- contacts
@@ -627,7 +687,7 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
         if i.here.is_none() {
             next_id += 1;
         }
-        invite_seals.push(seal_invite(store, account, n, i, id, rng)?);
+        invite_seals.push(seal_invite(store, n, i, id, rng)?);
     }
 
     // a contact cut off here knows the released mailbox keys, as after any block (§5.2)
@@ -644,7 +704,8 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
     let out_contacts = contacts.iter().map(|(c, _)| (c.account_id, c.device_ids.clone())).collect();
 
     txn(store, |tx, sealer| {
-        syncstore::raise_clock(tx, n.seq.max(clock_start(now_ms)))?;
+        let ids = n.blocks.iter().map(|b| b.id).chain(n.ops.iter().map(|o| o.id));
+        syncstore::raise_clock(tx, ids.map(|id| id.counter).fold(n.seq.max(clock_start(now_ms)), u64::max))?;
         if let Some(m) = &new_manifest {
             tx.execute(
                 "UPDATE manifest SET version = ?1, bytes = ?2, hash = ?3, received_ms = ?4 WHERE account_id = ?5",
@@ -655,6 +716,8 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
             "INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET version = excluded.version",
             [version as i64],
         )?;
+        // by what those came who are blocked with this, and whoever claims to be them
+        let ways = blocked.iter().map(|a| Ok((*a, blockstore::ways_at_block(tx, a)?))).collect::<Result<Vec<_>>>()?;
         // the accounts that go, before anything new is written
         for a in &dropped {
             if blocked.contains(a) {
@@ -667,11 +730,23 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
             // nor is a contact that went served any more (§5.6); its bucket goes after the commit
             mailbox_store::end_duty(tx, a)?;
         }
+        for key in &take {
+            tx.execute("DELETE FROM sync_lww WHERE kind = ?1 AND key = ?2", params![sync_kind::BLOCK, &key[..]])?;
+        }
         for a in &unblock {
             tx.execute("DELETE FROM blocklist WHERE account_id = ?1", [&a[..]])?;
         }
-        for (a, ms, source) in &block {
-            tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&a[..], ms, source])?;
+        for b in &put {
+            if !syncstore::has_row(tx, sync_kind::BLOCK, &b.order())? {
+                blockstore::put_whole_in(tx, &mut syncstore::Sealing { sealer, rng: &mut *rng }, &block_op(b), now_ms)?;
+                // what the user wrote before it is never sent again
+                account::give_up(tx, &b.account_id, Some(b.blocked_ms))?;
+            }
+        }
+        for a in &blocked {
+            syncstore::list_block_in(tx, a)?;
+        }
+        for a in &block {
             cut_off_in(tx, a)?;
         }
         // own sets
@@ -754,6 +829,16 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
         for (i, s) in invites.iter().zip(&invite_seals) {
             put_invite(tx, i.row, s, now_ms)?;
         }
+        for op in &n.ops {
+            blockstore::merge_whole_in(tx, &mut syncstore::Sealing { sealer, rng: &mut *rng }, &me, op, now_ms)?;
+        }
+        let own = syncstore::OwnDevices::load_conn(tx, account)?;
+        for (a, ways) in &ways {
+            blockstore::say_blocked_ways(tx, sealer, rng, &own, a, ways, now_ms)?;
+        }
+        blockstore::tidy_in(tx)?;
+        // each personal link's bundle is sealed for this device, with the newest prekey and the list
+        account::reseal_links_in(tx, sealer, account, now_ms, rng)?;
         for (k, v) in &settings {
             match v {
                 Some(v) => tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![k, v])?,
@@ -768,7 +853,7 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
         }
         Ok(())
     })?;
-    for a in block.iter().map(|b| &b.0).chain(&dropped) {
+    for a in block.iter().chain(&dropped) {
         mailbox_store::drop_owner_bucket(store, a);
     }
     store.checkpoint_or_owe(now_ms);
@@ -791,8 +876,8 @@ fn put_contact(tx: &Transaction<'_>, c: &BackupContact, to: &ContactTo, reintro:
         ContactTo::Insert => {
             let (name, nick) = (normalize_name(&c.name.0), nick_of(c));
             tx.execute(
-                "INSERT INTO contact (account_id, display_name, name_skeleton, nickname, nickname_skeleton, verified, added_ms, reintro_secret_sealed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![id, name, skeleton(&name), nick, nick.as_deref().map(skeleton), i64::from(c.verified), now_ms as i64, reintro],
+                "INSERT INTO contact (account_id, display_name, name_skeleton, nickname, nickname_skeleton, verified, added_ms, reintro_secret_sealed, unanswered) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![id, name, skeleton(&name), nick, nick.as_deref().map(skeleton), i64::from(c.verified), now_ms as i64, reintro, c.unanswered],
             )?;
         }
         ContactTo::Update { name, nick, verified } => {
@@ -805,16 +890,17 @@ fn put_contact(tx: &Transaction<'_>, c: &BackupContact, to: &ContactTo, reintro:
             if let Some(x) = verified {
                 tx.execute("UPDATE contact SET verified = ?1 WHERE account_id = ?2", params![i64::from(*x), id])?;
             }
-            tx.execute("UPDATE contact SET reintro_secret_sealed = ?1 WHERE account_id = ?2", params![reintro, id])?;
+            // "not answered yet" only ever ends
+            tx.execute("UPDATE contact SET reintro_secret_sealed = ?1, unanswered = min(unanswered, ?2) WHERE account_id = ?3", params![reintro, c.unanswered, id])?;
         }
         ContactTo::Keep => {}
     }
     Ok(())
 }
 
-/// The secrets of one invite sealed for this store, and its bundle re-sealed for this device under
-/// the newest prekey: the blob's prekeys, beside any made here since under another id.
-fn seal_invite(store: &Store, account: &Account, n: &AccountBackupV2, i: &InviteTo<'_>, id: i64, rng: &mut dyn CryptoRng) -> Result<InviteSeals> {
+/// The secrets of one invite sealed for this store: the blob's prekeys go beside any made here since
+/// under another id.
+fn seal_invite(store: &Store, n: &AccountBackupV2, i: &InviteTo<'_>, id: i64, rng: &mut dyn CryptoRng) -> Result<InviteSeals> {
     let row = i.row;
     let rk = (id as u64).to_be_bytes();
     let seed = SecretBytes::<32>::from_array(*row.seed.expose_secret());
@@ -831,33 +917,24 @@ fn seal_invite(store: &Store, account: &Account, n: &AccountBackupV2, i: &Invite
         let sealed = store.sealer().seal(rng, "invite_prekey", "seed_sealed", &prk, pseed.expose_secret())?;
         prekeys.push((pk.prekey_id, pk.created_s, pubk, sealed, pk.superseded_ms, pk.delete_after_ms));
     }
-    let here: Option<(u32, i64, Vec<u8>)> = store
-        .conn()
-        .query_row("SELECT prekey_id, created_s, pub FROM invite_prekey WHERE invite_id = ?1 ORDER BY prekey_id DESC LIMIT 1", [i.here], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .optional()?;
-    // the blob's last, so that it wins at an equal id (`max_by_key` takes the last)
-    let newest = here.map(|h| (h.0, h.1.max(0) as u64, h.2)).into_iter().chain(prekeys.iter().map(|p| (p.0, p.1, p.2.clone()))).max_by_key(|p| p.0);
-    let bundle = match newest {
-        Some((pid, created, pubk)) if row.state == 1 => {
-            let pubk: [u8; XWH_PUBLIC_KEY_LEN] = arr(&pubk, "invite_prekey.pub")?;
-            seal_bundle(&account::build_bundle(account, InviteKind::Reusable, pid, created, &pubk, row.min_work), &sec.bundle_key, rng)?
-        }
-        _ => Vec::new(),
-    };
     let access = match &row.access_key {
         Some(k) => Some(store.sealer().seal(rng, "invite", "access_key_sealed", &rk, k.expose_secret())?),
         None => None,
     };
+    let key_secret = match &row.key_secret {
+        Some(k) => Some(store.sealer().seal(rng, "invite", "key_secret_sealed", &rk, k.expose_secret())?),
+        None => return Err(IdentityError::Corrupt("backup: personal link without its secret")),
+    };
     let seed = store.sealer().seal(rng, "invite", "seed_sealed", &rk, seed.expose_secret())?;
-    Ok(InviteSeals { id, new: i.here.is_none(), label: i.label.clone(), seed, access, bundle, prekeys })
+    Ok(InviteSeals { id, new: i.here.is_none(), label: i.label.clone(), seed, access, key_secret, prekeys })
 }
 
 fn put_invite(tx: &Transaction<'_>, row: &InviteRow, s: &InviteSeals, now_ms: u64) -> Result<()> {
     if s.new {
         tx.execute(
-            "INSERT INTO invite (invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, bundle_sealed) \
-             VALUES (?1, 2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![s.id, s.seed, &row.invite_tag[..], s.access, s.label, to_i64(row.created_ms, "backup: invite time")?, row.expiry_min, row.state, row.min_work, s.bundle],
+            "INSERT INTO invite (invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, bundle_sealed, key_secret_sealed) \
+             VALUES (?1, 2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, x'', ?10)",
+            params![s.id, s.seed, &row.invite_tag[..], s.access, s.label, to_i64(row.created_ms, "backup: invite time")?, row.expiry_min, row.state, row.min_work, s.key_secret],
         )?;
         if row.state == 1 {
             tx.execute(
@@ -866,7 +943,7 @@ fn put_invite(tx: &Transaction<'_>, row: &InviteRow, s: &InviteSeals, now_ms: u6
             )?;
         }
     } else {
-        tx.execute("UPDATE invite SET label = ?1, state = ?2, min_work = ?3, bundle_sealed = ?4 WHERE invite_id = ?5", params![s.label, row.state, row.min_work, s.bundle, s.id])?;
+        tx.execute("UPDATE invite SET label = ?1, state = ?2, min_work = ?3, bundle_sealed = x'' WHERE invite_id = ?4", params![s.label, row.state, row.min_work, s.id])?;
     }
     for (pid, created, pubk, sealed, sup, del) in &s.prekeys {
         tx.execute(
@@ -891,6 +968,7 @@ pub fn add_v1_blocks(store: &mut Store, account: &Account, blocks: &[Id], week: 
     }
     let now = now_of(store.conn())?;
     let base_blocks: BTreeSet<Id> = st.base.iter().flat_map(|b| b.blocks.iter().map(|c| c.account_id)).collect();
+    let base_keys: BTreeSet<BlockKey> = st.base.iter().flat_map(|b| b.blocks.iter().map(BackupBlock::order)).collect();
     let mut v1 = st.v1;
     let mut add: Vec<Id> = Vec::new();
     for a in blocks {
@@ -904,7 +982,7 @@ pub fn add_v1_blocks(store: &mut Store, account: &Account, blocks: &[Id], week: 
             }
             continue;
         }
-        let undone = base_blocks.contains(a) || v1.contains_key(a) || decided_by_op(store.conn(), a)? == Some(false);
+        let undone = base_blocks.contains(a) || v1.contains_key(a) || decided_by_op(store.conn(), a, &base_keys)? == Some(false);
         if undone {
             continue;
         }
@@ -918,6 +996,7 @@ pub fn add_v1_blocks(store: &mut Store, account: &Account, blocks: &[Id], week: 
             } else {
                 tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, 1)", params![&a[..], now_ms as i64])?;
                 cut_off_in(tx, a)?;
+                account::give_up(tx, a, None)?;
             }
         }
         tx.execute("UPDATE restore_state SET v1_blocks = ?1 WHERE id = 1", [v1_bytes(&v1)])?;

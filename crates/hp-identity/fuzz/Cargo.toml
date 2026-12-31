@@ -41,3 +41,17 @@ path = "fuzz_targets/backup_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "invite_key_read"
+path = "fuzz_targets/invite_key_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "door_rule"
+path = "fuzz_targets/door_rule.rs"
+test = false
+doc = false
+bench = false

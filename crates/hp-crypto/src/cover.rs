@@ -26,6 +26,8 @@ pub enum CoverKind {
     Reply = 4,
     /// The LAN tag of an invite bundle. Secret: the invite's seed.
     Lan = 5,
+    /// The unblock object (M5c layouts §5). Secret: the block's `s`; `ctx` zero; the epoch is the week.
+    Unblock = 8,
 }
 
 /// The two keys of one tag's cover.
@@ -55,6 +57,11 @@ impl CoverKey {
     /// An account tag's.
     pub fn account(tag_key: &SecretBytes<32>, epoch: u64) -> Self {
         Self::derive(CoverKind::Account, tag_key, &[0; 16], epoch)
+    }
+
+    /// The one of an unblock object's tag, by the block's `s` and the week (M5c layouts §5).
+    pub fn unblock(s: &SecretBytes<32>, week: u32) -> Self {
+        Self::derive(CoverKind::Unblock, s, &[0; 16], u64::from(week))
     }
 
     /// The one of a tag without a day: an invite's, a reply tag's or a LAN tag's.

@@ -92,6 +92,30 @@ requester_id = 1111111111111111111111111111111111111111111111111111111111111111
 inviter_id = 2222222222222222222222222222222222222222222222222222222222222222
 token = 6934e3f567c4549c907fe5d61ca0dd6e
 
+# the key in a copy of a link (M5c §3.1); kind 0 is given, 1 public
+invite_key_secret = 0000000000000000000000000000000000000000000000000000000000000000
+invite_key_kind = 0
+invite_key_number = 811436627
+invite_key_word = d8fa82c83e959ea171afb6f4fff4912a
+
+# the key in a copy of a link (M5c §3.1); kind 0 is given, 1 public
+invite_key_secret = 0000000000000000000000000000000000000000000000000000000000000000
+invite_key_kind = 1
+invite_key_number = 1066506391
+invite_key_word = c1e58ecfdfeabe304299a1484d0f144b
+
+# the key in a copy of a link (M5c §3.1); kind 0 is given, 1 public
+invite_key_secret = 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a
+invite_key_kind = 0
+invite_key_number = 811436627
+invite_key_word = ef743296d48e400e44aa70810ec380e9
+
+# the key in a copy of a link (M5c §3.1); kind 0 is given, 1 public
+invite_key_secret = 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a
+invite_key_kind = 1
+invite_key_number = 1066506391
+invite_key_word = a8a0f3dc941930fe9003a5bd271c63c3
+
 # work puzzle (§6.4), Argon2id 64 MiB t=1 p=1
 core_ascii = hp-identity puzzle vector core
 challenge = 8582742387100f5b4694c95d9317f0f4e17d8090afb02a04b79714160e9a5003

@@ -12,6 +12,7 @@
 )]
 
 pub mod base64url;
+pub mod block;
 pub mod bundle;
 mod codec;
 pub mod consts;
@@ -33,6 +34,7 @@ pub mod net;
 pub mod route;
 pub mod session;
 
+pub use block::{LinkWord, MarkList, Word, WordKind};
 pub use bundle::{Bundle, BundleFields, BundleKind, Payload, SymbolPayload};
 pub use codec::{Reader, Writer};
 pub use endpoint::Endpoint;

@@ -4,6 +4,8 @@
 //! restored from the phrase derives the same keys, looks up the recent weeks' tags and restores
 //! the blocklist (the other fields wait for M5).
 
+use std::collections::BTreeSet;
+
 use hp_crypto::labels::{IDENTITY_BACKUP_PIECE, NET_RECOVERY_BACKUP, NET_RECOVERY_TAG};
 use hp_crypto::ratchet::{aead_open, aead_seal};
 use hp_crypto::{derive_key, keyed_hash, SecretBytes};
@@ -11,11 +13,13 @@ use hp_store::sql::params;
 use hp_store::Store;
 use hp_wire::backup::{AccountBackupV2, BackupBlock, BackupContact, BackupInvitePrekey, BackupPiece, BACKUP_V2_VERSION};
 use hp_wire::devrecord::{InviteRow, MailboxOwn, Setting, UserText};
-use hp_wire::consts::{BACKUP_FULL_REPOST, BACKUP_PIECES_MAX, BACKUP_V2_MAX, INVITE_BUNDLE_MAX, KEY_ROTATION_BATCH, RECOVERY_LOOKBACK_WEEKS};
+use hp_wire::sync::{sync_kind, whole_op_key, SyncBody};
+use hp_wire::consts::{BACKUP_FULL_REPOST, BACKUP_PIECE_MAX, BACKUP_PIECES_MAX, BACKUP_V2_MAX, KEY_ROTATION_BATCH, RECOVERY_LOOKBACK_WEEKS};
 use rand_core::CryptoRng;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::account::Account;
+use crate::blockstore;
 use crate::error::IdentityError;
 use crate::keys::backup_key;
 use crate::Result;
@@ -23,8 +27,8 @@ use crate::Result;
 const VERSION: u8 = 1;
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
-/// The largest plaintext whose sealed form fits one cached bundle (`INVITE_BUNDLE_MAX`).
-pub const PLAIN_MAX: usize = INVITE_BUNDLE_MAX - NONCE_LEN - TAG_LEN;
+/// The largest plaintext whose sealed form is as long as a piece at most (`BACKUP_PIECE_MAX`).
+pub const PLAIN_MAX: usize = BACKUP_PIECE_MAX - NONCE_LEN - TAG_LEN;
 
 /// The backup week of a time: whole weeks since the Unix epoch, starting on Mondays (the epoch was
 /// a Thursday). Provisional reading of P2's "ISO week": a week count does not wrap at the year.
@@ -186,14 +190,42 @@ impl V2Restore {
     }
 }
 
-/// Drops the least recently active contacts until the padded blob fits `BACKUP_V2_MAX`, and counts
-/// them in `left_out` (M5a §6.2). `b.contacts` must be ordered newest-active first. Returns how
-/// many were dropped; an error if even no contacts do not fit.
+/// Makes the padded blob fit `BACKUP_V2_MAX` (M5a §6.2; M5c layouts §6). First go the `Came` rows of
+/// accounts that are no contact and not blocked in it, the oldest first: nothing but the key of the link
+/// keeps those. Then the least recently active contacts, each with its own `Came` rows, and they are
+/// counted in `left_out`. `b.contacts` must be ordered newest-active first. Returns how many contacts
+/// were dropped; an error if even no contacts do not fit.
 pub fn fit_v2(b: &mut AccountBackupV2) -> Result<usize> {
+    if b.padded_len() > BACKUP_V2_MAX {
+        let of: BTreeSet<[u8; 32]> = b.contacts.iter().map(|c| c.account_id).chain(b.blocks.iter().map(|x| x.account_id)).collect();
+        // the time and the key of each row that only the link's key keeps, the oldest first
+        let mut spare: Vec<(u64, Vec<u8>, usize)> = Vec::new();
+        for o in &b.ops {
+            if let SyncBody::Came { account_id, at_ms, .. } = &o.body
+                && !of.contains(account_id)
+            {
+                spare.push((*at_ms, whole_op_key(o).unwrap_or_default(), 2 + o.encoded_len()));
+            }
+        }
+        spare.sort_unstable();
+        let mut over = b.padded_len() - BACKUP_V2_MAX;
+        let mut goes: BTreeSet<Vec<u8>> = BTreeSet::new();
+        for (_, key, len) in spare {
+            if over == 0 {
+                break;
+            }
+            over = over.saturating_sub(len);
+            goes.insert(key);
+        }
+        b.ops.retain(|o| o.body.kind() != sync_kind::CAME || whole_op_key(o).is_none_or(|k| !goes.contains(&k)));
+    }
     let mut dropped = 0usize;
     while b.padded_len() > BACKUP_V2_MAX {
-        if b.contacts.pop().is_none() {
+        let Some(c) = b.contacts.pop() else {
             return Err(IdentityError::InvalidInput("backup too large without contacts"));
+        };
+        if !b.blocks.iter().any(|x| x.account_id == c.account_id) {
+            b.ops.retain(|o| !matches!(&o.body, SyncBody::Came { account_id, .. } if *account_id == c.account_id));
         }
         dropped += 1;
     }
@@ -391,19 +423,19 @@ pub fn by_activity(store: &Store) -> Result<Vec<[u8; 32]>> {
 pub fn contents_v2(store: &Store, account: &Account, seq: u64, seq_device: [u8; 16], now_ms: u64) -> Result<AccountBackupV2> {
     let own_aks = crate::account::own_aks_full(store, account)?;
     // contacts, newest-active first
-    type ContactCols = (Vec<u8>, String, Option<String>, i64, Option<Vec<u8>>);
+    type ContactCols = (Vec<u8>, String, Option<String>, i64, Option<Vec<u8>>, bool);
     let cs: Vec<ContactCols> = rows(
         store,
         &format!(
-            "SELECT c.account_id, c.display_name, c.nickname, c.verified, c.reintro_secret_sealed FROM contact c WHERE c.provisional = 0 \
+            "SELECT c.account_id, c.display_name, c.nickname, c.verified, c.reintro_secret_sealed, c.unanswered FROM contact c WHERE c.provisional = 0 \
              ORDER BY coalesce((SELECT max(m.received_ms) FROM message m JOIN conversation v ON m.conv_id = v.conv_id \
              WHERE v.peer_account_id = c.account_id AND {SHOWN_ROW}), c.added_ms) DESC, c.account_id"
         ),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
     )?;
     let mut contacts = Vec::with_capacity(cs.len());
     let mut left_out = 0u32;
-    for (id, name, nick, verified, reintro) in cs {
+    for (id, name, nick, verified, reintro, unanswered) in cs {
         let account_id = arr32(&id, "contact account_id")?;
         let (Some(aks), Some((m, _))) = (crate::account::current_aks(store, &account_id)?, crate::account::load_manifest(store, &account_id)?) else {
             left_out = left_out.saturating_add(1);
@@ -414,12 +446,9 @@ pub fn contents_v2(store: &Store, account: &Account, seq: u64, seq_device: [u8; 
             Some(s) => Some(key32(&store.sealer().open_array::<32>("contact", "reintro_secret_sealed", &account_id, &s)?)),
             None => None,
         };
-        contacts.push(BackupContact { account_id, name: UserText(name.into_bytes()), nickname: UserText(nick.unwrap_or_default().into_bytes()), verified: verified != 0, aks, device_ids, reintro_secret });
+        contacts.push(BackupContact { account_id, name: UserText(name.into_bytes()), nickname: UserText(nick.unwrap_or_default().into_bytes()), verified: verified != 0, aks, device_ids, reintro_secret, unanswered });
     }
-    let mut blocks = Vec::new();
-    for (id, ms, source) in rows(store, "SELECT account_id, blocked_ms, source FROM blocklist ORDER BY account_id", |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, u8>(2)?)))? {
-        blocks.push(BackupBlock { account_id: arr32(&id, "blocked account_id")?, blocked_ms: ms.max(0) as u64, source });
-    }
+    let (blocks, ops) = blocks_and_ops(store, &contacts)?;
     let mut mailboxes = Vec::new();
     for (slot, acc, key, state, asked) in rows(store, "SELECT slot, account_id, key_sealed, state, asked_ms FROM mailbox_own ORDER BY slot", |r| {
         Ok((r.get::<_, u8>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, u8>(3)?, r.get::<_, i64>(4)?))
@@ -430,14 +459,14 @@ pub fn contents_v2(store: &Store, account: &Account, seq: u64, seq_device: [u8; 
     // reusable open invites only, with their prekey seeds
     let mut invites = Vec::new();
     let mut invite_prekeys = Vec::new();
-    type InviteCols = (i64, Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<String>, i64, i64, u8, u8, Option<Vec<u8>>);
+    type InviteCols = (i64, Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<String>, i64, i64, u8, u8, Option<Vec<u8>>, Option<Vec<u8>>);
     let iv: Vec<InviteCols> = rows(
         store,
-        "SELECT invite_id, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, creator_device_id FROM invite WHERE kind = 2 AND state = 1 ORDER BY invite_id",
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+        "SELECT invite_id, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, creator_device_id, key_secret_sealed FROM invite WHERE kind = 2 AND state = 1 ORDER BY invite_id",
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
     )?;
     let opt = |v: Option<i64>| v.filter(|&x| x > 0).map(|x| x as u64);
-    for (iid, seed, tag, access, label, created, expiry, state, min_work, creator) in iv {
+    for (iid, seed, tag, access, label, created, expiry, state, min_work, creator, key_secret) in iv {
         let rk = (iid as u64).to_be_bytes();
         let invite_tag: [u8; 8] = tag.as_slice().try_into().map_err(|_| IdentityError::Corrupt("invite_tag"))?;
         let creator_device_id: [u8; 16] = match creator {
@@ -447,6 +476,10 @@ pub fn contents_v2(store: &Store, account: &Account, seq: u64, seq_device: [u8; 
         let seed = store.sealer().open_array::<32>("invite", "seed_sealed", &rk, &seed)?;
         let access_key = match access {
             Some(a) => Some(key32(&store.sealer().open_array::<32>("invite", "access_key_sealed", &rk, &a)?)),
+            None => None,
+        };
+        let key_secret = match key_secret {
+            Some(s) => Some(key32(&store.sealer().open_array::<32>("invite", "key_secret_sealed", &rk, &s)?)),
             None => None,
         };
         invites.push(InviteRow {
@@ -460,6 +493,7 @@ pub fn contents_v2(store: &Store, account: &Account, seq: u64, seq_device: [u8; 
             state,
             min_work,
             creator_device_id,
+            key_secret,
         });
         type PrekeyCols = (u32, i64, Vec<u8>, Option<i64>, Option<i64>);
         let pks: Vec<PrekeyCols> = rows(
@@ -487,12 +521,55 @@ pub fn contents_v2(store: &Store, account: &Account, seq: u64, seq_device: [u8; 
         let s: [u8; 4] = v.as_slice().try_into().map_err(|_| IdentityError::Corrupt("disappear_default"))?;
         settings.push(Setting::DisappearDefault(u32::from_be_bytes(s)));
     }
+    if let Some(v) = setting("ask_first")? {
+        settings.push(Setting::AskFirst(v.first().is_some_and(|&b| b != 0)));
+    }
     // from the table: an own device's op changes it there first, in the transaction whose
     // difference is that device's change (`posting::heard`)
     let name: String = store.conn().query_row("SELECT display_name FROM account WHERE id = 1", [], |r| r.get(0))?;
     settings.push(Setting::DisplayName(UserText(name.into_bytes())));
     let manifest_floor = crate::account::load_manifest(store, &account.account_id)?.map_or(0, |(m, _)| m.version);
-    Ok(AccountBackupV2 { seq, seq_device, made_week: week_of(now_ms), own_aks, contacts, blocks, mailboxes, invites, invite_prekeys, settings, manifest_floor, left_out })
+    Ok(AccountBackupV2 { seq, seq_device, made_week: week_of(now_ms), own_aks, contacts, blocks, mailboxes, invites, invite_prekeys, settings, manifest_floor, left_out, ops })
+}
+
+/// What the backup keeps of blocking (M5c layouts §6): every `Block` that stands, and the ops that
+/// stand whole: `Came` of whoever may still be known by it, `Mark` of the blocked accounts, "Open now",
+/// the list behind the link, and who has blocked this user. A
+/// contact's marks aren't in it: their devices give them again with a new session.
+fn blocks_and_ops(store: &Store, contacts: &[BackupContact]) -> Result<(Vec<BackupBlock>, Vec<hp_wire::sync::SyncOp>)> {
+    let (conn, sealer) = (store.conn(), store.sealer());
+    let mut standing: std::collections::BTreeMap<[u8; 32], crate::sync::BlockState> = Default::default();
+    let mut blocks = Vec::new();
+    // in the order of their keys, which is the order of the section
+    for op in blockstore::whole_ops(conn, sealer, sync_kind::BLOCK)? {
+        let SyncBody::Block(b) = op.body else { return Err(IdentityError::Corrupt("sync_lww.body_sealed")) };
+        let st = match standing.entry(b.account_id) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => e.insert(crate::syncstore::block_state(conn, &b.account_id)?),
+        };
+        if st.live().any(|id| *id == op.id) {
+            blocks.push(BackupBlock { id: op.id, account_id: b.account_id, blocked_ms: b.blocked_ms, source: b.source, again: b.again, secret: b.secret });
+        }
+    }
+    let blocked: BTreeSet<[u8; 32]> = blocks.iter().map(|b| b.account_id).collect();
+    // a contact that the blob leaves out is counted as such: its rows stay out with it
+    let there: BTreeSet<[u8; 32]> = contacts.iter().map(|c| c.account_id).collect();
+    let mut left: BTreeSet<[u8; 32]> = BTreeSet::new();
+    for id in rows(store, "SELECT account_id FROM contact", |r| r.get::<_, Vec<u8>>(0))? {
+        let id = arr32(&id, "contact account_id")?;
+        if !there.contains(&id) && !blocked.contains(&id) {
+            left.insert(id);
+        }
+    }
+    let mut ops = Vec::new();
+    for kind in [sync_kind::CAME, sync_kind::MARK, sync_kind::DOOR_OPENED, sync_kind::DOOR_LIST, sync_kind::BLOCKED_BY] {
+        ops.extend(blockstore::whole_ops(conn, sealer, kind)?.into_iter().filter(|o| match &o.body {
+            SyncBody::Came { account_id, .. } => !left.contains(account_id),
+            SyncBody::Mark { account_id, .. } => blocked.contains(account_id),
+            _ => true,
+        }));
+    }
+    Ok((blocks, ops))
 }
 
 /// One full post to the mailboxes (M5a §6.1): the week whose tags the pieces are under, and each
@@ -624,7 +701,7 @@ mod tests {
         assert_eq!(left_out, 0);
         let t = k.tag(3000);
         let sealed = k.seal(&t, &plain, &mut rng);
-        assert!(sealed.len() <= INVITE_BUNDLE_MAX);
+        assert!(sealed.len() <= BACKUP_PIECE_MAX);
         let opened = k.open(&t, &sealed).expect("opens");
         assert!(Backup::decode(&opened).unwrap() == b);
         assert!(k.open(&k.tag(3001), &sealed).is_none(), "bound to its week's tag");
@@ -653,6 +730,7 @@ mod tests {
             settings: vec![],
             manifest_floor: seq,
             left_out: 0,
+            ops: vec![],
         }
         .encode()
         .unwrap()

@@ -6,10 +6,9 @@ mod common;
 
 use common::*;
 use hp_crypto::test_rng::TestRng;
-use hp_crypto::SecretBytes;
 use hp_identity::account;
+use hp_identity::keys::DeviceKeys;
 use hp_identity::own_again::Dropped;
-use hp_identity::keys::{AccountKeys, DeviceKeys};
 use hp_identity::manifest::build_manifest;
 use hp_identity::prekey::create_spk;
 use hp_identity::syncrepair::{RepairMemory, SyncHashKey};
@@ -22,7 +21,8 @@ use hp_store::sql::{params, OptionalExtension};
 use hp_store::{BucketKind, PutPolicy, Store};
 use hp_wire::consts::MAILBOX_QUOTA_PER_OWNER;
 use hp_wire::devrecord::UserText;
-use hp_wire::sync::{block_key, sync_kind, MailboxAnswer, MailboxAsk, OpId, SyncBody, SyncOp};
+use hp_wire::SecretKey32;
+use hp_wire::sync::{block_key, BlockOp, sync_kind, MailboxAnswer, MailboxAsk, OpId, SyncBody, SyncOp};
 
 const DAY: u64 = 86_400_000;
 const B: [u8; 32] = [0xB; 32];
@@ -50,10 +50,6 @@ impl Drop for Pair {
 fn rng() -> TestRng {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x5eed);
     TestRng::seeded(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-}
-
-fn n_keys(seed: u64) -> DeviceKeys {
-    DeviceKeys::generate(&mut TestRng::seeded(seed), &[])
 }
 
 /// E with contact B (and a `ContactAdded` row for it, as if made before the link), linked to N.
@@ -141,7 +137,11 @@ fn update(nick: &str) -> SyncBody {
 }
 
 fn block(acc: [u8; 32]) -> SyncBody {
-    SyncBody::Block { account_id: acc, blocked_ms: T0, source: 1 }
+    blocked_at(acc, T0, 1)
+}
+
+fn blocked_at(account_id: [u8; 32], blocked_ms: u64, source: u8) -> SyncBody {
+    SyncBody::Block(BlockOp { account_id, blocked_ms, source, again: false, secret: SecretKey32::from_bytes([0x5e; 32]), told: vec![] })
 }
 
 /// One exchange: what one side's `receive` answers goes to the other, until both are quiet.
@@ -374,8 +374,8 @@ fn an_unblock_made_here_names_every_block_that_stands() {
 fn a_local_unblock_of_two_blocks_tells_only_unblocked() {
     let mut p = linked("ss-unblock-two", 981);
     let oe = own_e(&p);
-    let (b1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::Block { account_id: X, blocked_ms: T0 + 1, source: 2 }, T0 + 10, &mut rng()).unwrap();
-    let (b2, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::Block { account_id: X, blocked_ms: T0 + 2, source: 3 }, T0 + 11, &mut rng()).unwrap();
+    let (b1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, blocked_at(X, T0 + 1, 2), T0 + 10, &mut rng()).unwrap();
+    let (b2, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, blocked_at(X, T0 + 2, 3), T0 + 11, &mut rng()).unwrap();
     assert!(b1 < b2 && blocked(&p.e.store, &X));
     let effects = syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &X, T0 + 20, &mut rng()).unwrap();
     assert_eq!(effects, vec![syncstore::Effect::Unblocked(X)]);
@@ -396,12 +396,12 @@ fn a_block_not_seen_before_an_unblock_blocks_again() {
     let mut p = linked("ss-reblock", 985);
     let (oe, on) = (own_e(&p), own_n(&p));
     let mut mem = RepairMemory::default();
-    let (b1, a) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::Block { account_id: X, blocked_ms: T0 + 1, source: 2 }, T0 + 10, &mut rng()).unwrap();
+    let (b1, a) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, blocked_at(X, T0 + 1, 2), T0 + 10, &mut rng()).unwrap();
     let _ = (b1, a);
     syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &X, T0 + 20, &mut rng()).unwrap();
     assert!(!blocked(&p.e.store, &X));
     // N, which saw neither, blocks X
-    let (b2, _) = syncstore::make_op(&mut p.n_store, &p.hk, &on, SyncBody::Block { account_id: X, blocked_ms: T0 + 2, source: 3 }, T0 + 15, &mut rng()).unwrap();
+    let (b2, _) = syncstore::make_op(&mut p.n_store, &p.hk, &on, blocked_at(X, T0 + 2, 3), T0 + 15, &mut rng()).unwrap();
     let op = syncstore::rebuild(&p.n_store, sync_kind::BLOCK, &block_key(&X, &b2)).unwrap().unwrap();
     let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut mem, on.device, &op.encode().unwrap(), None, T0 + 30, &mut rng()).unwrap();
     assert_eq!(a.effects, vec![syncstore::Effect::Blocked(X)]);
@@ -411,7 +411,7 @@ fn a_block_not_seen_before_an_unblock_blocks_again() {
     let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut mem, on.device, &op.encode().unwrap(), None, T0 + 31, &mut rng()).unwrap();
     assert!(a.effects.is_empty());
     // a rebuilt Block keeps its own values
-    assert!(matches!(syncstore::rebuild(&p.e.store, sync_kind::BLOCK, &block_key(&X, &b2)).unwrap().unwrap().body, SyncBody::Block { blocked_ms, source: 3, .. } if blocked_ms == T0 + 2));
+    assert!(matches!(syncstore::rebuild(&p.e.store, sync_kind::BLOCK, &block_key(&X, &b2)).unwrap().unwrap().body, SyncBody::Block(BlockOp { blocked_ms, source: 3, .. }) if blocked_ms == T0 + 2));
 }
 
 /// An `Unblock` row shrinks only once its 90 days are over and every own other device has shown an
@@ -1231,17 +1231,6 @@ fn a_set_that_loses_the_tie_has_its_mailbox_keys_held_as_after_a_rotation() {
 
 // ------------------------------------------------------- kinds 1 and 2: contacts (opkinds)
 
-/// Contact D made complete in `store`: its manifest, its prekey record and its address key set,
-/// as the identity messages of a join bring them.
-fn full_contact(store: &mut Store, d: &Node, now: u64, seed: u64) {
-    let (_, m) = account::load_manifest(&d.store, &d.account.account_id).unwrap().unwrap();
-    account::accept_manifest(store, &m, Some(&d.account.account_id), now).unwrap();
-    let rec = account::own_prekey_record(&d.store).unwrap();
-    account::accept_prekey(store, &d.account.account_id, &rec, now).unwrap();
-    let set = account::own_aks(&d.store, &d.account).unwrap();
-    account::add_contact(store, &d.account.account_id, "Dee", &set, now, &mut TestRng::seeded(seed)).unwrap();
-}
-
 /// A contact as the tests compare it: nickname, verified, and short hashes of its manifest, its
 /// current set and its prekey records.
 type ContactView = (Option<String>, bool, [u8; 4], [u8; 4], Vec<[u8; 4]>);
@@ -1436,16 +1425,16 @@ fn a_reusable_invite_created_rotated_and_revoked_on_e_shows_on_n() {
     let opts = account::InviteOptions { label: Some("park"), ..Default::default() };
     let (iid, _) = account::create_invite(&mut p.e.store, &p.e.account, InviteKind::Reusable, opts, T0 + 10, &mut rng()).unwrap();
     let tag = tag_of(&p.e.store, iid);
-    assert_eq!(kinds_waiting(&p), vec![sync_kind::INVITE_CREATED, sync_kind::INVITE_PREKEY], "the invite, then its prekey");
+    assert_eq!(kinds_waiting(&p), vec![sync_kind::INVITE_CREATED, sync_kind::INVITE_PREKEY, sync_kind::LINK_SHARED, sync_kind::DOOR_LIST], "the invite, its prekey, its first copy, the list behind it");
     let eff = drain(&mut p, T0 + 20);
-    assert!(eff.contains(&syncstore::Effect::InviteChanged(tag)));
+    assert!(eff.contains(&syncstore::Effect::InviteChanged(tag)) && eff.contains(&syncstore::Effect::DoorList));
     assert!(invite_view(&p.e.store, &tag).is_some());
     assert_eq!(invite_view(&p.n_store, &tag), invite_view(&p.e.store, &tag));
     assert_eq!(stored(&p.n_store, sync_kind::INVITE_CREATED, &tag), stored(&p.e.store, sync_kind::INVITE_CREATED, &tag), "the same seed and maker");
     same_digests(&p);
     // N answers a reusable link: listened on, and its bundle made with N's account
     assert!(open_tags(&p.n_store).contains(&tag));
-    assert!(account::reseal_invite(&mut p.n_store, &p.n, &tag, &mut rng()).unwrap());
+    assert!(account::reseal_invite(&mut p.n_store, &p.n, &tag, T0 + 20, &mut rng()).unwrap());
     assert!(!account::invite_bundle_sealed(&p.n_store, account::open_invites(&p.n_store).unwrap().iter().find(|i| i.1 == tag).unwrap().0).unwrap().is_empty());
     // the prekey's rotation: the new prekey and the superseded one
     let later = T0 + hp_wire::consts::REUSABLE_PREKEY_ROTATION.as_millis() as u64 + 1000;
@@ -1757,76 +1746,23 @@ fn three_devices_with_one_label_n_marks_only_the_third() {
 /// for both), and an undone Block keeps its own values too.
 #[test]
 fn the_link_transfer_carries_each_blocks_own_values() {
-    let dv = [0x77u8; 16];
-    let (b1, b2, b3) = (OpId { counter: 2, device_id: dv }, OpId { counter: 3, device_id: dv }, OpId { counter: 4, device_id: dv });
-    let p = linked_with("ss-transfer-block", 955, |st| {
-        for (b, ms, source) in [(b1, 100i64, 2u8), (b2, 200, 3), (b3, 50, 1)] {
-            st.conn()
-                .execute("INSERT INTO sync_lww (kind, key, counter, device_id, blocked_ms, source) VALUES (5, ?1, ?2, ?3, ?4, ?5)", params![&block_key(&X, &b)[..], b.counter as i64, &dv[..], ms, source])
-                .unwrap();
+    let mut ids = Vec::new();
+    let p = linked_prep("ss-transfer-block", 955, |e| {
+        let (hk, own) = (syncstore::hash_key(&e.store).unwrap().unwrap(), OwnDevices::load(&e.store, &e.account).unwrap());
+        for (ms, source) in [(100, 2u8), (200, 3), (50, 1)] {
+            ids.push(syncstore::make_op(&mut e.store, &hk, &own, blocked_at(X, ms, source), T0, &mut e.rng).unwrap().0);
         }
-        // b3 is undone
-        let named = [&b3.counter.to_be_bytes()[..], &dv[..]].concat();
-        st.conn().execute("INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, ?1, 5, ?2, ?3)", params![&block_key(&X, &b3)[..], &dv[..], &named]).unwrap();
-        st.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, 200, 3)", params![&X[..]]).unwrap();
+        // the last is undone
+        syncstore::make_op(&mut e.store, &hk, &own, SyncBody::Unblock { account_id: X, undoes: ids[2] }, T0, &mut e.rng).unwrap();
     });
+    let [b1, b2, b3] = ids[..] else { unreachable!() };
+    let row: (i64, u8) = p.n_store.conn().query_row("SELECT blocked_ms, source FROM blocklist WHERE account_id = ?1", [&X[..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(row, (200, 3), "the newest that stands");
     assert!(blocked(&p.n_store, &X));
     let body = |b: &OpId| syncstore::rebuild(&p.n_store, sync_kind::BLOCK, &block_key(&X, b)).unwrap().unwrap().body;
-    assert!(matches!(body(&b1), SyncBody::Block { blocked_ms: 100, source: 2, account_id } if account_id == X));
-    assert!(matches!(body(&b2), SyncBody::Block { blocked_ms: 200, source: 3, account_id } if account_id == X));
-    assert!(matches!(body(&b3), SyncBody::Block { blocked_ms: 50, source: 1, account_id } if account_id == X));
-}
-
-/// One own device of the sync_gone transfer test: its store, account and repair memory.
-struct Dev3 {
-    store: Store,
-    account: Account,
-    mem: RepairMemory,
-    _dir: Option<std::path::PathBuf>,
-}
-
-impl Drop for Dev3 {
-    fn drop(&mut self) {
-        if let Some(d) = &self._dir {
-            let _ = std::fs::remove_dir_all(d);
-        }
-    }
-}
-
-impl Dev3 {
-    fn own(&self) -> OwnDevices {
-        OwnDevices::load(&self.store, &self.account).unwrap()
-    }
-
-    fn id(&self) -> [u8; 16] {
-        self.account.device.device_id
-    }
-}
-
-/// E links a new device (seed `seed`): the manifest grows by it, E commits with
-/// `accept_linked_manifest` and stores its prekey record, and every device of `others` accepts
-/// the new manifest and the record.
-fn link_new(e: &mut Dev3, keys: &AccountKeys, root: &SecretBytes<32>, rng: &mut TestRng, name: &str, seed: u64, others: &mut [&mut Dev3]) -> Dev3 {
-    let own = e.account.account_id;
-    let nk = n_keys(seed);
-    let n_id = nk.device_id;
-    let (spk_record, spk_seed) = create_spk(&nk.dsk, n_id, 1, T0 / 1000, rng).unwrap();
-    let (cur, _) = account::load_manifest(&e.store, &own).unwrap().unwrap();
-    let mut devs = cur.devices.clone();
-    devs.push(Account { account_id: own, aik_pub: keys.aik_pub.clone(), device: nk, display_name: String::new() }.device_entry(cur.version + 1));
-    let manifest = build_manifest(&keys.aik, devs, vec![], cur.version, 1, rng).unwrap();
-    let items = export_state(&e.store, &e.account, root, &manifest, &spk_record).unwrap();
-    let sent = export_state(&e.store, &e.account, root, &manifest, &spk_record).unwrap();
-    let dir = tmpdir(name);
-    let mut vault = InMemoryVault::new(rng);
-    let (store, account) = Account::create_from_link(&dir, &mut vault, &mut NoAuth, rng, T0, n_keys(seed), &spk_record, &spk_seed, items).unwrap();
-    account::accept_linked_manifest(&mut e.store, &manifest, &n_id, &sent, T0).unwrap();
-    account::accept_prekey(&mut e.store, &own, &spk_record, T0).unwrap();
-    for o in others.iter_mut() {
-        account::accept_manifest(&mut o.store, &manifest, Some(&own), T0).unwrap();
-        account::accept_prekey(&mut o.store, &own, &spk_record, T0).unwrap();
-    }
-    Dev3 { store, account, mem: RepairMemory::default(), _dir: Some(dir) }
+    assert!(matches!(body(&b1), SyncBody::Block(BlockOp { blocked_ms: 100, source: 2, account_id, .. }) if account_id == X));
+    assert!(matches!(body(&b2), SyncBody::Block(BlockOp { blocked_ms: 200, source: 3, account_id, .. }) if account_id == X));
+    assert!(matches!(body(&b3), SyncBody::Block(BlockOp { blocked_ms: 50, source: 1, account_id, .. }) if account_id == X));
 }
 
 /// `from` sends its `SyncDigest` to `to` (the receiving side clears its marks for `from` when
@@ -2160,7 +2096,7 @@ fn a_block_from_another_device_waits_for_its_set_and_a_removal_does_not() {
     let (mut p, _) = with_mailboxes("ss-drop-block", 1380, false);
     let t = T0 + 2 * DAY;
     let (oe, on) = (own_e(&p), own_n(&p));
-    let op = SyncOp { id: OpId { counter: 50, device_id: oe.device }, body: SyncBody::Block { account_id: M1, blocked_ms: t, source: 1 } };
+    let op = SyncOp { id: OpId { counter: 50, device_id: oe.device }, body: blocked_at(M1, t, 1) };
     syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&op), None, t + 10, &mut rng()).unwrap();
     assert_eq!(row_keys(&p.n_store), vec![[2; 32]], "control: M1 is no mailbox any more");
     assert!(n_tick(&mut p, t + 20).is_none(), "E's set is on its way");

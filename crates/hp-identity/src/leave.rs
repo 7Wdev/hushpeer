@@ -349,6 +349,8 @@ pub fn delete_rows(store: &mut Store, now_ms: u64) -> Result<()> {
             tx.execute(&format!("DELETE FROM {t}"), [])?;
         }
         tx.execute("UPDATE contact SET reintro_secret_sealed = NULL", [])?;
+        // the ops kept whole hold the blocks' secrets and by which link somebody came
+        tx.execute("DELETE FROM sync_lww WHERE body_sealed IS NOT NULL", [])?;
         tx.execute("DELETE FROM settings WHERE key IN (?1, ?2, ?3)", [BEFORE, LACKED, HEARD])?;
         Ok(())
     })?;

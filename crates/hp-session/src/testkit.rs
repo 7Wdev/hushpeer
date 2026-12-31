@@ -323,6 +323,8 @@ fn listens(inviters: &BTreeSet<String>, askers: &BTreeSet<String>, d: &str, kind
         CoverKind::Invite => inviters.contains(d),
         CoverKind::Reply => askers.contains(d),
         CoverKind::Lan => !inviters.contains(d),
+        // no script has a block
+        CoverKind::Unblock => false,
     }
 }
 

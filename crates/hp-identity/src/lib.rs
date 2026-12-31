@@ -2,6 +2,8 @@
 //!
 //! - [`keys`]: derivations from `root_seed`, random device keys.
 //! - [`manifest`], [`prekey`]: device manifests and signed prekeys.
+//! - [`door`]: who comes in by a link: the rule of M5c §3.4 (pure, `now_ms`).
+//! - [`invitekey`]: the key in each copy of the user's link (M5c §3.1).
 //! - [`invite`]: invite derivations, bundle, request work and postage.
 //! - [`lanes`]: tokens, access word, lanes, eviction, flood detection (pure, `now_ms`).
 //! - [`aks`]: address key sets and rotation batching.
@@ -35,9 +37,12 @@ pub mod devhistory;
 pub mod covers;
 pub mod devlink;
 pub mod devstate;
+pub mod blockstore;
+pub mod door;
 pub mod due;
 pub mod error;
 pub mod invite;
+pub mod invitekey;
 pub mod keys;
 pub mod lanes;
 pub mod leave;

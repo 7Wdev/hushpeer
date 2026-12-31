@@ -37,7 +37,18 @@ pub fn bundle(k: InviteKind, mailboxes: bool) -> InviteBundle {
         mbox_count,
         mbox_first_epoch,
         mbox_tags: rows,
+        marks: (k == InviteKind::Reusable).then(|| mark_list(0x61)),
     }
+}
+
+/// 128 marks, strictly ascending.
+pub fn mark_list(seed: u8) -> MarkList {
+    let mut m = Box::new([[0u8; MARK_LEN]; MARK_SLOTS]);
+    for (i, x) in m.iter_mut().enumerate() {
+        *x = pat(seed.wrapping_add(i as u8));
+        x[0] = i as u8;
+    }
+    MarkList::new(m).unwrap()
 }
 
 pub fn request(k: InviteKind) -> ContactRequest {
@@ -59,6 +70,7 @@ pub fn body(k: InviteKind) -> RequestBody {
         reply_key: pat(12),
         access_mac: if reusable { Some(pat(13)) } else { None },
         tokens: if reusable { (0..48).map(|i| pat::<16>(i as u8)).collect() } else { vec![] },
+        word: reusable.then(|| Word { kind: WordKind::Key, word: pat(14) }),
     }
 }
 
@@ -79,20 +91,29 @@ pub fn own_aks(mbox: usize, intro: bool) -> OwnAddressKeySet {
     OwnAddressKeySet { set: aks(mbox, intro), beacon_seed: SecretKey32::from_bytes(pat(24)) }
 }
 
+fn long_pat(seed: u8, len: usize) -> Vec<u8> {
+    pat::<16_384>(seed)[..len].to_vec()
+}
+
 #[test]
 fn golden_invite_bundles() {
     for (name, k, mb) in [("invite_bundle_single", InviteKind::SingleUse, false), ("invite_bundle_reusable", InviteKind::Reusable, true)] {
         let b = bundle(k, mb);
         let v = golden(name, &b.encode().unwrap());
-        assert_eq!(v.len(), 7143);
+        // a personal link's ends with the list of marks, 1 024 B (M5c layouts §2)
+        assert_eq!(v.len(), if k == InviteKind::Reusable { 7143 + 1024 } else { 7143 });
+        assert_eq!(v.len(), InviteBundle::len_of(k));
         assert_eq!(v[..2], [0x02, 0x01]);
         assert_eq!(InviteBundle::decode(&v).unwrap(), b);
     }
-    let s = InviteBundleSealed { nonce: pat(40), ciphertext: boxed(41) };
-    let v = golden("invite_bundle_sealed", &s.encode());
-    assert_eq!(v.len(), 7185);
-    assert_eq!(InviteBundleSealed::AAD, [0x02, 0x01]);
-    assert_eq!(InviteBundleSealed::decode(&v).unwrap(), s);
+    for (name, k, len) in [("invite_bundle_sealed", InviteKind::SingleUse, 7185), ("invite_bundle_sealed_personal", InviteKind::Reusable, 8209)] {
+        let s = InviteBundleSealed { nonce: pat(40), ciphertext: long_pat(41, InviteBundle::len_of(k) + 16) };
+        let v = golden(name, &s.encode());
+        assert_eq!(v.len(), len);
+        assert!(v.len() <= INVITE_BUNDLE_MAX);
+        assert_eq!(InviteBundleSealed::AAD, [0x02, 0x01]);
+        assert_eq!(InviteBundleSealed::decode(&v).unwrap(), s);
+    }
 }
 
 #[test]
@@ -103,10 +124,13 @@ fn golden_requests() {
         assert_eq!(v.len(), 330);
         assert_eq!(ContactRequest::decode(&v).unwrap(), r);
     }
-    for (name, k) in [("request_body_single", InviteKind::SingleUse), ("request_body_reusable", InviteKind::Reusable)] {
-        let b = body(k);
+    for (name, k) in [("request_body_single", InviteKind::SingleUse), ("request_body_reusable", InviteKind::Reusable), ("request_body_introduced", InviteKind::Reusable)] {
+        let mut b = body(k);
+        if name.ends_with("introduced") {
+            b.word = Some(Word { kind: WordKind::Intro, word: pat(15) });
+        }
         let v = golden(name, &b.encode(k).unwrap());
-        assert_eq!(v.len(), REQUEST_BODY_LEN);
+        assert_eq!((v.len(), REQUEST_BODY_LEN), (952, 952));
         // for either kind of link, and never zero (M1a §6.6)
         assert_eq!(v[99..131], b.reply_key);
         assert!(RequestBody { reply_key: [0; 32], ..b.clone() }.encode(k).is_err());
@@ -205,8 +229,36 @@ fn rejects_invite_bundles() {
     let mut b = single;
     b[mw] = 5;
     assert_eq!(kind(InviteBundle::decode(&b)), ErrorKind::OutOfRange(Field::MinWork));
-    let sealed = InviteBundleSealed { nonce: pat(40), ciphertext: boxed(41) }.encode();
-    common_rejections(&sealed, &|b| InviteBundleSealed::decode(b).map(|_| ()));
+    // the list of marks: strictly ascending, there in a personal link's, and in no other
+    let list = 7143;
+    let mut b = good.clone();
+    let (one, two) = (b[list..list + 8].to_vec(), b[list + 8..list + 16].to_vec());
+    b[list..list + 8].copy_from_slice(&two);
+    b[list + 8..list + 16].copy_from_slice(&one);
+    assert_eq!(kind(InviteBundle::decode(&b)), ErrorKind::NotSorted(Field::Mark));
+    b[list + 8..list + 16].copy_from_slice(&two);
+    assert_eq!(kind(InviteBundle::decode(&b)), ErrorKind::NotSorted(Field::Mark), "twice the same");
+    assert!(InviteBundle::decode(&good[..list]).is_err(), "a personal link's without the list");
+    let one_time = bundle(InviteKind::SingleUse, false);
+    assert!(InviteBundle { marks: Some(mark_list(1)), ..one_time.clone() }.encode().is_err());
+    assert!(InviteBundle { marks: None, ..bundle(InviteKind::Reusable, true) }.encode().is_err());
+    let long = [one_time.encode().unwrap(), good[list..].to_vec()].concat();
+    assert!(InviteBundle::decode(&long).is_err(), "a one-time link's with a list");
+    // sealed, it has one of two lengths
+    for (k, other) in [(InviteKind::SingleUse, InviteKind::Reusable), (InviteKind::Reusable, InviteKind::SingleUse)] {
+        let sealed = InviteBundleSealed { nonce: pat(40), ciphertext: long_pat(41, InviteBundle::len_of(k) + 16) }.encode();
+        assert_ne!(sealed.len(), InviteBundle::len_of(other) + 42);
+        InviteBundleSealed::decode(&sealed).unwrap();
+        for n in [0, 1, sealed.len() / 2, sealed.len() - 1] {
+            assert!(InviteBundleSealed::decode(&sealed[..n]).is_err(), "{n}");
+        }
+        assert!(InviteBundleSealed::decode(&[&sealed[..], &[0]].concat()).is_err());
+        for (at, v, want) in [(0, 1, ErrorKind::UnknownSuite), (1, 2, ErrorKind::UnknownFormat)] {
+            let mut b = sealed.clone();
+            b[at] = v;
+            assert_eq!(kind(InviteBundleSealed::decode(&b)), want);
+        }
+    }
 }
 
 #[test]
@@ -261,6 +313,26 @@ fn rejects_requests() {
     assert_eq!(kind(m(&r, 164, 47, InviteKind::Reusable)), ErrorKind::OutOfRange(Field::TokenCount));
     assert_eq!(kind(m(&s, 165, 1, InviteKind::SingleUse)), ErrorKind::PaddingNonZero);
     assert_eq!(kind(m(&s, 935, 1, InviteKind::SingleUse)), ErrorKind::PaddingNonZero);
+    // the word (M5c layouts §2): `kind ‖ word (16) ‖ 0 (2)` at the end, all zero with a one-time link
+    for k in [3, 0xFF] {
+        assert_eq!(kind(m(&r, 933, k, InviteKind::Reusable)), ErrorKind::OutOfRange(Field::LinkWord), "word kind {k}");
+    }
+    assert_eq!(kind(m(&r, 933, 0, InviteKind::Reusable)), ErrorKind::PaddingNonZero, "a word that isn't said");
+    let mut b = r.clone();
+    b[933..950].fill(0);
+    assert_eq!(kind(RequestBody::decode(&b, InviteKind::Reusable)), ErrorKind::OutOfRange(Field::LinkWord), "a personal link's without a word");
+    let mut b = s.clone();
+    b[933..950].copy_from_slice(&r[933..950]);
+    assert_eq!(kind(RequestBody::decode(&b, InviteKind::SingleUse)), ErrorKind::OutOfRange(Field::LinkWord), "a one-time link's with one");
+    for at in [934, 949, 950, 951] {
+        assert_eq!(kind(m(&s, at, 1, InviteKind::SingleUse)), ErrorKind::PaddingNonZero, "{at}");
+    }
+    assert_eq!(kind(m(&s, 933, 1, InviteKind::SingleUse)), ErrorKind::OutOfRange(Field::LinkWord));
+    for at in [950, 951] {
+        assert_eq!(kind(m(&r, at, 1, InviteKind::Reusable)), ErrorKind::PaddingNonZero, "{at}");
+    }
+    assert!(RequestBody { word: None, ..body(InviteKind::Reusable) }.encode(InviteKind::Reusable).is_err());
+    assert!(RequestBody { word: body(InviteKind::Reusable).word, ..body(InviteKind::SingleUse) }.encode(InviteKind::SingleUse).is_err());
     // token count 0 on a reusable link
     let mut b = r.clone();
     b[164] = 0;
@@ -344,7 +416,7 @@ fn rejects_aks_and_vault() {
 #[test]
 fn new_decoders_never_panic_on_noise() {
     let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
-    for len in [0usize, 1, 2, 30, 92, 278, 310, 318, 330, 342, 350, 936, 7143, 7185] {
+    for len in [0usize, 1, 2, 30, 92, 278, 310, 318, 330, 342, 350, 952, 7143, 7185, 8167, 8209] {
         for _ in 0..200 {
             let v: Vec<u8> = (0..len)
                 .map(|_| {

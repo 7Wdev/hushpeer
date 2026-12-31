@@ -7,6 +7,7 @@
 //! - part 4: every row of §4.4's comparison table, the kind 7 order, a forced key hash collision
 //!   and the 256 cut;
 //! - part 6: block state in all 24 arrival orders (§4.3);
+//! - part 7, scenarios about what M5c keeps (M5c layouts §4);
 //! - the scenarios, each in both arrival orders: the same scenario is run on `syncsm::SyncDevice`,
 //!   and every message must be the reference's, in the same order (ops by kind, key and id,
 //!   Q-S6; `SyncDigest` and `SyncList` byte for byte, or by SHA3-256 above 4 096 B), with the same
@@ -16,8 +17,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 use hp_crypto::{sha3_256, SecretBytes};
 use hp_identity::syncrepair::{aks_entry, build_lists, compare, kind_digest, kind_entries, lww_entry, SyncHashKey};
-use hp_identity::syncsm::{Item, Op, SyncDevice, Val};
-use hp_wire::sync::{block_key, ListEntry, ListStamp, OpId, SyncBody, SyncDigest, SyncOp, DIGEST_KINDS};
+use hp_identity::syncsm::{Item, Kept, Op, SyncDevice, Val};
+use hp_wire::sync::{block_key, came_key, ListEntry, ListStamp, OpId, SyncBody, SyncDigest, SyncOp, Way, DIGEST_KINDS};
 
 const T0: u64 = 1_766_000_000_000;
 const HOUR: u64 = 3_600_000;
@@ -171,7 +172,7 @@ fn key_hash_digests_and_list_bytes_match_the_reference() {
         assert_eq!(hk.key_hash(r.int("kind") as u8, &r.hex("key")).to_vec(), r.hex("key_hash"), "kind {}", r.int("kind"));
         n += 1;
     }
-    assert_eq!(n, 17);
+    assert_eq!(n, DIGEST_KINDS.len());
     let r = p.iter().find(|r| r.has("kind_a")).unwrap();
     assert_eq!(hk.key_hash(1, &x()).to_vec(), r.hex("key_hash_a"));
     assert_eq!(hk.key_hash(3, &x()).to_vec(), r.hex("key_hash_b"));
@@ -183,7 +184,7 @@ fn key_hash_digests_and_list_bytes_match_the_reference() {
         assert_eq!(kind_digest(k, &[]).to_vec(), r.hex("empty_digest"), "kind {k}");
         empty.insert(k, ());
     }
-    assert_eq!(empty.len(), 17);
+    assert_eq!(empty.len(), DIGEST_KINDS.len());
     let ents3 = kind_entries(
         3,
         [(x(), 5, 'A'), (y(), 9, 'B'), (pat(7, 32), 2, 'A'), (x(), 5, 'A')].iter().map(|(k, c, d)| lww_entry(&hk, 3, k, id(*c, *d)).unwrap()).collect(),
@@ -192,7 +193,7 @@ fn key_hash_digests_and_list_bytes_match_the_reference() {
     let r = p.iter().find(|r| r.has("entries")).unwrap();
     assert_eq!(join(&ents3), r.hex("entries"));
     assert_eq!(kind_digest(3, &ents3).to_vec(), r.hex("digest"));
-    let mut digests = [[0u8; 16]; 17];
+    let mut digests = [[0u8; 16]; DIGEST_KINDS.len()];
     for (k, d) in DIGEST_KINDS.iter().zip(digests.iter_mut()) {
         *d = kind_digest(*k, if *k == 3 { &ents3 } else { &[] });
     }
@@ -734,6 +735,163 @@ fn sc_late_block_after_shrink(order: u64) -> (Net, &'static str) {
     (n, "ABC")
 }
 
+// ---- part 7: M5c's storage rules (M5c layouts §4)
+
+/// The tag of the user's personal link.
+fn personal() -> Vec<u8> {
+    pat(12, 8)
+}
+
+/// The key of a `Came`: by the link's copy `number`, or by a friend (way 4).
+fn came(who: &[u8], at_ms: u64, way: Way) -> Vec<u8> {
+    came_key(&arr(who), at_ms, &way).to_vec()
+}
+
+fn have(n: &Net, names: &str, kind: u8, key: &[u8]) -> Vec<bool> {
+    names.chars().map(|d| n.devs.iter().find(|x| x.device_id == dev(d)).unwrap().lww.contains_key(&(kind, key.to_vec()))).collect()
+}
+
+fn unlink_all(n: &mut Net) {
+    for (a, b) in [('A', 'B'), ('A', 'C'), ('B', 'C')] {
+        n.unlink(a, b);
+    }
+}
+
+/// X comes by a given key on A; A removes X (lost to C); B lets X in again by a one-time link (no
+/// `Came`) and blocks it; A unblocks. The `Came` stays on all three throughout.
+fn sc_m5c_came_outlives(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("ABC", "ABC"));
+    n.op('A', 1, &x(), s("contact X"), "BC", "");
+    let k = came(&x(), n.now, Way::Given { number: 5 });
+    n.op('A', 23, &k, s("came"), "BC", "");
+    n.op('A', 4, &x(), s("removed"), "B", "C");
+    assert_eq!(have(&n, "ABC", 23, &k), [true; 3], "the removal leaves the Came");
+    n.link(if order == 0 { 'B' } else { 'A' }, 'C', 0);
+    assert_eq!((have(&n, "C", 4, &x()), have(&n, "ABC", 23, &k)), (vec![true], vec![true; 3]));
+    n.advance(HOUR);
+    n.op('B', 1, &x(), s("contact X again"), "AC", "");
+    n.op('B', 5, &x(), s("block (B)"), "AC", "");
+    assert_eq!(have(&n, "ABC", 23, &k), [true; 3]);
+    let undone = n.block_id('A');
+    n.op('A', 6, &x(), Val::Undoes(undone), "BC", "");
+    for d in ['A', 'B', 'C'] {
+        assert!(!n.at(dev(d)).blocked(&x()));
+    }
+    assert_eq!(have(&n, "ABC", 23, &k), [true; 3]);
+    (n, "ABC")
+}
+
+/// X comes by its given key and is removed (lost to C until repair). 91 days later only the key keeps
+/// the `Came`, and it stays until the user gives the link up.
+fn sc_m5c_came_kept_by_key(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("ABC", "ABC"));
+    n.op('A', 8, &personal(), Val::Personal, "BC", "");
+    n.op('A', 1, &x(), s("contact X"), "BC", "");
+    let k = came(&x(), n.now, Way::Given { number: 5 });
+    n.op('A', 23, &k, s("came"), "BC", "");
+    n.op('A', 4, &x(), s("removed"), "B", "C");
+    n.link(if order == 0 { 'A' } else { 'B' }, 'C', 0);
+    unlink_all(&mut n);
+    n.advance(91 * DAY);
+    assert_eq!((have(&n, "ABC", 4, &x()), have(&n, "ABC", 23, &k)), (vec![false; 3], vec![true; 3]));
+    for d in ['A', 'B', 'C'] {
+        assert_eq!(n.at(dev(d)).kept(23, &k), Some(Kept::Key));
+    }
+    n.op('A', 11, &personal(), s("given up"), "BC", "");
+    assert_eq!(have(&n, "ABC", 23, &k), [false; 3], "no personal link: nothing keeps it");
+    (n, "ABC")
+}
+
+/// The `ContactAdded` is lost to C and the `Came` reaches it: C keeps no row, and the repair sends kind
+/// 1 before kind 23, so C has both after one round.
+fn sc_m5c_came_before_contact(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("ABC", "ABC"));
+    n.op('A', 1, &x(), s("contact X"), "B", "C");
+    let k = came(&x(), n.now, Way::Friend { friend: arr(&y()), day: 0, n: 0, named: false });
+    n.op('A', 23, &k, s("came"), "BC", "");
+    assert_eq!(have(&n, "ABC", 23, &k), [true, true, false]);
+    n.link(if order == 0 { 'B' } else { 'A' }, 'C', 0);
+    assert_eq!((have(&n, "ABC", 23, &k), have(&n, "C", 1, &x())), (vec![true; 3], vec![true]));
+    (n, "ABC")
+}
+
+/// A hears that a block of this user is over, which is lost to C; C hears the notice late and writes "it
+/// stands" with a higher id. Only the end is left anywhere.
+fn sc_m5c_blocked_by_end(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("ABC", "ABC"));
+    let of = |state: u8| [&pat(11, 32)[..], &pat(13, 8), &[state]].concat();
+    n.op('A', 31, &of(2), s(""), "B", "C");
+    n.advance(HOUR);
+    n.op('C', 31, &of(1), s(""), "", "AB");
+    assert_eq!(have(&n, "C", 31, &of(1)), [true]);
+    n.link('C', if order == 0 { 'A' } else { 'B' }, 0);
+    unlink_all(&mut n);
+    n.advance(2 * HOUR);
+    n.link('A', 'B', 0);
+    n.link('B', 'C', 0);
+    n.link('A', 'C', 0);
+    assert_eq!((have(&n, "ABC", 31, &of(1)), have(&n, "ABC", 31, &of(2))), (vec![false; 3], vec![true; 3]));
+    (n, "ABC")
+}
+
+/// B answers X (lost to A); A removes X with a higher id, which takes B's `Answered` with it.
+fn sc_m5c_answered_with_removal(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("AB", "AB"));
+    n.op('A', 1, &x(), s("contact X"), "B", "");
+    n.op('B', 25, &x(), s(""), "", "A");
+    n.op('A', 4, &x(), s("removed"), "B", "");
+    assert_eq!(have(&n, "AB", 25, &x()), [false; 2]);
+    n.link('A', 'B', order);
+    assert_eq!((have(&n, "AB", 25, &x()), have(&n, "AB", 4, &x())), (vec![false; 2], vec![true; 2]));
+    (n, "AB")
+}
+
+/// `CAME_KEPT_MAX` cut to 2: three come by a key and are removed, and after 91 days the two newest stay.
+/// Order 1: the last one is lost to C, which keeps the first until the repair brings it.
+fn sc_m5c_came_cut(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("ABC", "ABC"));
+    for d in &mut n.devs {
+        d.came_kept_max = 2;
+    }
+    n.op('A', 8, &personal(), Val::Personal, "BC", "");
+    let mut keys = Vec::new();
+    for (i, who) in [x(), y(), pat(10, 32)].iter().enumerate() {
+        n.op('A', 1, who, s("contact"), "BC", "");
+        let k = came(who, n.now, if i == 1 { Way::Public { number: 7 } } else { Way::Given { number: 7 } });
+        let (to, lost) = if order == 1 && i == 2 { ("B", "C") } else { ("BC", "") };
+        n.op('A', 23, &k, s("came"), to, lost);
+        n.op('A', 4, who, s("removed"), "BC", "");
+        n.advance(HOUR);
+        keys.push(k);
+    }
+    n.advance(91 * DAY);
+    if order == 1 {
+        assert_eq!((have(&n, "C", 23, &keys[0]), have(&n, "C", 23, &keys[2])), (vec![true], vec![false]));
+    }
+    n.link('A', 'B', 0);
+    n.link('B', 'C', 0);
+    n.link('A', 'C', 0);
+    for (k, want) in keys.iter().zip([false, true, true]) {
+        assert_eq!(have(&n, "ABC", 23, k), [want; 3]);
+    }
+    (n, "ABC")
+}
+
+/// Two change the list behind the link at once: the higher id wins. `LinkShared` and `DoorOpened` are
+/// rows of their own.
+fn sc_m5c_door_list(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("AB", "AB"));
+    n.op('A', 29, &[0], s("list of A"), "", "B");
+    n.op('B', 29, &[0], s("list of B"), "", "A");
+    n.op('A', 26, &0x123u32.to_be_bytes(), s("shared by WhatsApp"), "", "B");
+    let opened = [&[0; 32][..], &T0.to_be_bytes()].concat();
+    n.op('B', 27, &opened, s(""), "", "A");
+    n.link('A', 'B', order);
+    assert_eq!((n.lww_val('A', 29, &[0]), n.lww_val('B', 29, &[0])), (Some(s("list of B")), Some(s("list of B"))));
+    assert_eq!((have(&n, "B", 26, &0x123u32.to_be_bytes()), have(&n, "A", 27, &opened)), (vec![true], vec![true]));
+    (n, "AB")
+}
+
 fn name(d: &Dev) -> String {
     ["A", "B", "C", "D"].iter().find(|n| dev(n.chars().next().unwrap()) == *d).map_or_else(|| d.iter().take(4).map(|b| format!("{b:02x}")).collect(), |n| n.to_string())
 }
@@ -766,7 +924,7 @@ fn check_scenario(recs: &[Rec], scenario: &str, build: fn(u64) -> (Net, &'static
         for p in parties.chars() {
             let d = net.digests(p);
             let mine: Vec<&Rec> = want.iter().filter(|r| r.has("final_kind") && r.text("party") == p.to_string()).collect();
-            assert_eq!(mine.len(), 17);
+            assert_eq!(mine.len(), DIGEST_KINDS.len());
             for r in mine {
                 assert_eq!(d.get(r.int("final_kind") as u8).unwrap().to_vec(), r.hex("final_digest"), "{scenario} order {order} {p} kind {}", r.int("final_kind"));
             }
@@ -781,7 +939,7 @@ fn check_scenario(recs: &[Rec], scenario: &str, build: fn(u64) -> (Net, &'static
 
 type Scenario = (&'static str, fn(u64) -> (Net, &'static str));
 
-const SCENARIOS: [Scenario; 14] = [
+const SCENARIOS: [Scenario; 21] = [
     ("lost_update", sc_lost_update),
     ("unblock_after_revoke", sc_unblock_after_revoke),
     ("block_newer_than_unblock", sc_block_newer_than_unblock),
@@ -796,6 +954,13 @@ const SCENARIOS: [Scenario; 14] = [
     ("older_block_survives", sc_older_block_survives),
     ("unblock_waits_for_match", sc_unblock_waits_for_match),
     ("late_block_after_shrink", sc_late_block_after_shrink),
+    ("m5c_came_outlives", sc_m5c_came_outlives),
+    ("m5c_came_kept_by_key", sc_m5c_came_kept_by_key),
+    ("m5c_came_before_contact", sc_m5c_came_before_contact),
+    ("m5c_blocked_by_end", sc_m5c_blocked_by_end),
+    ("m5c_answered_with_removal", sc_m5c_answered_with_removal),
+    ("m5c_came_cut", sc_m5c_came_cut),
+    ("m5c_door_list", sc_m5c_door_list),
 ];
 
 #[test]

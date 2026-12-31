@@ -13,7 +13,12 @@
 //! `SYNC_TOMBSTONE` once every own other device has shown, by an equal kind 6 digest, that it
 //! holds it (the marks); a `Block` or `Unblock` that arrives for a gone pair is dropped, and for
 //! a `Block` the `Unblock` is sent back (Q-S18) and the `Block` kept as gone (Q-S20). An op's body is not modelled beyond what the rules read: an opaque value,
-//! the id an `Unblock` names, or an own address key set's version pair and 318 B public encoding.
+//! the id an `Unblock` names, an own address key set's version pair and 318 B public encoding, or
+//! that a link is a personal one.
+//!
+//! What M5c's kinds need, guard and are kept by is [`crate::blockstore`]'s, and stands here as
+//! [`SyncDevice::kept`] and `sweep`.
+//!
 //! Driving it (links, time, the triggers) is the caller's; every call returns what to send, as
 //! `(peer, item)`, in order.
 //!
@@ -25,7 +30,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hp_crypto::{hash, SecretBytes};
-use hp_wire::consts::{ACCOUNT_ID_LEN, DEVICE_ID_LEN, SYNC_KEY_HASH_LEN, SYNC_TOMBSTONE};
+use hp_wire::consts::{ACCOUNT_ID_LEN, CAME_KEPT_MAX, DEVICE_ID_LEN, SYNC_KEY_HASH_LEN, SYNC_TOMBSTONE};
 use hp_wire::sync::{block_key, split_block_key, sync_kind, ListEntry, OpId, SyncBody, SyncDigest, SyncOp, DIGEST_KINDS};
 use subtle::{Choice, ConstantTimeEq, ConstantTimeLess};
 
@@ -47,9 +52,23 @@ pub enum Val {
     Undoes(OpId),
     /// An `AksUpdate`: the set's `(manifest_version, aks_version)` and its 318 B public encoding.
     Aks { manifest_version: u64, aks_version: u64, set: Vec<u8> },
+    /// An `InviteCreated` of a personal link (M5c layouts §4).
+    Personal,
 }
 
-/// An op of kinds 1 to 20: kind, key, id and value.
+/// What a `Came` or a `Mark` is kept by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kept {
+    /// Something is known of its account.
+    Account,
+    /// The key by which the account came, alone.
+    Key,
+}
+
+/// Where a `Came`'s key has the way, and a `BlockedBy`'s the state.
+const WAY_AT: usize = ACCOUNT_ID_LEN + 8;
+
+/// An op of any kind but `SyncDigest` and `SyncList`: kind, key, id and value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Op {
     pub kind: u8,
@@ -61,7 +80,7 @@ pub struct Op {
 /// Each entry's bytes, with the key of its `sync_lww` row (`None` for a `sync_gone` row).
 pub type EntrySources = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
-/// What goes between own devices: an op of kinds 1 to 20, or the bytes of a `SyncDigest` or
+/// What goes between own devices: an [`Op`], or the bytes of a `SyncDigest` or
 /// `SyncList` `SyncOp`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
@@ -100,12 +119,19 @@ pub struct SyncDevice {
     /// Peers a link is up to, with the time it came up.
     pub links: BTreeMap<Dev, u64>,
     pub mem: RepairMemory,
+    /// `CAME_KEPT_MAX`, or less in a test.
+    pub came_kept_max: usize,
     /// What happened, for a failing test's message.
     pub events: Vec<(u64, String)>,
 }
 
 fn tombstone_ms() -> u64 {
     SYNC_TOMBSTONE.as_millis() as u64
+}
+
+/// The key of the end of the block that a `BlockedBy`'s key is about.
+fn ended_key(key: &[u8]) -> Vec<u8> {
+    [key.get(..WAY_AT).unwrap_or_default(), &[2]].concat()
 }
 
 /// `a < b` as big-endian numbers, without a branch on their bytes.
@@ -135,6 +161,7 @@ impl SyncDevice {
             marks: BTreeMap::new(),
             links: BTreeMap::new(),
             mem: RepairMemory::default(),
+            came_kept_max: CAME_KEPT_MAX,
             events: Vec::new(),
         }
     }
@@ -227,6 +254,7 @@ impl SyncDevice {
         self.contacts = added.into_iter().filter(|a| !self.blocked(a)).collect();
         self.clock = SyncClock::new(top)?;
         self.gone.extend(gone);
+        self.sweep(0);
         Ok(())
     }
 
@@ -316,6 +344,15 @@ impl SyncDevice {
             self.ev(now, format!("op kind {kind} dropped: no contact or invite (no row)"));
             return out;
         }
+        // "it stands" never comes after "it's over" (M5c layouts §4)
+        if kind == sync_kind::BLOCKED_BY && op.key.get(WAY_AT) == Some(&1) && self.lww.contains_key(&(kind, ended_key(&op.key))) {
+            self.ev(now, "BlockedBy (it stands) dropped: its end is held");
+            return out;
+        }
+        if matches!(kind, sync_kind::CAME | sync_kind::MARK) && self.kept(kind, &op.key).is_none() {
+            self.ev(now, format!("op kind {kind} dropped: nothing keeps its account (no row)"));
+            return out;
+        }
         if kind == sync_kind::AKS_UPDATE {
             self.apply_aks(op, now);
             return out;
@@ -367,7 +404,50 @@ impl SyncDevice {
             None if kind == sync_kind::CONTACT_ADDED && !self.blocked(&op.key) => drop(self.contacts.insert(op.key.clone())),
             _ => {}
         }
+        if kind == sync_kind::BLOCKED_BY && op.key.get(WAY_AT) == Some(&2) {
+            let mut stands = op.key.clone();
+            stands[WAY_AT] = 1;
+            if self.lww.remove(&(kind, stands)).is_some() {
+                self.ev(now, "BlockedBy (it stands) deleted by its end");
+            }
+        }
+        self.sweep(now);
         out
+    }
+
+    /// What keeps a `Came` or a `Mark` with this key (M5c layouts §4): its account is a contact, its
+    /// removal isn't in `sync_gone` yet, or a `Block` of it is known, by itself or by the `Unblock` that
+    /// names it; a `Came` by a key of the link also while a personal link stands.
+    pub fn kept(&self, kind: u8, key: &[u8]) -> Option<Kept> {
+        let account = key.get(..ACCOUNT_ID_LEN)?;
+        let row = |k: u8| self.lww.contains_key(&(k, account.to_vec()));
+        if row(sync_kind::CONTACT_ADDED) || row(sync_kind::CONTACT_REMOVED) || self.block_state(account).cut().is_some() {
+            return Some(Kept::Account);
+        }
+        let by_key = kind == sync_kind::CAME && matches!(key.get(WAY_AT), Some(1 | 2));
+        (by_key && self.lww.iter().any(|((k, _), r)| *k == sync_kind::INVITE_CREATED && r.val == Val::Personal)).then_some(Kept::Key)
+    }
+
+    /// Deletes the `Came` and `Mark` rows that nothing keeps any more, and of those that only their key
+    /// keeps all but the newest `came_kept_max`, by time and then by key. None leaves a `sync_gone` row.
+    fn sweep(&mut self, now: u64) {
+        let rows: Vec<(u8, Vec<u8>)> = self.lww.range((sync_kind::CAME, Vec::new())..(sync_kind::ANSWERED, Vec::new())).map(|(k, _)| k.clone()).collect();
+        let mut only_key: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for (kind, key) in rows {
+            match self.kept(kind, &key) {
+                Some(Kept::Account) => {}
+                Some(Kept::Key) => only_key.push((key.get(ACCOUNT_ID_LEN..WAY_AT).unwrap_or_default().to_vec(), key)),
+                None => {
+                    self.ev(now, format!("kind {kind} row: nothing keeps its account any more, deleted"));
+                    self.lww.remove(&(kind, key));
+                }
+            }
+        }
+        only_key.sort_unstable();
+        only_key.truncate(only_key.len().saturating_sub(self.came_kept_max));
+        for (_, key) in only_key {
+            self.lww.remove(&(sync_kind::CAME, key));
+        }
     }
 
     /// Kind 7: the set that wins by §4.3 (makers in the manifest, the version pair, then the lower
@@ -474,6 +554,7 @@ impl SyncDevice {
             self.lww.remove(&(k, key));
             self.ev(now, format!("kind {k} row older than SYNC_TOMBSTONE shrunk to sync_gone"));
         }
+        self.sweep(now);
         let links = self.links.clone();
         let mut out = Vec::new();
         for peer in self.mem.take_due(now, |p| links.contains_key(p)) {
