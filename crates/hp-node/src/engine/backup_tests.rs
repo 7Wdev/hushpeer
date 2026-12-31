@@ -90,10 +90,14 @@ impl Node {
         live.dirty = true;
         live.session_events(evs, &ev, now);
     }
+    /// Whether something waits for the engine, in `rx` or left behind by its last round.
+    pub(super) fn waits(&self, rx: &mpsc::UnboundedReceiver<EngineInput>) -> bool {
+        !rx.is_empty() || !self.e.inputs.is_empty()
+    }
     /// One round of the engine's loop over what waits in `rx`.
     pub(super) fn round(&mut self, rx: &mut mpsc::UnboundedReceiver<EngineInput>) {
-        let first = rx.try_recv().expect("something waits");
-        for i in self.e.take_round(first, rx) {
+        assert!(self.waits(rx), "something waits");
+        for i in self.e.take_round(None, rx) {
             self.e.input(i);
         }
         self.e.commit_and_release();

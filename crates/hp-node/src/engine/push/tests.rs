@@ -695,14 +695,14 @@ fn a_step_that_lies_in_the_engines_queue_is_not_late() {
     assert_eq!(reintro(&answer), [(8, msg_type::PROOF)], "M's answer, in one frame");
     let (id, f) = answer.remove(0);
     // the queue is empty now, and then it fills
-    w.r.e.take_round(EngineInput::Tick, &mut mpsc::unbounded_channel().1);
+    w.r.e.take_round(Some(EngineInput::Tick), &mut mpsc::unbounded_channel().1);
     let mut rx = queue(EngineInput::Link(LinkEvent::Frame { id, plain: Box::new(f.try_into().unwrap()) }));
     w.later(SHAKE_MS + 1_000);
     w.r.round(&mut rx);
-    assert!(!rx.is_empty(), "the answer still waits");
+    assert!(w.r.waits(&rx), "the answer still waits");
     assert_eq!(w.said(), 1, "and so does the handshake");
     w.r.round(&mut rx);
-    assert!(rx.is_empty());
+    assert!(!w.r.waits(&rx));
     assert_eq!(reintro(&tap(&mut w.r)), [(8, msg_type::OFFER)], "R goes on");
 }
 

@@ -51,6 +51,7 @@ mod near_tests;
 #[cfg(test)]
 mod claims;
 mod exchange;
+mod inputs;
 mod linking;
 mod pairing;
 mod push;
@@ -229,18 +230,6 @@ pub(crate) enum EngineInput {
     Net(hp_net::node::NetEvent),
     /// M5a §3.2, R1: a revoking manifest signed off the engine thread, for the command that asked.
     RevocationSigned(CommandId, RevokeSigned),
-}
-
-/// The inputs that wait, as one round takes them: however many ticks are among them, one is left, and it
-/// comes last. A timer sends a tick every 250 ms whether the last one was done or not, so with a tick that
-/// takes longer than that, on a slow device with many contacts, the queue would only grow, and with it the
-/// time that every answer lies in it. And what has come already counts before a tick looks what didn't.
-fn one_tick(batch: &mut Vec<EngineInput>) {
-    let n = batch.len();
-    batch.retain(|i| !matches!(i, EngineInput::Tick));
-    if batch.len() < n {
-        batch.push(EngineInput::Tick);
-    }
 }
 
 /// M5a §3.2, R1: the AIK's signature of a revoking manifest, made off the engine thread
@@ -1119,6 +1108,8 @@ pub(crate) struct Engine {
     busy_us: u64,
     /// See [`Engine::heard`]; `None` while nobody runs the engine's queue (tests).
     heard_to: Option<u64>,
+    /// What the last round left behind.
+    inputs: inputs::Inputs,
     /// Tests only (`SimCpu`): the current iteration's start, the part of its work already
     /// stretched, and the time slept for it (`sim_catch_up`).
     sim_t0: Option<std::time::Instant>,
@@ -1266,7 +1257,7 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, left: false, crash_n: [0; 11], crashed: false, busy_us: 0, heard_to: None, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default(), steps: Default::default() }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, left: false, crash_n: [0; 11], crashed: false, busy_us: 0, heard_to: None, inputs: Default::default(), sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default(), steps: Default::default() }
     }
 
     pub(crate) fn steps(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
@@ -1317,7 +1308,7 @@ impl Engine {
     }
 
     /// Whatever came before this time has been taken in when a tick runs, which is the last of its round
-    /// ([`one_tick`]): the time at which the queue was empty last. A wait for an answer that ends by `now`
+    /// ([`inputs`]): the time at which the queue was empty last. A wait for an answer that ends by `now`
     /// alone blames the other end for what lies here; on a slow device one round can take seconds.
     /// At most [`HEARD_MAX_MS`] ago, so that a queue that never gets empty doesn't keep a wait for good. An
     /// engine that is further behind blames others again, as it did for every delay before; it only waits
@@ -1326,20 +1317,17 @@ impl Engine {
         self.heard_to.map_or(now, |t| t.min(now).max(now.saturating_sub(HEARD_MAX_MS)))
     }
 
-    /// `first` and what waits behind it, as one round takes it: at most 256 inputs, its tick last. Notes when
-    /// nothing was left ([`Engine::heard`]).
-    fn take_round(&mut self, first: EngineInput, rx: &mut mpsc::UnboundedReceiver<EngineInput>) -> Vec<EngineInput> {
-        let mut batch = vec![first];
-        while batch.len() < 256 {
-            match rx.try_recv() {
-                Ok(i) => batch.push(i),
-                Err(_) => {
-                    self.heard_to = Some(self.now());
-                    break;
-                }
-            }
+    /// What one round takes of `first` and all that waits, here and in the channel ([`inputs`]). Notes when
+    /// nothing is left in either ([`Engine::heard`]).
+    fn take_round(&mut self, first: Option<EngineInput>, rx: &mut mpsc::UnboundedReceiver<EngineInput>) -> Vec<EngineInput> {
+        first.into_iter().for_each(|i| self.inputs.put(i));
+        while let Ok(i) = rx.try_recv() {
+            self.inputs.put(i);
         }
-        one_tick(&mut batch);
+        let batch = self.inputs.take();
+        if self.inputs.is_empty() {
+            self.heard_to = Some(self.now());
+        }
         batch
     }
 
@@ -1380,7 +1368,12 @@ impl Engine {
                 g => trace(format_args!("postage: GPU minting off by the crash gate ({g:?}), CPU only")),
             });
         }
-        while let Some(first) = rx.blocking_recv() {
+        loop {
+            // (what the last round left behind doesn't wait for something new)
+            let first = if self.inputs.is_empty() { rx.blocking_recv() } else { None };
+            if first.is_none() && self.inputs.is_empty() {
+                break;
+            }
             let batch = self.take_round(first, &mut rx);
             let mut stop = false;
             let t0 = std::time::Instant::now();
@@ -21532,6 +21525,47 @@ mod identity_receipt_tests {
         x.end();
     }
 
+    /// The user writes while 5 000 cheap inputs lie in the engine's queue: the message is in the next round, and
+    /// its bundle is with the router after the first round that begins when it has its stamp.
+    #[test]
+    fn a_message_does_not_wait_behind_a_full_queue() {
+        use crate::api::{Command, ConvId};
+        let mut x = Pair::new("queue-text", 117);
+        x.expired();
+        let (me, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        x.eng.me = me.clone();
+        let fill = |n: u64| (0..n).for_each(|id| me.send(super::EngineInput::Link(super::LinkEvent::Down { id: 1_000 + id, reason: None })).ok().unwrap());
+        fill(5_000);
+        // one round is under way when the user writes
+        let round = |x: &mut Pair, rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::EngineInput>| -> usize {
+            let batch = x.eng.take_round(None, rx);
+            let n = batch.len();
+            batch.into_iter().for_each(|i| x.eng.input(i));
+            x.eng.commit_and_release();
+            n
+        };
+        assert_eq!(round(&mut x, &mut rx), 256);
+        let conv = ConvId(super::conv_of(&x.p.account));
+        me.send(super::EngineInput::Command(1, Command::SendText { conv, text: "are you there?".into(), reply_to: None, preview: None })).ok().unwrap();
+        let bundles = |x: &Pair| -> (i64, i64) {
+            let sql = "SELECT count(*), count(o.bundle) FROM outbox o JOIN message m ON m.conv_id = o.conv_id AND m.message_id = o.message_id WHERE o.to_account = ?1 AND m.content_type = ?2";
+            x.live().store.conn().query_row(sql, params![&x.p.account[..], ctype::TEXT], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        };
+        assert_eq!(round(&mut x, &mut rx), 1, "a round of its own");
+        assert_eq!(bundles(&x), (1, 0));
+        // its stamp is made; more has come meanwhile, and nothing is taken here until then
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while x.live().stamps.waiting() > 0 || !x.live().stamps.done() {
+            assert!(std::time::Instant::now() < end);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        fill(300);
+        round(&mut x, &mut rx);
+        assert_eq!(bundles(&x), (1, 1), "in the first round after that");
+        assert!(!x.eng.inputs.is_empty(), "control: the others still wait");
+        x.end();
+    }
+
     /// While 20 bundles of a prekey record wait for their stamps, the user writes: the message is next.
     #[test]
     fn a_message_goes_ahead_of_what_waits_for_its_stamp() {
@@ -22395,23 +22429,5 @@ mod typing_step_tests {
         assert_eq!(flows(&mut eng), 1, "control");
         drop((eng, rt));
         w.o.cleanup();
-    }
-}
-
-#[cfg(test)]
-mod one_tick_tests {
-    use super::*;
-
-    /// A round takes one tick, after everything else, however many were sent meanwhile; and none if none was.
-    #[test]
-    fn a_round_has_one_tick_and_it_comes_last() {
-        let other = |i: u64| EngineInput::Command(i, Command::Stats);
-        let order = |v: &[EngineInput]| -> Vec<Option<u64>> { v.iter().map(|i| if let EngineInput::Command(c, _) = i { Some(*c) } else { None }).collect() };
-        let mut v = vec![EngineInput::Tick, other(1), EngineInput::Tick, EngineInput::Tick, other(2)];
-        one_tick(&mut v);
-        assert_eq!(order(&v), [Some(1), Some(2), None]);
-        let mut v = vec![other(1), other(2)];
-        one_tick(&mut v);
-        assert_eq!(order(&v), [Some(1), Some(2)]);
     }
 }
