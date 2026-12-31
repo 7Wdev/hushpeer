@@ -220,6 +220,12 @@ struct Run {
     relays: usize,
     /// A2 writes to so many contacts, the most active first, each as soon as it has its keys.
     send: usize,
+    /// Instead: as a user does, A2 writes to one contact after another (`Said`), and nobody writes before.
+    paced: bool,
+    /// Or: A2 writes to the contacts at these places, which have no session with it, one after another from so
+    /// many seconds on. How long until the last bundle of each is made is measured, and the run ends then,
+    /// with the notices.
+    late: Option<(Vec<usize>, f64)>,
     cpu: Option<SimCpu>,
     /// Only the setup and its checks: the clock doesn't start.
     setup_only: bool,
@@ -227,10 +233,54 @@ struct Run {
     most: Duration,
 }
 
+/// A2 writes to one of the whole engines among the 32 most active each time this has passed, from the first
+/// contact's keys on, and to so many.
+const WRITES_EVERY: f64 = 30.0;
+const WRITES: usize = 5;
+/// Which whole engine writes to the account by itself, and when.
+const WRITE_FIRST: [(usize, f64); 2] = [(5, 60.0), (7, 300.0)];
+
+/// One message of a paced run.
+struct Said {
+    by_a2: bool,
+    /// The whole engine that it goes to or comes from.
+    whole: usize,
+    at: f64,
+    /// Whether its writer had the other one's keys then: A2 the contact's, or the contact A2's.
+    knew: bool,
+    /// When the last of its bundles was made (the setup's with it), as far as it was seen while they waited
+    /// for their acknowledgement; how many they were, and how many of them have a stamp.
+    made: Option<(f64, usize, usize)>,
+}
+
+/// The bundles that take a message of the user's, and its setup, to `account` (to `device` alone, if given):
+/// how many there are, how many of them are made, and how many of those have a stamp.
+fn message_bundles(s: &Store, account: &[u8; 32], device: Option<[u8; 16]>) -> (usize, usize, usize) {
+    let sql = "SELECT o.bundle FROM outbox o LEFT JOIN message m ON m.message_id = o.message_id AND m.conv_id = o.conv_id WHERE o.to_account = ?1 AND (?2 IS NULL OR o.to_device = ?2) AND (o.kind = 1 OR (o.kind = 0 AND m.content_type < 16))";
+    let mut st = s.conn().prepare(sql).unwrap();
+    let all: Vec<Option<Vec<u8>>> = st.query_map(hp_store::sql::params![&account[..], device.as_ref().map(|d| &d[..])], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect();
+    let made: Vec<_> = all.iter().flatten().filter_map(|b| hp_wire::Bundle::decode(b).ok()).collect();
+    (all.len(), made.len(), made.iter().filter(|b| b.postage_nonce().iter().any(|x| *x != 0)).count())
+}
+
+/// One message of `Run::late`.
+struct Late {
+    place: usize,
+    at: f64,
+    /// Whether A2 had the contact's keys then.
+    knew: bool,
+    /// When the last of its bundles was made, how many there were, and how many have a stamp.
+    made: Option<(f64, usize, usize)>,
+    /// How many notices were stamped meanwhile (until it is made: how many before it).
+    notices: usize,
+}
+
 /// What came of it, in seconds since the phrase was entered.
 #[derive(Default)]
 struct Measured {
     backup: f64,
+    /// When A2 was registered at its first relay, as far as it was seen: looked for once a round.
+    relay: Option<f64>,
     /// When A2 had the devices and keys of the contact at each place.
     keys: Vec<Option<f64>>,
     /// When a relay had the last bundle of A2's first message to the contact at each place, with how
@@ -244,6 +294,17 @@ struct Measured {
     heard_second: (Option<f64>, Option<f64>),
     /// The notices stamped, and when the last one was.
     notices: (usize, f64),
+    /// When the first notice was stamped, and the longest time after it in which none was.
+    pause: Option<(f64, f64)>,
+    /// The pull was over then. The places of the contacts whose beacon it didn't find: a lookup finds
+    /// nothing now and then (`DhtTiming::miss_pct`), and each is read once only.
+    pulled: Option<(f64, Vec<usize>)>,
+    /// Of those, the ones A2 then wrote to, which has their beacon read again: their places, and when.
+    asked: Vec<(usize, f64)>,
+    /// The messages of a paced run.
+    said: Vec<Said>,
+    /// Those of `Run::late`.
+    late: Vec<Late>,
 }
 
 impl Measured {
@@ -251,11 +312,30 @@ impl Measured {
     fn by(v: &[Option<f64>], n: usize) -> Option<f64> {
         v.iter().take(n).copied().try_fold(0.0f64, |m, x| Some(m.max(x?)))
     }
+    /// How many of the first `n` contacts had their keys after `secs`.
+    fn with_keys(&self, n: usize, secs: f64) -> usize {
+        self.keys.iter().take(n).flatten().filter(|t| **t <= secs).count()
+    }
     fn print(&self, run: &Run) {
         let s = |x: Option<f64>| x.map_or("never".into(), |x| format!("{x:.1} s"));
         let n = self.keys.len();
         eprintln!("[m10] {}: {n} contacts, {} whole; cpu {:?}", run.tag, run.whole.len(), run.cpu);
+        eprintln!("[m10]   its first relay {}", s(self.relay));
         eprintln!("[m10]   the backup {:.1} s; the keys of the first 32 {}, of all {}", self.backup, s(Self::by(&self.keys, 32)), s(Self::by(&self.keys, n)));
+        let came: Vec<f64> = self.keys.iter().flatten().copied().collect();
+        if came.len() < n {
+            eprintln!("[m10]   WITHOUT KEYS: {} of {n}, {} of the first 32; the last of the others came after {:.1} s", n - came.len(), self.keys.iter().take(32).filter(|k| k.is_none()).count(), came.iter().copied().fold(0.0, f64::max));
+        }
+        for min in [2, 5, 10, 20, 40] {
+            let t = f64::from(min) * 60.0;
+            eprintln!("[m10]   keys after {min} min: {} of {n}, {} of the first 32", self.with_keys(n, t), self.with_keys(32, t));
+        }
+        if let Some((at, missed)) = &self.pulled {
+            eprintln!("[m10]   the pull was over after {at:.1} s; without keys then: {} contacts, {} of the first 32: {missed:?}", missed.len(), missed.iter().filter(|p| **p < 32).count());
+        }
+        for (p, at) in &self.asked {
+            eprintln!("[m10]   place {p}, not found, written to at {at:.1} s: its keys {} later", s(self.keys[*p].map(|k| k - at)));
+        }
         for (((at, _), (to_a2, from_a2)), back) in run.whole.iter().zip(&self.heard).zip(&self.back) {
             let since = |x: &Option<f64>| s(x.map(|x| x - back.unwrap_or(0.0)));
             let how = back.map_or("on".into(), |b| format!("off, back at {b:.1} s; since then"));
@@ -269,8 +349,34 @@ impl Measured {
             let stamps: usize = self.left.iter().flatten().map(|x| x.1).sum();
             eprintln!("[m10]   A2's first message left for a relay: the first 32 {}, the first {} {}; {stamps} stamps", s(Self::by(&left, 32)), run.send, s(Self::by(&left, run.send)));
         }
+        for x in &self.said {
+            let place = run.whole[x.whole].0;
+            let (who, there) = if x.by_a2 { ("A2 to the contact", self.heard[x.whole].1) } else { ("the contact to A2", self.heard[x.whole].0) };
+            let since = |t: Option<f64>| s(t.map(|t| t - x.at));
+            let made = x.made.map_or("not seen".into(), |(t, n, stamps)| format!("{} later, {n} bundles, {stamps} stamps", s(Some(t - x.at))));
+            eprintln!("[m10]   place {place}, {who}: written at {:.1} s, the other one's keys were there: {}; made {made}; there {} later", x.at, x.knew, since(there));
+            if x.by_a2 && run.second == Some(x.whole) {
+                eprintln!("[m10]     on the contact's second device {} later", since(self.heard_second.1));
+            }
+        }
+        for Late { place, at, knew, made, notices } in &self.late {
+            let made = made.map_or("never made".into(), |(t, n, stamps)| format!("all made {} later, {n} bundles, {stamps} stamps, {notices} notices meanwhile", s(Some(t - at))));
+            eprintln!("[m10]   A2 to place {place}, no session: written at {at:.1} s, its keys were there: {knew}; {made}");
+        }
+        for (i, x) in self.left.iter().enumerate() {
+            let at = run.whole.iter().position(|(p, _)| *p == i);
+            let how = at.map_or("data, at a relay", |w| if run.whole[w].1 { "on, it has the message" } else { "off" });
+            eprintln!("[m10]   to place {i} ({how}): its keys {}, A2's first message {}, {} stamps", s(self.keys[i]), s(x.map(|x| x.0)), x.map_or(0, |x| x.1));
+        }
         eprintln!("[m10]   {} notices stamped, the last after {:.1} s", self.notices.0, self.notices.1);
+        if let Some((first, longest)) = self.pause {
+            eprintln!("[m10]   the first of them after {first:.1} s; the longest pause between two {longest:.1} s");
+        }
     }
+}
+
+fn registered(e: &Event) -> bool {
+    matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:"))
 }
 
 /// The texts that came at `n` since the last call.
@@ -312,6 +418,8 @@ fn bundles_by_contact(s: &Store) -> std::collections::HashMap<Vec<u8>, (usize, V
 fn restore(run: &Run) -> Measured {
     let world = World::new();
     let store = SimDhtStore::new(&world);
+    // the setup is not measured; with the real times one relay would take minutes for its tags alone
+    store.at_once(true);
     let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 228), None);
     let nat = |last: u8| behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, last));
     let (ha, ha2) = (nat(81), nat(82));
@@ -457,6 +565,8 @@ fn restore(run: &Run) -> Measured {
         eprintln!("[m10]   whole at place {} holds for A, before the restore, (kind, content type, to a device, bundles) {:?}", run.whole[i].0, v.unwrap_or_default());
     }
 
+    // from here on as `HP_NETSIM_DHT` says
+    store.at_once(false);
     let name = format!("{}-b", run.tag);
     let mut a2 = match run.cpu {
         Some(c) => App::start_on(&name, &world, &store, ha2, 4, c),
@@ -469,18 +579,28 @@ fn restore(run: &Run) -> Measured {
     a2.wait(60, "account restored", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
     a2.wait(300, "the backup", |e| matches!(e, Event::RestoreApplied { contacts, .. } if *contacts as usize == order.len()).then_some(()));
     let mut m = Measured { backup: t.elapsed().as_secs_f64(), keys: vec![None; order.len()], left: vec![None; run.send], heard: vec![(None, None); on.len()], back: vec![None; on.len()], ..Default::default() };
+    m.relay = a2.log.iter().any(registered).then_some(m.backup);
     // the contacts that are on write at once: the pull is just beginning
     for (i, w) in on.iter().enumerate() {
-        if let Some(w) = w {
+        if let Some(w) = w.as_ref().filter(|_| !run.paced) {
             say(w, convs[i], format!("W{i} to A2"));
         }
     }
-    if let Some((n, conv)) = &second {
+    if let Some((n, conv)) = second.as_ref().filter(|_| !run.paced) {
         say(n, *conv, "the second to A2".into());
     }
     let mut written = vec![false; order.len()];
     let mut end = Instant::now() + run.most;
+    let mut minute = 0;
+    let a2_device = a2.peek(|s| hp_identity::Account::load(s).unwrap().device.device_id);
     loop {
+        // a run that is broken off has said how far it was
+        let now_s = t.elapsed().as_secs();
+        if now_s / 60 > minute {
+            minute = now_s / 60;
+            let n = m.keys.len();
+            eprintln!("[m10] at {minute} min: keys of {} of {n} contacts, {} of the first 32; {} first messages gone; {} notices stamped", m.with_keys(n, f64::MAX), m.with_keys(32, f64::MAX), m.left.iter().flatten().count(), m.notices.0);
+        }
         // whose devices and keys A2 has
         let ready: std::collections::HashSet<Vec<u8>> = a2.peek(|s| {
             let mut st = s.conn().prepare("SELECT DISTINCT m.account_id FROM manifest m JOIN prekey p USING (account_id)").unwrap();
@@ -492,11 +612,87 @@ fn restore(run: &Run) -> Measured {
             }
             m.keys[i] = m.keys[i].or(at());
             let w = run.whole.iter().position(|(p, _)| *p == i);
-            if !std::mem::replace(&mut written[i], true) && (i < run.send || w.is_some()) {
+            if !std::mem::replace(&mut written[i], true) && !run.paced && run.late.is_none() && (i < run.send || w.is_some()) {
                 say(&a2, conv_with(id), w.map_or("A2 to all".into(), |w| format!("A2 to W{w}")));
             }
         }
-        for x in came(&mut a2) {
+        // the pull is over once each contact was read, whatever that brought. Those that weren't found are
+        // read again when the user writes to them: four, and the whole ones, whose time is asked for
+        if m.pulled.is_none() {
+            let read: std::collections::HashSet<Vec<u8>> = a2.peek(|s| {
+                let mut st = s.conn().prepare("SELECT account_id FROM beacon_read b WHERE NOT EXISTS (SELECT 1 FROM manifest m WHERE m.account_id = b.account_id)").unwrap();
+                st.query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
+            });
+            if m.keys.iter().zip(&order).all(|(k, id)| k.is_some() || read.contains(&id[..])) {
+                let t = t.elapsed().as_secs_f64();
+                let missed: Vec<usize> = (0..order.len()).filter(|i| m.keys[*i].is_none()).collect();
+                for (n, i) in missed.iter().enumerate() {
+                    let w = run.whole.iter().position(|(p, _)| p == i);
+                    if !run.paced && run.late.is_none() && (n < 4 || *i < run.send || w.is_some()) {
+                        say(&a2, conv_with(&order[*i]), w.map_or("A2 to all".into(), |w| format!("A2 to W{w}")));
+                        written[*i] = true;
+                        eprintln!("[m10] at {t:.1} s A2 writes to place {i}, which wasn't found");
+                        m.asked.push((*i, t));
+                    }
+                }
+                m.pulled = Some((t, missed));
+            }
+        }
+        if run.paced {
+            let now = t.elapsed().as_secs_f64();
+            let first = m.keys.iter().flatten().copied().fold(f64::INFINITY, f64::min);
+            let mine = m.said.iter().filter(|x| x.by_a2).count();
+            if mine < WRITES && now >= first + WRITES_EVERY * mine as f64 {
+                let left = |w: &usize| run.whole[*w].0 < 32 && !m.said.iter().any(|x| x.by_a2 && x.whole == *w);
+                let has = |w: &usize| m.keys[run.whole[*w].0].is_some();
+                // one that can be written to, if there is one
+                if let Some(w) = (0..on.len()).filter(left).find(has).or_else(|| (0..on.len()).find(left)) {
+                    let knew = has(&w);
+                    say(&a2, conv_with(&order[run.whole[w].0]), format!("A2 to W{w}"));
+                    m.said.push(Said { by_a2: true, whole: w, at: now, knew, made: None });
+                }
+            }
+            for (i, from) in WRITE_FIRST {
+                if now >= from
+                    && !m.said.iter().any(|x| !x.by_a2 && x.whole == i)
+                    && let Some(w) = &on[i]
+                {
+                    let knew = w.peek(|s| devices_of(s, &a_id)).contains(&a2_device);
+                    say(w, convs[i], format!("W{i} to A2"));
+                    m.said.push(Said { by_a2: false, whole: i, at: now, knew, made: None });
+                }
+            }
+            for x in m.said.iter_mut().filter(|x| x.made.is_none()) {
+                let (all, made, stamps) = if x.by_a2 { a2.peek(|s| message_bundles(s, &order[run.whole[x.whole].0], None)) } else { on[x.whole].as_ref().map_or((0, 0, 0), |w| w.peek(|s| message_bundles(s, &a_id, Some(a2_device)))) };
+                if all > 0 && made == all {
+                    x.made = at().map(|t| (t, all, stamps));
+                }
+            }
+        }
+        if let Some((places, from)) = &run.late {
+            let now = t.elapsed().as_secs_f64();
+            if let Some(p) = places.get(m.late.len()).filter(|_| now >= from + WRITES_EVERY * m.late.len() as f64) {
+                say(&a2, conv_with(&order[*p]), format!("A2 to place {p}"));
+                m.late.push(Late { place: *p, at: now, knew: m.keys[*p].is_some(), made: None, notices: m.notices.0 });
+            }
+            for x in m.late.iter_mut().filter(|x| x.made.is_none()) {
+                let (all, made, stamps) = a2.peek(|s| message_bundles(s, &order[x.place], None));
+                if all > 0 && made == all {
+                    x.made = at().map(|t| (t, all, stamps));
+                    x.notices = m.notices.0 - x.notices;
+                }
+            }
+        }
+        let mut texts = Vec::new();
+        while let Some(e) = a2.rx.recv_timeout(Duration::from_millis(1)) {
+            if registered(&e) {
+                m.relay = m.relay.or(at());
+            }
+            if let Event::MessageReceived { item, .. } = e {
+                texts.push(item.text);
+            }
+        }
+        for x in texts {
             if x == "the second to A2" {
                 m.heard_second.0 = m.heard_second.0.or(at());
             }
@@ -535,14 +731,25 @@ fn restore(run: &Run) -> Measured {
             s.conn().query_row("SELECT count(bundle_id), count(*) > count(bundle_id) FROM outbox WHERE kind = 5", [], |r| Ok((r.get(0)?, r.get::<_, bool>(1)? || left))).unwrap()
         });
         if stamped as usize > m.notices.0 {
-            m.notices = (stamped as usize, t.elapsed().as_secs_f64());
+            let now = t.elapsed().as_secs_f64();
+            m.pause = Some(m.pause.map_or((now, 0.0), |(first, longest)| (first, longest.max(now - m.notices.1))));
+            m.notices = (stamped as usize, now);
         }
         let both = |h: &(Option<f64>, Option<f64>)| h.0.is_some() && h.1.is_some();
         let all_up = (second.is_none() || both(&m.heard_second)) && on.iter().zip(&m.heard).all(|(w, h)| w.is_none() || both(h));
-        let done = m.keys.iter().all(Option::is_some) && m.left.iter().all(Option::is_some) && all_up && !more;
+        // one that wasn't found is read again until it is, written to or not
+        let all_read = m.pulled.is_some() && m.keys.iter().all(Option::is_some);
+        let all_up = if run.paced {
+            let there = |x: &Said| if x.by_a2 { m.heard[x.whole].1.is_some() && (run.second != Some(x.whole) || m.heard_second.1.is_some()) } else { m.heard[x.whole].0.is_some() };
+            m.said.len() == WRITES + WRITE_FIRST.len() && m.said.iter().all(there)
+        } else {
+            all_up
+        };
+        let late_made = run.late.as_ref().is_none_or(|(p, _)| m.late.len() == p.len() && m.late.iter().all(|x| x.made.is_some()));
+        let done = late_made && all_read && m.left.iter().all(Option::is_some) && all_up && !more;
         if done || Instant::now() > end {
             // now the ones that were off, and once more round for them
-            let Some(i) = off.iter().position(Option::is_some).filter(|_| done) else {
+            let Some(i) = off.iter().position(Option::is_some).filter(|_| done && run.late.is_none()) else {
                 if !done {
                     let none = |v: Vec<bool>| v.into_iter().enumerate().filter(|(_, x)| !x).map(|(i, _)| i).collect::<Vec<_>>();
                     eprintln!("[m10] stopped; without keys {:?}, first message not at a relay {:?}, heard {:?} and {:?}, notices to come {more}", none(m.keys.iter().map(Option::is_some).collect()), none(m.left.iter().map(Option::is_some).collect()), m.heard, m.heard_second);
@@ -566,13 +773,13 @@ fn restore(run: &Run) -> Measured {
             }
         });
     }
+    m.print(run);
     // what came by the beacons is what each contact published
     a2.peek(|s| {
         for c in &contacts {
-            assert!(account::load_manifest(s, &c.id).unwrap().is_some_and(|(x, _)| x.encode().unwrap() == c.manifest));
+            assert!(account::load_manifest(s, &c.id).unwrap().is_none_or(|(x, _)| x.encode().unwrap() == c.manifest));
         }
     });
-    m.print(run);
     m
 }
 
@@ -581,7 +788,7 @@ fn restore(run: &Run) -> Measured {
 /// off has its message when it is back, and both devices of one that has two have theirs.
 #[test]
 fn m10_the_restored_device_and_its_contacts_can_write_to_each_other() {
-    let run = Run { tag: "m10-small".into(), data: 40, whole: vec![(1, true), (20, false), (42, true)], second: Some(0), relays: 1, send: 4, cpu: None, setup_only: false, most: Duration::from_secs(180) };
+    let run = Run { tag: "m10-small".into(), data: 40, whole: vec![(1, true), (20, false), (42, true)], second: Some(0), relays: 1, send: 4, paced: false, late: None, cpu: None, setup_only: false, most: Duration::from_secs(180) };
     let m = restore(&run);
     assert!(m.keys.iter().all(Option::is_some), "the keys of every contact");
     assert!(m.heard.iter().all(|(a, b)| a.is_some() && b.is_some()), "every whole engine has written and been written to");
@@ -599,8 +806,44 @@ fn mint_rate() -> f64 {
     tries / began.elapsed().as_secs_f64()
 }
 
+/// Whether a stamp takes as long after a pause as in one row with others. The model times each stamp here and
+/// stretches that ([`SimCpu`]), and sleeps in between; [`mint_rate`] has no pauses.
+#[test]
+#[ignore = "a measurement, on a machine that does nothing else"]
+fn m10_a_stamp_after_a_pause() {
+    let mut nonces = 0u64;
+    let mut run = |pause: f64, burst: bool| {
+        let mut b = hp_crypto::PostageBurst::new(hp_wire::consts::POSTAGE_BITS_MSG, 4).expect("a burst");
+        let (mut tries, mut spent, mut slept, mut asked) = (0.0, 0.0, 0.0, 0.0);
+        for _ in 0..100 {
+            nonces += 1;
+            let id = hp_crypto::hash(&nonces.to_le_bytes());
+            let id: [u8; 16] = std::array::from_fn(|i| id[i]);
+            let t = Instant::now();
+            let n = if burst { b.mint(&id, None) } else { hp_crypto::postage_mint_parallel(&id, hp_wire::consts::POSTAGE_BITS_MSG, 4).expect("a stamp") };
+            let took = t.elapsed().as_secs_f64();
+            (tries, spent) = (tries + u64::from_be_bytes(n) as f64 + 1.0, spent + took);
+            let t = Instant::now();
+            std::thread::sleep(Duration::from_secs_f64(took * pause));
+            (slept, asked) = (slept + t.elapsed().as_secs_f64(), asked + took * pause);
+        }
+        (tries / spent / 1e6, tries / 100.0 / 1e6, slept / asked.max(1e-9))
+    };
+    for (what, burst) in [("one by one", false), ("a burst", true)] {
+        for pause in [0.0, 15.0, 0.0, 15.0] {
+            let (rate, tries, over) = run(pause, burst);
+            eprintln!("[m10] {what}, a pause of {pause} times the stamp after each: {rate:.0} M tries/s, {tries:.2} M tries a stamp, slept {over:.3} times what was asked");
+        }
+    }
+}
+
 /// The rates of A2 (M10's row). The minting is that of the phone in tries per second, whatever machine
-/// this runs on ([`mint_rate`]); the rest of the engine is slowed by a factor against the test PC.
+/// this runs on; the rest of the engine is slowed by a factor against the test PC.
+///
+/// Until 2026-12-31 the minting was slowed by a factor too, from what this machine mints when the test
+/// begins. But it minted 175 M tries/s only for the first second or two, and 127 to 135 M from then on
+/// (`m10_a_stamp_after_a_pause`), so each stamp took a third too long. Now it takes its tries by the rate: a
+/// CPU that does nothing (`mint_slowdown` without end), and the whole rate as its helper's.
 ///
 /// - `s24`, `s24-cpu`: 60.6 M tries/s on 4 threads, which §6.3's table counts with; the GPU at 705 M, the
 ///   lower end of what was measured on the S24 Ultra (`docs/spikes/gpu-mint.md`). The rest at 1.16 (M4
@@ -617,9 +860,8 @@ fn profile(name: &str) -> Option<SimCpu> {
         "2018-slow" => (15.9, 10.9e6, 0.0),
         _ => panic!("no such profile: {name}"),
     };
-    let here = mint_rate();
-    eprintln!("[m10] this machine mints {:.0} M tries/s on 4 threads, {name} {:.1} M and {:.0} M on its GPU", here / 1e6, mints / 1e6, gpu_mint_rate / 1e6);
-    Some(SimCpu { mint_threads: 4, slowdown, mint_slowdown: here / mints, gpu_mint_rate })
+    eprintln!("[m10] this machine mints {:.0} M tries/s on 4 threads at first, {name} {:.1} M and {:.0} M on its GPU", mint_rate() / 1e6, mints / 1e6, gpu_mint_rate / 1e6);
+    Some(SimCpu { mint_threads: 4, slowdown, mint_slowdown: 1e9, gpu_mint_rate: mints + gpu_mint_rate })
 }
 
 /// M5a §9.2 **M10**: the restore of an account with a full backup. Its 512 KiB (`BACKUP_V2_MAX`) don't hold
@@ -633,7 +875,14 @@ fn profile(name: &str) -> Option<SimCpu> {
 ///   contacts answer no handshake, so with `all` and `half` more notices are stamped than in reality;
 /// - `SEND` (0): to how many contacts A2 writes at once, the most active first. With 0, the notices are by
 ///   themselves (clock 2);
+/// - `PACED` (0): 1 for A2 writing as a user does, to the five whole engines among the 32 most active, one each
+///   30 s from the first contact's keys on; two others write to the account by themselves after 60 s and
+///   300 s, and nobody writes before. For `ONLINE=all` and `SEND=0`;
+/// - `LATE` (0): from so many seconds on, A2 writes to five of the most active contacts, one each 30 s, with
+///   whom it has no session: among the notices, if it is 330. For `ONLINE=none` and `SEND=0`;
 /// - `MINUTES` (20): the longest it takes;
+/// - and `HP_NETSIM_DHT=real`: from the phrase on, the DHT takes the times measured on the real one, and
+///   7.5 % of its lookups find nothing (M4 §15.26). Without it, it answers at once. The setup always does;
 /// - `SETUP_ONLY` (0): 1 for the setup and its checks alone, all of them reported. The clock starts only if
 ///   all are met.
 ///
@@ -662,18 +911,24 @@ fn m10_restore_speed() {
         // just do, if all were equally full
         relays: 2 + contacts / 80,
         send: num("SEND", 0).min(contacts),
+        paced: num("PACED", 0) > 0,
+        // data contacts among the most active, of one and of two devices
+        late: Some(num("LATE", 0)).filter(|s| *s > 0).map(|s| (vec![0, 2, 3, 4, 5], s as f64)),
         cpu: profile(&var("PROFILE", "pc")),
         setup_only: num("SETUP_ONLY", 0) > 0,
         most: Duration::from_secs(60 * num("MINUTES", 20) as u64),
     };
-    eprintln!("[m10] profile {}, {online} online", var("PROFILE", "pc"));
+    assert!(!run.paced || (online == "all" && run.send == 0), "a paced run has all whole engines on, and sends by itself");
+    let dht = hp_netsim::dht::DhtTiming::from_env();
+    eprintln!("[m10] profile {}, {online} online, the DHT {}", var("PROFILE", "pc"), dht.map_or("answers at once".into(), |t| format!("with {t:?}")));
     let m = restore(&run);
     if run.setup_only {
         return;
     }
     let within = |v: &[Option<f64>], n: usize, most: f64| Measured::by(v, n).is_some_and(|t| t <= most);
     assert!(within(&m.keys, 32, 120.0) && within(&m.keys, m.keys.len(), 600.0), "clock 1: the keys to write to every contact");
-    for ((at, up), (to_a2, _)) in run.whole.iter().zip(&m.heard) {
+    // a paced run says for each message how long it took, and one with `LATE` ends before the others are back
+    for ((at, up), (to_a2, _)) in run.whole.iter().zip(&m.heard).filter(|_| !run.paced && run.late.is_none()) {
         let most = if *at < 32 { 120.0 } else { 600.0 };
         assert!(to_a2.is_some_and(|t| !up || t <= most), "clock 1: the message of the contact at place {at}");
     }

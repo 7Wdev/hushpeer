@@ -27,6 +27,8 @@ Everything ran on Linux in release builds unless a row says otherwise. The tests
 
 A and B are on `main`, D is on `claude/m5a-step8-d`, as ruled. No wire format, no §17 constant and no receiver's check changes. The three tests are no longer ignored.
 
+*Mark (2026-12-31): the rows with a slowed phone were measured with a model that was wrong in two ways: bursts of stamps that overlapped had the whole phone each, and a stamp's time went by how fast the test PC was at that moment. They can be off either way until they are run again (M4 §15.16, "One phone for all bursts").*
+
 | | Before (`main`) | With the fix |
 |---|---|---|
 | A: a second contact request while late stamps are due | 14.7, 17.0 s; 21 and 41 late stamps beside it | 1.9 to 7.7 s in 8 runs; at most 2 late stamps beside it |

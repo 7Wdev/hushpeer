@@ -256,6 +256,8 @@ Done, recorded in two places:
 
 **The stand-in's calibration PC, `8a9c07d` (the authoritative table for these four rows):**
 
+*Mark (2026-12-31): the rows with a slowed phone were measured with a model that was wrong in two ways: bursts of stamps that overlapped had the whole phone each, and a stamp's time went by how fast the test PC was at that moment. They can be off either way until they are run again (M4 §15.16, "One phone for all bursts").*
+
 | Condition | Knock (p50 ≤ 3) | At the joiner (p50 ≤ 5, p95 ≤ 8) | At the inviter (p50 ≤ 5, p95 ≤ 8) |
 |---|---|---|---|
 | Budget 2022, cautious, both sides | 2.27 / 3.77 | 4.43 / 5.63 / 5.68 | 4.15 / 5.00 / 5.22 |
@@ -269,6 +271,8 @@ Done, recorded in two places:
 
 `93e7c4a` (suite `0x02`, with the A6 fix; the same sim as `8a9c07d`):
 
+*Mark (2026-12-31): the rows with a slowed phone were measured with a model that was wrong in two ways: bursts of stamps that overlapped had the whole phone each, and a stamp's time went by how fast the test PC was at that moment. They can be off either way until they are run again (M4 §15.16, "One phone for all bursts").*
+
 | Condition | Knock (p50 ≤ 3) | At the joiner (p50 ≤ 5, p95 ≤ 8) | At the inviter (p50 ≤ 5, p95 ≤ 8) |
 |---|---|---|---|
 | Flagship on both sides | 1.87 / 3.56 | 3.22 / 5.35 / 5.55 | 2.98 / 4.73 / 5.08 |
@@ -280,6 +284,8 @@ Done, recorded in two places:
 | Old low-end, cautious, both sides | 2.13 / 3.12 | 11.08 / 14.05 / 14.98 ✗ | 10.69 / 13.48 / 14.70 ✗ |
 
 `75f5aa4` (suite `0x01`), the baseline on the same machine:
+
+*Mark (2026-12-31): the rows with a slowed phone were measured with a model that was wrong in two ways: bursts of stamps that overlapped had the whole phone each, and a stamp's time went by how fast the test PC was at that moment. They can be off either way until they are run again (M4 §15.16, "One phone for all bursts").*
 
 | Condition | Knock (p50 ≤ 3) | At the joiner (p50 ≤ 5, p95 ≤ 8) | At the inviter (p50 ≤ 5, p95 ≤ 8) |
 |---|---|---|---|
@@ -347,6 +353,8 @@ The owner's rule (2026-12-12): every target met on chips from 2018 on, with no s
 
 **Slow end** (joiner p50 / p95 / worst; ✗ marks a miss at the joiner or the inviter). "C" is the Cloud helper's machine, "S" the stand-in's PC.
 
+*Mark (2026-12-31): the rows with a slowed phone were measured with a model that was wrong in two ways: bursts of stamps that overlapped had the whole phone each, and a stamp's time went by how fast the test PC was at that moment. They can be off either way until they are run again (M4 §15.16, "One phone for all bursts").*
+
 | Chip (year) | GPU | Lane-cycles: GPU, knock, joiner, inviter | Per GFLOPS: GPU, knock, joiner, inviter |
 |---|---|---|---|
 | Exynos 850 (2020) | Mali-G52 MP1 | — | 9: 2.41 / 3.23; 4.85 / 5.86 / 6.01; 4.24 / 5.23 / 5.37 (C) |
@@ -362,6 +370,8 @@ The owner's rule (2026-12-12): every target met on chips from 2018 on, with no s
 - **Without a GPU** the slow ends are: P35 5.19 / 6.59 / 7.03 ✗ (C), SC9863A 7.35 / 8.79 / 9.22 ✗ (C).
 
 **Fast end:**
+
+*Mark (2026-12-31): the rows with a slowed phone were measured with a model that was wrong in two ways: bursts of stamps that overlapped had the whole phone each, and a stamp's time went by how fast the test PC was at that moment. They can be off either way until they are run again (M4 §15.16, "One phone for all bursts").*
 
 | Chip | GPU (M/s) | Knock | At the joiner | At the inviter |
 |---|---|---|---|---|

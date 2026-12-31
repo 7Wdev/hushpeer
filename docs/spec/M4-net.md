@@ -1138,6 +1138,8 @@ A done join now keeps its reply tag while the inviter's manifest or prekey is mi
 
 **Results** (final tree, `HP_NETSIM_SEED=1`; 6 runs for the knock, first contact and tier 5, 8 for each re-link; p50 / worst run, in seconds; ✓ met, ✗ missed). Fixes 1–3 are in every condition. Fix 4 came after the suite. It changes only the joiner's tags after a join, so the two conditions where it mattered (an old phone as the joiner) were run again in full with it; their rows below are from that run.
 
+*Mark (2026-12-31): the rows with a slowed phone were measured with a model that was wrong in two ways: bursts of stamps that overlapped had the whole phone each, and a stamp's time went by how fast the test PC was at that moment. They can be off either way until they are run again (M4 §15.16, "One phone for all bursts").*
+
 | Condition | Knock (p50 ≤ 3) | First contact, joiner (p50 ≤ 5, p95 ≤ 8) | First contact, inviter | Re-link (p50 ≤ 1, p95 ≤ 3) | Re-link, anchored | Tier 5 (≤ 2) |
 |---|---|---|---|---|---|---|
 | Fixed 20 ms, PC speed (as before) | 0.52 / 0.69 ✓ | 2.21 / 2.75 ✓ | 1.85 / 2.38 ✓ | 0.37 / 0.57 ✓ | 0.11 / 0.38 ✓ | 1.29 / 1.55 ✓ |
@@ -1437,6 +1439,8 @@ Router tests, each failing without its part of the fix:
 
 **Results** (final tree with Decisions 1–9 and every fix above, `HP_NETSIM_SEED=1`; 6 runs for the knock, first contact and tier 5, 8 for each re-link; p50 / worst run, in seconds; ✓ met, ✗ missed; tier 5 is marked by its p50, and its worst runs are discussed below):
 
+*Mark (2026-12-31): the rows with a slowed phone were measured with a model that was wrong in two ways: bursts of stamps that overlapped had the whole phone each, and a stamp's time went by how fast the test PC was at that moment. They can be off either way until they are run again (M4 §15.16, "One phone for all bursts").*
+
 | Condition | Knock (p50 ≤ 3) | First contact, joiner (p50 ≤ 5, p95 ≤ 8) | First contact, inviter | Re-link (p50 ≤ 1, p95 ≤ 3) | Re-link, anchored | Tier 5 (≤ 2) |
 |---|---|---|---|---|---|---|
 | Fixed 20 ms, PC speed | 0.52 / 0.58 ✓ | 1.43 / 1.64 ✓ | 1.23 / 1.36 ✓ | 0.29 / 0.55 ✓ | 0.38 / 0.56 ✓ | 0.48 / 0.56 ✓ |
@@ -1561,6 +1565,8 @@ The owner's direction for this part: meet the first-contact target on budget pho
 
 **Results** (final tree, `HP_NETSIM_SEED=1`; 6 runs for the knock, first contact and tier 5, 8 for each re-link; p50 / worst run, in seconds; ✓ met, ✗ missed; with 6 runs the p95 is the worst run). The first-contact tests now open the invite at a spread of moments (above), so the knock and first-contact columns are not comparable with §15.15's: they include the wait for the inviter's next knock poll, up to 3 s.
 
+*Mark (2026-12-31): the rows with a slowed phone were measured with a model that was wrong in two ways: bursts of stamps that overlapped had the whole phone each, and a stamp's time went by how fast the test PC was at that moment. They can be off either way until they are run again (M4 §15.16, "One phone for all bursts").*
+
 | Condition | Knock (p50 ≤ 3) | First contact, joiner (p50 ≤ 5, p95 ≤ 8) | First contact, inviter | Re-link (p50 ≤ 1, p95 ≤ 3) | Re-link, anchored | Tier 5 (≤ 2) |
 |---|---|---|---|---|---|---|
 | Fixed 20 ms, PC speed | 2.29 / 3.44 ✓ | 3.58 / 4.59 ✓ | 3.21 / 4.47 ✓ | 0.12 / 0.30 ✓ | 0.11 / 0.30 ✓ | 0.55 / 0.79 ✓ |
@@ -1604,6 +1610,8 @@ Now the engine keeps the bundles being built without postage (`building_direct`:
 **A test of part 8 that depended on thread timing (`hp-crypto`).** `a_mint_helper_shares_the_search_and_cannot_change_its_result` required every single search to call its helper at least once. A search can end on the CPU threads before the helper's thread has taken its first range, and the test failed once in this part's gate. It now requires that honest helpers are called at least once over all its searches, and that a failed helper is called at most once. What it proves about the result (always the sequential search's nonce) is unchanged; the minter was not changed.
 
 **First contact, 30 runs per condition** (internet paths, seed 1; `HP_LATENCY_RUNS=30`, a new setting of the first-contact test, default 6). Seconds, p50 / p95 / worst run:
+
+*Mark (2026-12-31): the rows with a slowed phone were measured with a model that was wrong in two ways: bursts of stamps that overlapped had the whole phone each, and a stamp's time went by how fast the test PC was at that moment. They can be off either way until they are run again (M4 §15.16, "One phone for all bursts").*
 
 | Condition | Knock (p50 ≤ 3) | At the joiner (p50 ≤ 5, p95 ≤ 8) | At the inviter |
 |---|---|---|---|
@@ -1654,6 +1662,8 @@ Minting was a small share of this. Two waits were larger:
 **Not changed:** the identity bursts are still sequential (the inviter sends its identity only after the joiner's manifest verifies, M1a C1); the answer binding is still at the end of the joiner's burst; the tail after a lost packet is still QUIC's loss recovery (a shorter probe timeout would depart from RFC 9002 again, and was not tried).
 
 **First contact, 30 runs per condition** (internet paths, seed 1). Seconds, p50 / p95 / worst run:
+
+*Mark (2026-12-31): the rows with a slowed phone were measured with a model that was wrong in two ways: bursts of stamps that overlapped had the whole phone each, and a stamp's time went by how fast the test PC was at that moment. They can be off either way until they are run again (M4 §15.16, "One phone for all bursts").*
 
 | Condition | Knock (p50 ≤ 3) | At the joiner (p50 ≤ 5, p95 ≤ 8) | At the inviter | Part 9, joiner p50 |
 |---|---|---|---|---|
@@ -1857,6 +1867,8 @@ The gate on 490764a had 5 failures: the three `acceptance` tests `offline_first_
 - Harness: `latency_first_contact_through_a_single_use_invite` at the code of `434434e`, with §15.18's settings (internet paths, seed 1, 30 runs per condition, the same phone profiles).
 - IW 40 is a temporary local edit of `INITIAL_WINDOW` in a separate worktree, not committed.
 - Seconds, p50 / p95 / worst run; ✗ marks a missed target (joiner and inviter: p50 ≤ 5, p95 ≤ 8; knock: p50 ≤ 3):
+
+*Mark (2026-12-31): the rows with a slowed phone were measured with a model that was wrong in two ways: bursts of stamps that overlapped had the whole phone each, and a stamp's time went by how fast the test PC was at that moment. They can be off either way until they are run again (M4 §15.16, "One phone for all bursts").*
 
 | Condition | Knock p50/p95, IW 40 → IW 20 | At the joiner, IW 40 | At the joiner, IW 20 | At the inviter, IW 40 | At the inviter, IW 20 |
 |---|---|---|---|---|---|
@@ -2160,6 +2172,8 @@ The options (4a–4d) and their constraints, including the owner's C1, are on is
 - **Results** (`latency_first_contact_through_a_single_use_invite`, 10 runs, `HP_SIM_RELAY=1`, real DHT timing, both sides PCs behind port-restricted NATs).
   - The control is main (`e705ae5`), measured in the same session. Main has improved since the table above: most runs already link in about 0.5 s.
 
+*Mark (2026-12-31): the rows with a slowed phone were measured with a model that was wrong in two ways: bursts of stamps that overlapped had the whole phone each, and a stamp's time went by how fast the test PC was at that moment. They can be off either way until they are run again (M4 §15.16, "One phone for all bursts").*
+
 | 10 runs | first link p50 / p95 | contact at B p50 / p95 | contact at A p50 / p95 |
 |---|---|---|---|
 | main `e705ae5` | 0.53 / 10.75 s | 1.12 / **8.08** s | 1.01 / 5.84 s |
@@ -2286,6 +2300,8 @@ The rounds are assumed from the iterative lookup, not measured: 2 to the first a
 
 **Results** (2026-12-09, `e7ffc31` plus this change, before the first-message fix `c16ef3f`, which changes no timing). All with the measured DHT (`HP_NETSIM_DHT=real`), the `internet` paths and 15 runs; A is the inviter, B the joiner. The phone CPU profiles are §15.16's: "budget 2022" `4,6.4,10.1,32` and "old low-end" `5,11.1,18.8,10`.
 
+*Mark (2026-12-31): the rows with a slowed phone were measured with a model that was wrong in two ways: bursts of stamps that overlapped had the whole phone each, and a stamp's time went by how fast the test PC was at that moment. They can be off either way until they are run again (M4 §15.16, "One phone for all bursts").*
+
 | Condition | knock p50 / p95 | contact at B p50 / p95 | contact at A p50 / p95 | targets |
 |---|---|---|---|---|
 | PC, broadband, A reachable (§15.26, for comparison) | 0.52 / 0.87 s | 2.45 / 3.59 s | 1.91 / 2.60 s | met |
@@ -2305,6 +2321,8 @@ Reading:
 
 **The split, CPU against network** (8 runs each, same settings):
 
+*Mark (2026-12-31): the rows with a slowed phone were measured with a model that was wrong in two ways: bursts of stamps that overlapped had the whole phone each, and a stamp's time went by how fast the test PC was at that moment. They can be off either way until they are run again (M4 §15.16, "One phone for all bursts").*
+
 | B | contact at B p50 / p95 |
 |---|---|
 | budget phone on `lte` (above, 15 runs) | 4.35 / 6.19 s |
@@ -2315,6 +2333,8 @@ Reading:
 The old CPU and the weak radio each cost about 1.8 s against the budget phone on LTE, and about 3.0 s together.
 
 **The steps** (`latency_first_contact_timeline` with `HP_NODE_TRACE=1`, medians of 8 runs, seconds from B opening the link):
+
+*Mark (2026-12-31): the rows with a slowed phone were measured with a model that was wrong in two ways: bursts of stamps that overlapped had the whole phone each, and a stamp's time went by how fast the test PC was at that moment. They can be off either way until they are run again (M4 §15.16, "One phone for all bursts").*
 
 | Step | budget, `lte` | old, `lte-weak` |
 |---|---|---|
@@ -2420,6 +2440,8 @@ HLD §5 (link framing): "An M frame carries two bundles". The wire has `Frame::B
 - `pairing_keeps_each_announcement_before_its_bundle`: with an online neighbour, every `GatewayIds` announcement goes before the frame of the bundle it names.
 
 **Results** (the sim, 15 runs per condition, measured DHT, `internet` paths, A a PC on `wifi` and reachable, B the joiner; before and after on the same code, `c16ef3f` plus §15.30; seconds, p50 / p95):
+
+*Mark (2026-12-31): the rows with a slowed phone were measured with a model that was wrong in two ways: bursts of stamps that overlapped had the whole phone each, and a stamp's time went by how fast the test PC was at that moment. They can be off either way until they are run again (M4 §15.16, "One phone for all bursts").*
 
 | Condition | contact at B, before → after | contact at A, before → after | knock (not affected) |
 |---|---|---|---|

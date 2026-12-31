@@ -161,7 +161,52 @@ The base rate is the share of the bundles a mailbox receives that came first-han
 
 ## M10: how fast a restore is
 
-**Not met yet (orch, 8208856305, 30 December).** 1 250 contacts, nobody online, train 4's engine, one run each, stopped after 10 minutes:
+**Met at the slow end of the 2018 phones, in every run since `main` b2cc651d (orch's implementor, 31 December).** 1 250 contacts and the mailbox, the DHT with its measured times and 7.5 % of the lookups finding nothing. That speed (15.9 times slower than the test PC, 10.9 M tries/s) is an estimate from published specifications: **no such phone was measured.** Each run was alone on the machine, with 15 to 17 GB of memory free.
+
+| `2018-slow`, start | Contacts online | Keys of the 32 most active (≤ 2 min ⚑) | Keys of all 1 251 (≤ 10 min ⚑) | With keys after 2 min | Last notice stamped (no target) |
+|---|---|---|---|---|---|
+| 02:07 | none | **53.6 s** | **296.4 s** | 470 | *not valid* |
+| 04:09 | none | **47.2 s** | **305.3 s** | 523 | *not valid* |
+| 04:38 | none | **53.9 s** | **290.9 s** | 526 | *not valid* |
+| 05:56 | none | **77.6 s** | **279.8 s** | 536 | *not valid* |
+| 09:20 | none | **45.9 s** | **315.7 s** | 535 | 791.1 s |
+| 09:43, with the stamps' order (M4 §15.15) | none | **50.1 s** | **264.9 s** | 573 | 775.0 s |
+| 03:44 | the ten whole ones | **50.9 s** | **356.3 s** | 437 | *not valid* |
+| 05:08, 32 messages written at once | five of the ten whole ones | **95.3 s** | **529.1 s** | 303 | *not valid* |
+
+- **The notices take about 13 minutes on such a phone,** so somebody who was off may hear of the new device only after the 10 minutes. Who is online is reached by a handshake. The first runs' times for it are not valid: in the first one overlapping batches had the whole phone each, and in all before 09:20 a stamp took a third too long (`m10_a_stamp_after_a_pause`). The keys need no stamps.
+- **Found after the first lookup of each contact:** all but 35 to 95 of 1 251, and all of the 32 most active each time. The others were looked up again. The last keys came 41 to 79 s after the first round.
+- **1 250 contacts haven't run with the check that a contact's own refresh leaves the same as a look at all of them** (debug assertions). `hp-netsim` with that check on: 91 passed, 0 failed, 27 ignored.
+
+**Writing to each other, on that phone** (03:44; the restored device writes to one contact after another, two contacts write by themselves):
+
+| To or from the contact at place | Written at | Bundles | There after |
+|---|---|---|---|
+| to 1 (two devices) | 27.2 s | 38 | 23.8 s, on its second device 15.2 s |
+| to 8 | 57.5 s | 1 | 5.2 s |
+| to 16 | 87.6 s | 1 | 4.5 s |
+| to 24 | 117.5 s | 1 | 5.4 s |
+| to 31 | 147.9 s | 1 | 6.7 s |
+| from 208, which didn't know the new device yet | 60.9 s | 20 | 13.2 s |
+| from 625, which knew it | 300.4 s | 1 | 1.1 s |
+
+- One bundle took 4 to 7 s during the pull, though its stamp takes half a second. Why is open.
+
+**A first message among the notices** (from 330 s on, to contacts without a session; until all its bundles are made; one run each):
+
+| Bundles, each with a stamp | Before the stamps' order | With it |
+|---|---|---|
+| 20 | 25.4 s | **8.0 s** |
+| 40 (two devices) | 75.9 s | **10.7 s** |
+| 20 | 38.2 s | **10.7 s** |
+| 40 (two devices) | 65.0 s | **21.3 s** |
+| 20 | 33.6 s | **9.0 s** |
+
+**The limit under load:** 32 first messages at once took 1 392 stamps, and the last had left after 22.7 min (before the stamps' order, with stamps a third too long). No case from life. Of the contacts whose keys were there at the first look, 15 had their setup made twice, 41 stamps for a device instead of 22, and came last. That fault is open.
+
+**Not looked into:** in one of the three first runs with nobody online a contact that came back had its message at the restored device only after 62.4 s, the others after 5 to 37 s.
+
+**Before that it was not met (orch, 8208856305, 30 December).** 1 250 contacts, nobody online, train 4's engine, one run each, stopped after 10 minutes:
 
 | | Backup there | Keys of the first 32 (≤ 2 min ⚑) | Without keys at the end (all by 10 min ⚑) |
 |---|---|---|---|
@@ -169,11 +214,13 @@ The base rate is the share of the bundles a mailbox receives that came first-han
 | 5 times slower, a DHT that answers at once | 6.5 s | 17 s | 127 |
 | Slow end of 2018, estimated from specifications, a DHT that answers at once | 11.7 s | 6 missing | 717 |
 
-*The causes, measured by orch's implementor:* the lookups ran one after another; a contact that isn't found is never asked for again; and all contacts are read anew for each one that comes, 57 to 85 % of the engine's work. The first is cured on `orch/train-5` (ff2303fa): in a test with one contact a restore finds its backup in 1.5 s, in place of 211 s, with the DHT's measured times (8212017380). M10 itself hasn't been run again. The other cures and this section's final numbers follow, by orch's implementor.
+An earlier run at the slow end of 2018 went on for 40 minutes, and 729 of 1 251 were still without keys. That program had code for taking times inside.
 
-**With the DHT that answers at once,** on the PC with nobody online, one run for each engine. The phones' rates and the runs with half and all online are still to come, and three runs of each.
+*The causes, measured by orch's implementor:* the lookups ran one after another; a contact that wasn't found was never asked for again; all contacts were read anew for each one that came, 57 to 85 % of the engine's work; and a slow phone took answers that lay in its own queue for answers that never came. All four are cured on `main` since b2cc651d. Several changes came between these runs and the one above, so it doesn't say how much each of them brought.
 
-| Run of 2026-12-29 | Engine | Backup there | Keys of the first 32 (≤ 2 min ⚑) | Keys of all 1 251 (≤ 10 min ⚑) | Last of 1 250 notices stamped (no target) |
+**With a DHT that answers at once,** on the PC with nobody online, one run for each engine. No real DHT does that, so these rows don't count for the target.
+
+| Run of 2026-12-29 | Engine | Backup there | Keys of the first 32 | Keys of all 1 251 | Last of 1 250 notices stamped |
 |---|---|---|---|---|---|
 | `pc`, none online, 22:52 to 23:00 | **train 4, 0f2e5d8d** | 2.4 s | **8.0 s** | **62.8 s** | 104.9 s |
 | `pc`, none online, 22:26 to 22:35 | `main`, 2b91d65c | 2.2 s | 8.2 s | 61.2 s | 103.6 s |
@@ -196,7 +243,7 @@ The base rate is the share of the bundles a mailbox receives that came first-han
 - **Writing to all at once** and the first message to one contact without a link have no pass mark. Such a message costs 22 stamps for each of the contact's devices: 19 fragments of the setup, the text, and 2 for the new key set.
 - **"None online" is clock 2's worst case:** every contact needs a notice. With half or all online, a handshake would reach half or all of them. The data contacts answer none, so more notices are stamped in those runs than in reality.
 - **Up to 5 s of every restore** pass before the first beacon is read (`LOOK_MS`).
-- **The simulated network** has no loss, and its DHT answers at once.
+- **The simulated network** has no loss. Its DHT answers at once, or with the times measured on the real one (`HP_NETSIM_DHT=real`); each table says which.
 - **A device restored from its words has no past anchors** (`past_anchor`, train 4). Runs on code from before that table are marked.
 
 **The rates: what is measured, what is modelled**
