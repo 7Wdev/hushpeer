@@ -189,6 +189,7 @@ fn command(v: &Value) -> Result<Command, String> {
         "CreateAccount" => Command::CreateAccount { display_name: s(v, "display_name")?.to_string() },
         "CreateInvite" => Command::CreateInvite { reusable: v.get("reusable").and_then(Value::as_bool).unwrap_or(false) },
         "RevokeInvite" => Command::RevokeInvite { id: v.get("id").and_then(Value::as_i64).ok_or("missing id")? },
+        "ShowInvite" => Command::ShowInvite { id: v.get("id").and_then(Value::as_i64).ok_or("missing id")?, on: b(v, "on")? },
         "OpenInvite" => Command::OpenInvite { link: s(v, "link")?.to_string() },
         "AnswerRequest" => Command::AnswerRequest { id: RequestId::parse(s(v, "id")?).ok_or("bad id")?, accept: b(v, "accept")? },
         "SendText" => Command::SendText {

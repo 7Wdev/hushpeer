@@ -602,7 +602,7 @@ pub struct Platform { vault, auth, power, multicast, lan_interfaces, net, clock,
 The commands are:
 - `CreateAccount { display_name }`, `RestoreFromPhrase { words, display_name }`, `ShowPhrase { auth }` (as built since 2026-12-30: `auth` is the user authentication for this command alone, M5a §3.5; a wrong one gives `Error { NotAllowed }`);
 - `SetProfile { display_name }`;
-- `CreateInvite { kind: Single | Reusable }`, `RevokeInvite { id }`, `OpenInvite { link }`, `AnswerRequest { id, accept }`;
+- `CreateInvite { kind: Single | Reusable }`, `RevokeInvite { id }`, `ShowInvite { id, on }` (M6 §7.4), `OpenInvite { link }`, `AnswerRequest { id, accept }`;
 - `Block { conv }`, `Unblock { conv }`;
 - `SendText { conv, text, reply_to: Option<MessageId>, preview: Option<Preview> }`;
 - `React { conv, target, emoji, add }`, `Edit { conv, target, text }`, `Delete { conv, target }`, `Forward { from_conv, message, to_conv }`;
@@ -863,6 +863,7 @@ Clarifications made while building. None changes a byte layout.
    - A deleted or expired message's body becomes a Delete content object that names the message itself.
 3. **Invite flow (V8).**
    - The invite bundle travels as fragments (type `0x15`, M1b §6.4; object `0x03` before the cover) on the LAN bundle tag. That tag is `derive_key(hushpeer/v1/invite/lan-bundle, seed)[0..8]`, separate from the invite tag, so the inviter's own router does not keep the bundle as "mine".
+   - **A link for many people answers nearby only while the app shows it** (M6 §7.4, since 2026-12-31). At any other time its invite tag isn't in the filter on a LAN link, and the inviter's own pieces of the bundle aren't listed there and don't go over it. `ShowInvite { id, on }` says what's on the screen; 10 minutes after `on: false`, or after the link was made, it's over. A link for one person answers as before.
    - The inviter keeps listening on the invite tags of used single-use invites. Its requester addresses it by that tag until the contact is final.
    - An expired reusable link is listened on, by its `invite_tag` column, while a stored request or a join through it is under way, for at most `INVITE_LIFETIME` after its expiry (M1a §6.8, "Expiry"; reviewer, upkeep B3). `open_invites` returns it with no LAN bundle tag.
    - Until each side has the other's address key set, the requester addresses the inviter by the invite tag, and the inviter addresses the requester by its reply tag (`contact_route`).

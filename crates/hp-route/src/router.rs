@@ -205,6 +205,20 @@ pub enum Input {
     /// publicly reachable inviter's reusable invite tags, shown only to its own anchors). They
     /// must also be listen tags (extra tags) for bundles on them to be taken.
     SetPrivateTags { tags: Vec<[u8; 8]>, links: Vec<LinkId> },
+    /// M6 §7.4: `link` goes to somebody nearby (LAN or radio). Before its `LinkUp`, whose first frames
+    /// hold the filter already; until its `LinkDown`.
+    NearLink(LinkId),
+    /// M6 §7.4: listen tags that others know than contacts and own devices. The filter that goes over a
+    /// near link is without the `hidden` ones, so nobody who knows one sees by it that this device is
+    /// near. What comes under them all the same is taken as ever. Of `quiet` tags (an open link's)
+    /// this device's own bundles aren't listed on a near link and don't go over it, either: whoever asked for them
+    /// by the tag would have them from the link's owner. Replaces both sets.
+    SetNearTags { hidden: Vec<[u8; 8]>, quiet: Vec<[u8; 8]> },
+    /// M6 §7.4 rule 2: near links with the tags of the contact device each is proven to be to, by the
+    /// key set that this device has of it. That may be a replaced one, whose tags are in no filter for a
+    /// neighbour (`SetNearTags` over there). On that link they count as if they stood in its filter, and
+    /// nowhere else: not in `R1`, nor in the heard sketch. Replaces the set.
+    SetNearKnown(BTreeMap<LinkId, Vec<[u8; 8]>>),
     /// M4 §6.1, sender: the links to this device's anchors, which take its bundles to the recipients'
     /// anchors. Such a link gets an own bundle whose recipient is on no link also when its copies are
     /// spent (case T): the anchor may be a new one. Replaces the set.
@@ -528,6 +542,17 @@ pub struct Router {
     /// M4 §6.1: see `Input::SetCouriers`.
     couriers: Vec<LinkId>,
     interest_private: BitFilter,
+    /// M6 §7.4: see `Input::NearLink` and `Input::SetNearTags`; `interest_near` is the filter without
+    /// the hidden tags.
+    near: BTreeSet<LinkId>,
+    near_hidden: Vec<[u8; 8]>,
+    near_quiet: BTreeSet<[u8; 8]>,
+    interest_near: BitFilter,
+    /// Own bundles on a quiet tag that a neighbour offered here: this device has them as any carrier
+    /// would then, and lists and gives them as one.
+    near_had: BTreeSet<[u8; 16]>,
+    /// M6 §7.4: see `Input::SetNearKnown`.
+    near_known: BTreeMap<LinkId, Vec<[u8; 8]>>,
     /// M4 §6.2: own bundles on a private tag that arrived over a non-private link. They are
     /// treated as foreign relay copies (carried like any carrier would) and reach this device's
     /// session only when handed over a private link, so the sender cannot tie the delivery (the
@@ -731,6 +756,12 @@ impl Router {
             private_links: Vec::new(),
             couriers: Vec::new(),
             interest_private: BitFilter::new(15),
+            near: BTreeSet::new(),
+            near_hidden: Vec::new(),
+            near_quiet: BTreeSet::new(),
+            interest_near: BitFilter::new(15),
+            near_had: BTreeSet::new(),
+            near_known: BTreeMap::new(),
             cloaked: BTreeSet::new(),
             shared: BTreeSet::new(),
             arrived: Vec::new(),
@@ -856,6 +887,20 @@ impl Router {
     }
     pub fn interest(&self) -> &BitFilter {
         &self.interest
+    }
+    /// The filter that goes over `link`.
+    pub fn interest_on(&self, link: LinkId) -> &BitFilter {
+        if self.private_links.contains(&link) {
+            &self.interest_private
+        } else if self.near.contains(&link) {
+            &self.interest_near
+        } else {
+            &self.interest
+        }
+    }
+    /// M6 §7.4: an own bundle on a quiet tag, which a neighbour on `link` isn't to have from here.
+    fn quiet_on(&self, link: LinkId, id: &[u8; 16], h: &Held) -> bool {
+        h.from == From::Own && self.near_quiet.contains(&h.bundle.tags()[0]) && self.near.contains(&link) && !self.near_had.contains(id)
     }
     pub fn sketch(&self) -> &HeardSketch {
         &self.sketch
@@ -1236,7 +1281,12 @@ impl Router {
     pub fn tags_on_link(&self, link: LinkId, tags: &[[u8; 8]]) -> Vec<[u8; 8]> {
         let Some((p, f)) = self.links.get(&link).and_then(|k| k.peer.interest.as_ref()) else { return Vec::new() };
         let s = salt_key(*p);
-        tags.iter().copied().filter(|t| f.contains(&positions_with(&s, t))).collect()
+        tags.iter().copied().filter(|t| self.known_on(link, t) || f.contains(&positions_with(&s, t))).collect()
+    }
+
+    /// M6 §7.4 rule 2: `t` is a tag of the contact device that near link `link` is proven to be to.
+    fn known_on(&self, link: LinkId, t: &[u8; 8]) -> bool {
+        self.near.contains(&link) && self.near_known.get(&link).is_some_and(|k| k.contains(t))
     }
 
     /// Queued transfers on a link: (contact-step-4 D queue, own plan, others' plan). Diagnostics.
@@ -1533,6 +1583,17 @@ impl Router {
                 fp.set(p);
             }
         }
+        self.interest_near = if self.near_hidden.is_empty() {
+            f.clone()
+        } else {
+            let mut near = BitFilter::new(15);
+            for t in tags.iter().filter(|t| !self.near_hidden.contains(t)) {
+                for p in positions_with(&salt, t) {
+                    near.set(p);
+                }
+            }
+            near
+        };
         self.interest = f;
         self.interest_private = fp;
         self.period = period;
@@ -1891,6 +1952,39 @@ impl Router {
                     self.tick(now_ms, &mut out);
                 }
             }
+            Input::NearLink(link) => drop(self.near.insert(link)),
+            Input::SetNearTags { hidden, quiet } => {
+                let quiet: BTreeSet<[u8; 8]> = quiet.into_iter().collect();
+                if hidden != self.near_hidden || quiet != self.near_quiet {
+                    let loud: BTreeSet<[u8; 8]> = self.near_quiet.difference(&quiet).copied().collect();
+                    self.near_hidden = hidden;
+                    self.near_quiet = quiet;
+                    self.near_had.retain(|id| self.stores.held.contains_key(id));
+                    // only what goes over near links has changed (before the first tick there is no
+                    // filter yet, and that one makes it)
+                    if self.period != u64::MAX {
+                        self.rebuild_interest(self.period);
+                        let near: Vec<LinkId> = self.near.iter().copied().filter(|l| self.links.contains_key(l)).collect();
+                        // and the pieces that a neighbour waits for go at once
+                        let pieces: Vec<[u8; 16]> = self.stores.held.iter().filter(|(_, h)| h.from == From::Own && loud.contains(&h.bundle.tags()[0])).map(|(id, _)| *id).collect();
+                        for l in near {
+                            self.queue_interest(l);
+                            if !pieces.is_empty() {
+                                self.requeue(l, pieces.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Input::SetNearKnown(known) => {
+                for (l, tags) in &known {
+                    // decided again there: what waited for one of these tags goes
+                    if self.near_known.get(l) != Some(tags) && self.links.get(l).is_some_and(|k| k.peer.summary.is_some()) {
+                        self.plan_needed.insert(*l);
+                    }
+                }
+                self.near_known = known;
+            }
             Input::SetCouriers(links) => {
                 if links != self.couriers {
                     // decided again there: what waited for an anchor goes to it
@@ -1963,6 +2057,8 @@ impl Router {
                 self.bound.remove(&link);
                 self.bucketed.remove(&link);
                 self.link_dev.remove(&link);
+                self.near.remove(&link);
+                self.near_known.remove(&link);
                 self.parked.retain(|(l, _, _)| *l != link);
                 // M4 deferred delete: the contact ended before a newer summary confirmed them
                 let back = self.take_handed(|h| h.link == link);
@@ -2462,7 +2558,7 @@ impl Router {
     }
 
     fn queue_interest(&mut self, link: LinkId) {
-        let set = if self.private_links.contains(&link) { self.interest_private.to_set() } else { self.interest.to_set() };
+        let set = self.interest_on(link).to_set();
         let period = self.period;
         if let Some(k) = self.links.get_mut(&link) {
             k.interest_period = period;
@@ -2495,7 +2591,7 @@ impl Router {
         // M5a: a bundle without a copy is listed with the ones given away (`released`), after
         // those this node still carries: it takes no place from them
         let given = |id: &[u8; 16], h: &Held| h.copies == 0 && self.released.contains_key(id);
-        let mut ids: Vec<(u64, [u8; 16])> = self.stores.held.iter().filter(|(id, h)| h.bundle.kind() != BundleKind::Symbol && !hidden(id) && !given(id, h)).map(|(id, h)| (h.arrival_seq, *id)).collect();
+        let mut ids: Vec<(u64, [u8; 16])> = self.stores.held.iter().filter(|(id, h)| h.bundle.kind() != BundleKind::Symbol && !hidden(id) && !given(id, h) && !self.quiet_on(link, id, h)).map(|(id, h)| (h.arrival_seq, *id)).collect();
         ids.sort_by(|a, b| b.cmp(a));
         ids.truncate(self.p.summary_max);
         if self.p.summary_released {
@@ -2503,7 +2599,7 @@ impl Router {
             let held = &self.stores.held;
             self.released.retain(|id, t| *t >= cut || held.get(id).is_some_and(|h| h.copies == 0));
             let cloaked = &self.cloaked;
-            let mut rel: Vec<(u64, [u8; 16])> = self.released.iter().filter(|(id, _)| !(hide && cloaked.contains(*id))).map(|(id, t)| (*t, *id)).collect();
+            let mut rel: Vec<(u64, [u8; 16])> = self.released.iter().filter(|(id, _)| !(hide && cloaked.contains(*id)) && !held.get(*id).is_some_and(|h| self.quiet_on(link, id, h))).map(|(id, t)| (*t, *id)).collect();
             // bundles delivered to this node's session and not yet answered count as held
             rel.extend(self.pending_session.keys().map(|id| (u64::MAX, *id)));
             rel.sort_by(|a, b| b.cmp(a));
@@ -3439,6 +3535,10 @@ impl Router {
             self.release_cloaked(&id, None, out);
             return;
         }
+        // M6 §7.4: from now on it is here as at any carrier
+        if link.is_some_and(|l| self.stores.held.get(&id).is_some_and(|h| self.quiet_on(l, &id, h))) {
+            self.near_had.insert(id);
+        }
         if self.holds(&id) || self.released.contains_key(&id) {
             return refuse(out, "duplicate");
         }
@@ -3569,7 +3669,7 @@ impl Router {
     fn peer_has(&mut self, link: LinkId, tags: &[[u8; 8]]) -> bool {
         let Some((period, f)) = self.links.get(&link).and_then(|k| k.peer.interest.as_ref()).map(|(p, f)| (*p, f.clone())) else { return false };
         let salt = self.salt(period);
-        tags.iter().any(|t| f.contains(&positions_with(&salt, t)))
+        tags.iter().any(|t| self.known_on(link, t) || f.contains(&positions_with(&salt, t)))
     }
 
     /// The case that applies to `id` on `link` now (spec §7.2), without effects. `d_only`: the
@@ -3632,7 +3732,7 @@ impl Router {
         let peer_i = |ts: &[[u8; 8]]| -> bool {
             let Some(f) = pi else { return false };
             let salt = salt_key(period);
-            ts.iter().any(|t| f.contains(&positions_with(&salt, t)))
+            ts.iter().any(|t| self.known_on(link, t) || f.contains(&positions_with(&salt, t)))
         };
         let for_peer = mine.is_none() && peer_i(&tags) && !from_here;
         // M5a §5.3 rule 1 (Q5): an own bundle the peer takes only in a mailbox-tag slot (slots
@@ -3687,6 +3787,10 @@ impl Router {
         // on private links (its anchors) only, by any case, so a requester linked to the inviter
         // never gets the invite's bundle from it (acceptance item 4)
         if h.from == From::Own && self.private.contains(&h.bundle.tags()[0]) && !self.private_links.contains(&link) {
+            return Err(false);
+        }
+        // M6 §7.4: an open link's own bundles go to a neighbour only while the app shows the link
+        if self.quiet_on(link, id, h) {
             return Err(false);
         }
         // M5a: to each client of its tags, once
@@ -3752,13 +3856,12 @@ impl Router {
             let any_local = self.links.iter().any(|(l, kk)| {
                 let di = kk.peer.interest.as_ref().is_some_and(|(p, f)| {
                     let s = salt_key(*p);
-                    tags.iter().any(|t| f.contains(&positions_with(&s, t)))
+                    tags.iter().any(|t| self.known_on(*l, t) || f.contains(&positions_with(&s, t)))
                 });
                 let li = kk.peer.reach.as_ref().is_some_and(|r| {
                     let s = salt_key(self.period);
                     r.fill_pct() <= self.p.reach_saturation_pct && tags.iter().any(|t| r.contains(&positions_with(&s, t)))
                 });
-                let _ = l;
                 di || li
             });
             let metered = k.peer.hello.as_ref().is_some_and(|hh| hh.metered);

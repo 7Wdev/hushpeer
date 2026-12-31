@@ -2621,3 +2621,149 @@ fn what_an_anchor_takes_there_stays_until_the_ack() {
     z.step(Input::SetServedTags(served(&[t])), now, &mut rng);
     assert_eq!(contact(&mut [&mut r, &mut z], 5, now, &mut rng, &|_, _| None).transfers, vec![]);
 }
+
+// ------------------------------------------------------------------------------------------------
+// M6 §7.4: tags that strangers know, on links to somebody nearby
+
+/// A bundle under `t` that `r` makes itself, and its id.
+fn own_under(r: &mut Router, t: [u8; 8], i: u8, now: u64, rng: &mut TestRng) -> [u8; 16] {
+    let x = bundle([t, rand_tag(rng), rand_tag(rng), rand_tag(rng), rand_tag(rng)], i, 8, 2, now);
+    let id = *x.bundle_id();
+    r.step(Input::Own { bundle: x, ack_secret: None }, now, rng);
+    id
+}
+
+/// The case by which node 0 gives `id` to node 1.
+fn case_of(s: &Seen, id: [u8; 16]) -> Option<Case> {
+    s.transfers.iter().find(|tr| tr.0 == 0 && tr.1 == id).map(|tr| tr.2)
+}
+
+#[test]
+fn a_neighbour_cannot_tell_a_hidden_tag_by_the_filter_and_others_see_it() {
+    let mut rng = TestRng::seeded(61);
+    let (t, plain) = (rand_tag(&mut rng), rand_tag(&mut rng));
+    // on link 1 somebody nearby, on link 2 somebody on the internet; both know the tag
+    for (link, sees) in [(1, false), (2, true)] {
+        let mut a = node(1, vec![]);
+        a.step(Input::SetNearTags { hidden: vec![t], quiet: vec![] }, T0, &mut rng);
+        a.step(Input::SetExtraTags(vec![t, plain]), T0, &mut rng);
+        a.step(Input::NearLink(1), T0, &mut rng);
+        let mut x = node(9, vec![]);
+        let (id, other) = (own_under(&mut x, t, 1, T0, &mut rng), own_under(&mut x, plain, 2, T0, &mut rng));
+        let s = contact(&mut [&mut x, &mut a], link, T0, &mut rng, &|_, _| None);
+        assert_eq!(case_of(&s, id) == Some(Case::D), sees, "link {link}: {:?}", s.transfers);
+        assert_eq!(case_of(&s, other), Some(Case::D), "link {link}: a tag that isn't hidden");
+        // what comes by a carrier's case is taken as ever
+        if s.transfers.iter().any(|tr| tr.1 == id) {
+            assert!(s.to_session.iter().any(|ts| ts.0 == 1 && ts.1 == id), "link {link}: {:?}", s.to_session);
+        }
+    }
+}
+
+#[test]
+fn a_tag_shown_again_reaches_a_neighbour_who_is_there_already() {
+    let mut rng = TestRng::seeded(62);
+    let t = rand_tag(&mut rng);
+    let mut a = node(1, vec![]);
+    a.step(Input::SetNearTags { hidden: vec![t], quiet: vec![t] }, T0, &mut rng);
+    a.step(Input::SetExtraTags(vec![t]), T0, &mut rng);
+    for l in [1, 2] {
+        if l == 1 {
+            a.step(Input::NearLink(l), T0, &mut rng);
+        }
+        a.step(Input::LinkUp { link: l, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false }, T0, &mut rng);
+    }
+    let at = |a: &Router, l| a.interest_on(l).contains(&hp_route::router::tag_positions(&t, T0));
+    let frames = |r: &mut Router, l, rng: &mut TestRng| r.step(Input::Pull { link: l, max_frames: 100 }, T0, rng).iter().filter(|o| matches!(o, Output::Frame { .. })).count();
+    assert!(!at(&a, 1) && at(&a, 2));
+    assert!(frames(&mut a, 1, &mut rng) > 0 && frames(&mut a, 2, &mut rng) > 0);
+    a.step(Input::SetNearTags { hidden: vec![], quiet: vec![] }, T0, &mut rng);
+    assert!(at(&a, 1) && at(&a, 2));
+    assert!(frames(&mut a, 1, &mut rng) > 0, "the neighbour gets the new filter at once");
+    assert_eq!(frames(&mut a, 2, &mut rng), 0, "the others see nothing of it");
+    a.step(Input::SetNearTags { hidden: vec![], quiet: vec![] }, T0, &mut rng);
+    assert_eq!(frames(&mut a, 1, &mut rng), 0, "nothing has changed");
+    // the number of a link that is down may be anybody's next time
+    a.step(Input::SetNearTags { hidden: vec![t], quiet: vec![] }, T0, &mut rng);
+    a.step(Input::LinkDown { link: 1 }, T0, &mut rng);
+    a.step(Input::LinkUp { link: 1, frame: FrameSize::M, link_secret: [8; 32], uplink: false, metered: false }, T0, &mut rng);
+    assert!(at(&a, 1));
+}
+
+/// Rule 2 of M6 §7.4: a writer who has the replaced key set of the one at the other end of a link knows
+/// that device's tags itself. What it writes under them goes there by case D, on that link only.
+#[test]
+fn what_a_contact_writes_under_a_hidden_tag_goes_to_it_on_the_link_that_ends_there() {
+    let mut rng = TestRng::seeded(64);
+    let (t, other) = (rand_tag(&mut rng), rand_tag(&mut rng));
+    let hides = |rng: &mut TestRng| {
+        let mut a = node(1, vec![]);
+        a.step(Input::NearLink(1), T0, rng);
+        a.step(Input::SetNearTags { hidden: vec![t, other], quiet: vec![] }, T0, rng);
+        a.step(Input::SetExtraTags(vec![t, other]), T0, rng);
+        a
+    };
+    // (the link is near for the writer too, the link that is known to end there, case D)
+    for (near, known, d) in [(true, Some(1), true), (true, Some(2), false), (true, None, false), (false, Some(1), false)] {
+        let (mut a, mut x) = (hides(&mut rng), node(9, vec![]));
+        let (id, no) = (own_under(&mut x, t, 1, T0, &mut rng), own_under(&mut x, other, 2, T0, &mut rng));
+        if near {
+            x.step(Input::NearLink(1), T0, &mut rng);
+        }
+        x.step(Input::SetNearKnown(known.map(|l| (l, vec![t])).into_iter().collect()), T0, &mut rng);
+        let s = contact(&mut [&mut x, &mut a], 1, T0, &mut rng, &|_, _| None);
+        assert_eq!(case_of(&s, id) == Some(Case::D), d, "near {near}, known {known:?}: {:?}", s.transfers);
+        assert!(!d || s.to_session.iter().any(|ts| ts.0 == 1 && ts.1 == id), "and is taken: {:?}", s.to_session);
+        assert_ne!(case_of(&s, no), Some(Case::D), "a tag that it doesn't know as that device's");
+    }
+    // the number of a link that is down may be anybody's next time
+    let (mut a, mut x) = (hides(&mut rng), node(9, vec![]));
+    let id = own_under(&mut x, t, 1, T0, &mut rng);
+    x.step(Input::SetNearKnown([(1, vec![t])].into_iter().collect()), T0, &mut rng);
+    x.step(Input::LinkDown { link: 1 }, T0, &mut rng);
+    x.step(Input::NearLink(1), T0, &mut rng);
+    let s = contact(&mut [&mut x, &mut a], 1, T0, &mut rng, &|_, _| None);
+    assert_ne!(case_of(&s, id), Some(Case::D));
+}
+
+/// Whoever has a link knows the tag of its bundle's pieces. A neighbour who asks for them gets none from the
+/// link's owner while it isn't shown, and doesn't see them listed; a carrier who has them gives them.
+#[test]
+fn a_links_own_pieces_go_to_no_neighbour_while_it_is_not_shown() {
+    let mut rng = TestRng::seeded(63);
+    let lan = rand_tag(&mut rng);
+    let owner = |quiet: bool, rng: &mut TestRng| {
+        let mut a = node(1, vec![]);
+        a.step(Input::SetNearTags { hidden: vec![], quiet: if quiet { vec![lan] } else { vec![] } }, T0, rng);
+        a.step(Input::NearLink(1), T0, rng);
+        let id = own_under(&mut a, lan, 3, T0, rng);
+        (a, id)
+    };
+    let asks = |rng: &mut TestRng| {
+        let mut x = node(9, vec![]);
+        x.step(Input::SetExtraTags(vec![lan]), T0, rng);
+        x
+    };
+    for (quiet, link, gives) in [(true, 1, false), (true, 2, true), (false, 1, true)] {
+        let (mut a, id) = owner(quiet, &mut rng);
+        let mut x = asks(&mut rng);
+        let s = contact(&mut [&mut a, &mut x], link, T0, &mut rng, &|_, _| None);
+        assert_eq!(case_of(&s, id).is_some(), gives, "quiet {quiet}, link {link}: {:?}", s.transfers);
+    }
+    // once a neighbour has offered one here, this device has it as any carrier
+    let (mut a, id) = owner(true, &mut rng);
+    let again = {
+        let (mut b, x) = (node(5, vec![]), bundle([lan, [1; 8], [2; 8], [3; 8], [4; 8]], 4, 8, 2, T0));
+        let id = *x.bundle_id();
+        a.step(Input::Own { bundle: x.clone(), ack_secret: None }, T0, &mut rng);
+        b.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+        a.step(Input::SetExtraTags(vec![lan]), T0, &mut rng);
+        let s = contact(&mut [&mut b, &mut a], 1, T0, &mut rng, &|_, _| None);
+        assert!(s.transfers.iter().any(|tr| tr.0 == 0 && tr.1 == id), "the pieces aren't listed, so it is offered: {:?}", s.transfers);
+        a.step(Input::SetExtraTags(vec![]), T0, &mut rng);
+        id
+    };
+    a.step(Input::NearLink(3), T0 + 10_000, &mut rng);
+    let s = contact(&mut [&mut a, &mut asks(&mut rng)], 3, T0 + 10_000, &mut rng, &|_, _| None);
+    assert!(case_of(&s, again).is_some() && case_of(&s, id).is_none(), "{:?}", s.transfers);
+}

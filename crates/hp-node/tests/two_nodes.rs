@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use hp_crypto::test_rng::TestRng;
 use hp_node::api::{Command, ConvId, Event};
-use hp_node::power::{SimulatedPower, SystemClock};
+use hp_node::power::{Clock, SimulatedPower, SystemClock};
 use hp_node::{start, CommandSender, Config, EventReceiver, Platform, SimCpu};
 use hp_platform::{DefaultLanInterfaces, InMemoryVault, NoAuth};
 
@@ -36,6 +36,10 @@ pub fn node_net(name: &str, port: u16, peer: Option<u16>, seed: u64, net: Arc<dy
 }
 
 pub fn node_full(name: &str, port: u16, peers: &[u16], seed: u64, net: Arc<dyn hp_node::preview::Net>, power: SimulatedPower) -> Node {
+    node_at(name, port, peers, seed, net, power, Arc::new(SystemClock))
+}
+
+pub fn node_at(name: &str, port: u16, peers: &[u16], seed: u64, net: Arc<dyn hp_node::preview::Net>, power: SimulatedPower, clock: Arc<dyn Clock>) -> Node {
     let dir = std::env::temp_dir().join(format!("hp-node-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -55,7 +59,7 @@ pub fn node_full(name: &str, port: u16, peers: &[u16], seed: u64, net: Arc<dyn h
         auth: Box::new(NoAuth),
         power: Arc::new(power),
         lan_interfaces: Box::new(DefaultLanInterfaces),
-        clock: Arc::new(SystemClock),
+        clock,
         rng: Box::new(hp_link::rng::OsRng),
         net,
         internet: Arc::new(hp_node::ProductionNet),
@@ -575,4 +579,44 @@ fn z1_an_affected_account_opens_and_counts_the_row() {
     let n = r.wait(10, "stats", |e| if let Event::Stats { unreadable_rows, .. } = e { Some(*unreadable_rows) } else { None });
     assert_eq!(n, 1);
     assert!(!r.log.iter().any(|e| matches!(e, Event::Error { .. })), "{:?}", r.log);
+}
+
+/// M6 §7.4, on a LAN without internet. B has A's link for many people, made more than 10 minutes ago
+/// and not on A's screen: it gets nothing of the bundle from A, and sees nobody. Once A's app shows the
+/// link B's request comes, and they are contacts.
+#[test]
+fn a_neighbour_with_a_link_gets_an_answer_only_while_the_app_shows_it() {
+    struct Ahead(std::sync::atomic::AtomicU64);
+    impl Clock for Ahead {
+        fn now_ms(&self) -> u64 {
+            SystemClock.now_ms() + self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+    let _beside = ALONE.read().unwrap_or_else(|e| e.into_inner());
+    let clock = Arc::new(Ahead(Default::default()));
+    let at = |name: &str, port, peers: &[u16], seed| node_at(name, port, peers, seed, Arc::new(hp_node::preview::OsNet), SimulatedPower::full(), clock.clone());
+    let mut a = at("wa", 47171, &[], 61);
+    ready(&mut a, "A");
+    a.tx.send(Command::CreateInvite { reusable: true });
+    let (id, link) = a.wait(30, "invite", |e| if let Event::InviteCreated { id, link } = e { Some((*id, link.clone())) } else { None });
+    // its pieces are stamped and in the router before the clock goes on
+    std::thread::sleep(Duration::from_secs(5));
+    clock.0.store(11 * 60_000, std::sync::atomic::Ordering::Relaxed);
+    std::thread::sleep(Duration::from_secs(1));
+    let mut b = at("wb", 47172, &[47171], 62);
+    ready(&mut b, "B");
+    b.tx.send(Command::OpenInvite { link });
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(20) {
+        if let Some(e) = a.rx.recv_timeout(Duration::from_millis(200)) {
+            assert!(!matches!(e, Event::ContactRequest { .. }), "A answered by a link that isn't shown");
+            a.log.push(e);
+        }
+    }
+    a.tx.send(Command::ShowInvite { id, on: true });
+    let t = Instant::now();
+    let rq = a.wait(60, "B's request", |e| if let Event::ContactRequest { id, .. } = e { Some(*id) } else { None });
+    eprintln!("B's request {:?} after the link was shown", t.elapsed());
+    a.tx.send(Command::AnswerRequest { id: rq, accept: true });
+    b.wait(120, "contact", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
 }
