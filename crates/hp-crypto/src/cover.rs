@@ -26,6 +26,11 @@ pub enum CoverKind {
     Reply = 4,
     /// The LAN tag of an invite bundle. Secret: the invite's seed.
     Lan = 5,
+    /// A member's device tag in a group (M5b layouts §1). Secret: the member's `inbox_key`; `ctx` = the
+    /// `device_id`; the tag's epoch.
+    Group = 6,
+    /// A tag of a group's door. Secret: `door_sub(s)`; `ctx` zero; the tag's epoch.
+    Door = 7,
 }
 
 /// The two keys of one tag's cover.
@@ -55,6 +60,16 @@ impl CoverKey {
     /// An account tag's.
     pub fn account(tag_key: &SecretBytes<32>, epoch: u64) -> Self {
         Self::derive(CoverKind::Account, tag_key, &[0; 16], epoch)
+    }
+
+    /// That of a member's device tag in a group.
+    pub fn group(inbox_key: &SecretBytes<32>, device_id: &[u8; 16], epoch: u64) -> Self {
+        Self::derive(CoverKind::Group, inbox_key, device_id, epoch)
+    }
+
+    /// That of a door's tag.
+    pub fn door(door_sub: &SecretBytes<32>, epoch: u64) -> Self {
+        Self::derive(CoverKind::Door, door_sub, &[0; 16], epoch)
     }
 
     /// The one of a tag without a day: an invite's, a reply tag's or a LAN tag's.

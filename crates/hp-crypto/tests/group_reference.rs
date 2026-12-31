@@ -1,7 +1,9 @@
 //! The layouts of groups against the Python reference, which was made from the text alone (M5b
 //! layouts §1 to §6): each row of its file is built here with our types from the row's own inputs, and
-//! must come out as the same bytes; every one is read back and written again, too. The three operations
-//! of group links aren't in the file.
+//! must come out as the same bytes; every one is read back and written again, too.
+//!
+//! `group_links.txt` has the operations of group links and `came_by`. Its inputs are the reference's; *the
+//! results are ours*, for whoever compares them with the reference's, which are held back.
 //!
 //! The file is the reference's, as it is. A row that differs is a question to whoever wrote the text.
 
@@ -11,7 +13,7 @@ use std::collections::BTreeMap;
 use hp_crypto::aead::RandomNonceAead;
 use hp_crypto::group::*;
 use hp_crypto::kdf::{derive_key, hash, keyed_hash};
-use hp_crypto::labels::{ENVELOPE_COVER, IDENTITY_MANIFEST_OBJECT, SIG_GROUP_JOIN, SIG_GROUP_OP};
+use hp_crypto::labels::{IDENTITY_MANIFEST_OBJECT, SIG_GROUP_JOIN, SIG_GROUP_OP};
 use hp_crypto::sig::Ed25519SigningKey;
 use hp_crypto::{CoverKey, HybridSigningKey, SecretBytes};
 use hp_wire::backup::BackupPiece;
@@ -29,8 +31,9 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 /// The inputs that are decimal numbers.
-const NUMBERS: [&str; 2] = ["EPOCH", "AT_MS"];
+const NUMBERS: [&str; 4] = ["EPOCH", "AT_MS", "R30_GIVEN", "R30_PUBLIC"];
 const FILE: &str = include_str!("vectors/hushpeer/group_reference.txt");
+const LINKS: &str = include_str!("vectors/hushpeer/group_links.txt");
 
 /// Gives the bytes that the file names: a nonce, or the zeros that ML-DSA gets there.
 struct Given([u8; 32]);
@@ -86,9 +89,9 @@ struct Reference {
 }
 
 impl Reference {
-    fn read() -> Self {
+    fn read(file: &'static str) -> Self {
         let mut f = Self { inputs: BTreeMap::new(), numbers: BTreeMap::new(), given: BTreeMap::new(), results: BTreeMap::new(), ours: RefCell::default(), differs: RefCell::default(), met: Cell::new(0) };
-        for l in FILE.lines().filter(|l| !l.starts_with('#')) {
+        for l in file.lines().filter(|l| !l.starts_with('#')) {
             let (name, value) = l.split_once('=').unwrap();
             let (row, field) = name.split_once(' ').unwrap();
             let twice = if row == "input" {
@@ -152,6 +155,7 @@ impl Row<'_> {
     }
     fn n(&self, field: &str) -> u64 {
         let t = self.text(field);
+        let t = t.split_once(" (").map_or(t, |(n, _)| n);
         t.parse().unwrap_or_else(|_| self.f.numbers[t])
     }
     /// A byte of flags, which the file has in hex.
@@ -350,8 +354,6 @@ fn seal(k: &SecretBytes<32>, nonce: &[u8; 24], ad: &[u8], plain: &[u8]) -> Vec<u
     out
 }
 
-/// The two kinds of cover aren't in [`hp_crypto::CoverKind`] yet (piece 6), so the keys are derived
-/// here by M1b §6.7: `DERIVE(ENVELOPE_COVER, u8(kind) ‖ secret ‖ ctx ‖ u64(epoch), 64)`.
 fn cover(f: &Reference, row: &'static str, mut tags: [[u8; 8]; 5]) {
     let r = f.row(row);
     let kind = r.n("kind") as u8;
@@ -366,15 +368,14 @@ fn cover(f: &Reference, row: &'static str, mut tags: [[u8; 8]; 5]) {
         *t = arr(b);
     }
     let ctx = if r.text("ctx") == "16 zero bytes" { vec![0; 16] } else { r.b("ctx") };
-    let m = [&[kind][..], &r.b("secret"), &ctx, &r.n("epoch").to_be_bytes()].concat();
-    let keys = derive_key::<64>(&ENVELOPE_COVER, &m);
+    let k = if kind == 6 { CoverKey::group(&r.s("secret"), &arr(&ctx), r.n("epoch")) } else { CoverKey::door(&r.s("secret"), r.n("epoch")) };
     let envelope = arr(&r.b("envelope"));
-    let payload = CoverKey::from_bytes(&keys).cover(&tags, &envelope);
+    let payload = k.cover(&tags, &envelope);
     r.is("tags", tags.concat());
-    r.is("keys", keys.expose_secret());
+    r.is("keys", k.to_bytes().expose_secret());
     r.is("s", &payload[..8]);
     r.is("payload", payload);
-    assert_eq!(CoverKey::from_bytes(&keys).uncover(&tags, &payload), Some(envelope));
+    assert_eq!(k.uncover(&tags, &payload), Some(envelope));
 }
 
 fn control(r: &Row<'_>, c: GroupControl) {
@@ -441,9 +442,10 @@ fn body(r: &Row<'_>) -> OpBody {
             picture: picture(),
         },
         2 => {
-            assert_eq!((r.n("body.count"), r.n("body.by_link")), (1, 0));
+            assert_eq!(r.n("body.count"), 1);
+            let by_link = (r.n("body.by_link") == 1).then(|| ByLink { link_id: r.a("body.link_id"), came_by: r.a("body.came_by") });
             let p = Added { account: r.a("body.account"), manifest_version: r.n("body.manifest_version"), manifest_hash: r.a("body.manifest_hash"), join_key_hash: r.a("body.join_key_hash") };
-            OpBody::Add { people: vec![p], by_link: None }
+            OpBody::Add { people: vec![p], by_link }
         }
         3 => {
             let fl = r.flags("body.flags");
@@ -490,6 +492,12 @@ fn body(r: &Row<'_>) -> OpBody {
             let door = (r.text("body.door_key") != "stays: zero").then(|| secret_hash(&r.s("body.door_key")));
             OpBody::RotateSecret { secret_hash: secret_hash(&r.s("body.group_secret")), door_key_hash: door }
         }
+        15 => {
+            let approval = [1, 2].into_iter().position(|a| a == r.n("body.approval")).unwrap() == 0;
+            OpBody::CreateLink { link_id: r.a("body.link_id"), approval, max_uses: r.n("body.max_uses") as u16, expiry_min: r.n("body.expiry_min") as u32, joins_per_hour: r.n("body.joins_per_hour") as u8 }
+        }
+        16 => OpBody::RevokeLink { link_id: r.a("body.link_id") },
+        17 => OpBody::OpenDoor { link_id: r.a("body.link_id") },
         k => panic!("kind {k}"),
     }
 }
@@ -820,7 +828,7 @@ fn section_6(f: &Reference) {
 
 #[test]
 fn every_row_of_the_reference_comes_out_the_same() {
-    let f = Reference::read();
+    let f = Reference::read(FILE);
     section_1(&f);
     section_2(&f);
     section_3(&f);
@@ -830,4 +838,71 @@ fn every_row_of_the_reference_comes_out_the_same() {
     let d = f.differs.borrow();
     assert!(d.is_empty(), "{} differ:\n{}", d.len(), d.join("\n"));
     assert_eq!(f.met.get(), f.results.len(), "a result that nothing here makes: {:?}", f.results.keys().filter(|(r, x)| !f.ours.borrow().contains_key(&(r.to_string(), x.to_string()))).collect::<Vec<_>>());
+}
+
+/// M5c §3.1's word of a copy, made here by hand: that code isn't on this branch.
+fn word(secret: &[u8], number: [u8; 4]) -> [u8; 16] {
+    let key = |what: &str| blake3::derive_key(&format!("hushpeer/v1/invite/key-{what}"), secret);
+    let tag = *blake3::keyed_hash(&key("tag"), &number).as_bytes();
+    let mask = *blake3::keyed_hash(&key("mask"), &tag[..12]).as_bytes();
+    std::array::from_fn(|i| if i < 4 { number[i] ^ mask[i] } else { tag[i - 4] })
+}
+
+fn links(f: &Reference) {
+    for row in ["4.2.15.CreateLink_approval", "4.2.15.CreateLink_open", "4.2.16.RevokeLink", "4.2.17.OpenDoor"] {
+        operation(f, row);
+    }
+    for row in ["9.1.word_given", "9.1.word_public"] {
+        let r = f.row(row);
+        let number = ((r.n("kind") as u32) << 30 | r.n("r30") as u32).to_be_bytes();
+        r.is("number", number);
+        r.is("word", word(&r.b("key_secret"), number));
+    }
+    f.row("9.1.came_key").is("value", derive_key::<32>(&hp_crypto::labels::GROUP_CAME, &f.bytes("KEY_SECRET")).expose_secret());
+    for row in ["9.1.came_by_given_ACCOUNT_N", "9.1.came_by_public_ACCOUNT_N", "9.1.came_by_given_ACCOUNT_W", "9.1.came_by_public_ACCOUNT_W"] {
+        let r = f.row(row);
+        let (k, account, number) = (sec(&f.bytes("KEY_SECRET")), r.a("account"), r.a("number"));
+        let c = came_by(&k, &account, &number);
+        r.is("came_by", c);
+        assert_eq!(came_by(&k, &account, &c), number);
+    }
+    for row in ["4.1.join_key_hash", "4.1.join_key_hash_W"] {
+        let r = f.row(row);
+        r.is("value", hash_of(&join_key(&r.s("seed"))));
+    }
+    for row in ["4.2.02.Add_by_link_ACCOUNT_N", "4.2.02.Add_by_link_ACCOUNT_W"] {
+        operation(f, row);
+    }
+    // what a reader must refuse, in the operation that it is a change of; as it was, it is read
+    let as_op = |row: &'static str, kind: u8, body: &[u8]| {
+        let good = f.bytes(&format!("{row} op"));
+        let (n, was) = (f.bytes(&format!("{row} fields")).len(), f.bytes(&format!("{row} body")).len());
+        let mut b = good[..n - was - 3].to_vec();
+        b.push(kind);
+        b.extend((body.len() as u16).to_be_bytes());
+        b.extend(body);
+        b.extend(&good[n..]);
+        b
+    };
+    for (row, of, kind) in [
+        ("R.15.approval_0", "4.2.15.CreateLink_approval", 15),
+        ("R.15.approval_3", "4.2.15.CreateLink_approval", 15),
+        ("R.15.joins_per_hour_0", "4.2.15.CreateLink_approval", 15),
+        ("R.02.by_link_count_2", "4.2.02.Add_by_link_ACCOUNT_N", 2),
+    ] {
+        assert!(Operation::decode(&as_op(of, kind, &f.bytes(&format!("{of} body")))).is_ok(), "{of}");
+        let refused = Operation::decode(&as_op(of, kind, &unhex(f.row(row).text("body")))).is_err();
+        f.row(row).is("refused", [u8::from(refused)]);
+        assert!(refused, "{row}");
+    }
+}
+
+/// Our results for the inputs of group links, as the file has them.
+#[test]
+fn the_rows_of_group_links_are_as_the_file_has_them() {
+    let f = Reference::read(LINKS);
+    links(&f);
+    let d = f.differs.borrow();
+    assert!(d.is_empty(), "{} differ:\n{}", d.len(), d.join("\n"));
+    assert_eq!(f.met.get(), f.results.len());
 }
