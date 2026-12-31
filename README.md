@@ -60,11 +60,11 @@ The people whose devices help along the way can't open anything. They only ever 
 
 ## Where it stands today
 
-- **Works in our tests:** one-to-one chats over the real internet, between two homes with different providers. In five test runs, every message arrived, in order. Chats between a computer and a phone on the same Wi-Fi work too, and all of them use the post-quantum locks.
-- **Works in simulation:** messages that wait for a friend who's offline, and connections through stricter home routers.
+- **Works in our tests:** one-to-one chats over the real internet, between two homes with different providers. In five test runs, every message arrived, in order. Chats between a computer and a phone on the same Wi-Fi work too, and so does adding a phone or computer to your account there, with your old messages copied over. All of them use the post-quantum locks.
+- **Works in simulation:** messages that wait with friends while you're offline, connections through stricter home routers, and getting your account and contacts back with your 24 words.
 - **Ready to look at:** the app itself, with sample chats. It isn't connected to the network yet.
-- **Being built now:** several devices on one account, then groups.
-- **Still to come:** Bluetooth, photos and voice notes, the Private and Backup lines, calls, iPhone and Mac, account recovery, and an outside security check.
+- **Being built now:** groups, and a better way to block people.
+- **Still to come:** Bluetooth, photos and voice notes, the Private and Backup lines, calls, iPhone and Mac, getting your account back with help from friends, and an outside security check.
 
 Hushpeer is planned for Windows, Linux, macOS, Android and iPhone.
 
