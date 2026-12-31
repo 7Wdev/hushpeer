@@ -20,7 +20,7 @@ import optax
 
 TEXTS, OUT = sys.argv[1:3]
 BUCKETS, TABLE, WIDTH, WORDS, PIECES, FACTS = 16384, 16, 40, 28, 7, 32
-STEPS, BATCH, RATE, DECAY, DROP, SEED = 4000, 512, 3e-3, 1e-3, 0.15, 18
+STEPS, BATCH, RATE, DECAY, DROP, SEED = 12000, 512, 3e-3, 1e-3, 0.15, 18
 # How much of a batch each kind of text is, before they are scaled to one.
 SHARES = dict(mix=0.32, np=0.07, two=0.1, tag=0.08, slots=0.15, real=0.2, gen=0.08, hand=0.6)
 SHARES |= dict(talk=1.5, frames=0.3, closers=0.1, judged=0.12, greetings=0.03, structures=0.06, mentions=0.06, combined=0.8)
@@ -204,6 +204,16 @@ def step(p, state, x, key):
     return optax.apply_updates(p, change), state, value
 
 
+@jax.jit
+def follow(slow, p, i):
+    """The average of the weights over about the last thousand steps: less hangs on the seed."""
+    d = jnp.minimum(0.999, (1 + i) / (10 + i))
+    return jax.tree.map(lambda a, b: d * a + (1 - d) * b, slow, p)
+
+
+slow = params
+
+
 def export(p):
     """13 scales and the direction's own score (f32), the table (i8), all else (i16), little endian."""
     p = {k: np.asarray(v) for k, v in p.items()}
@@ -222,10 +232,12 @@ start, key, total = time.time(), jax.random.PRNGKey(SEED + 1), 0.0
 for i in range(1, STEPS + 1):
     key, k = jax.random.split(key)
     params, state, value = step(params, state, batch(), k)
+    slow = follow(slow, params, i)
     total += float(value)
     if i % 400 == 0:
         print(f"{i} steps, {time.time() - start:.0f} s, loss {total / 400:.3f}", flush=True)
         total = 0.0
+params = slow
 export(params)
 
 # The tenth of the real messages that was kept, where the teacher is sure.

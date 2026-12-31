@@ -346,11 +346,12 @@ fn prepare_with(personal: &mut Personal, text: &str, forced: Option<bool>, prior
     let shared = message_intents(text, prior);
     let without_prior = message_intents(text, 0.0);
     let model = personal.model();
-    let whole_rtl = match forced {
-        Some(rtl) => rtl,
-        None => paragraph_intent_with(&model, &text.replace('\n', " "), prior).rtl,
+    let paragraph_prior = if text.contains('\n') {
+        let whole = || paragraph_intent_with(&model, &text.replace('\n', " "), prior).rtl;
+        message_prior(prior, forced.unwrap_or_else(whole))
+    } else {
+        prior
     };
-    let paragraph_prior = message_prior(prior, whole_rtl);
     let mut out = String::with_capacity(text.len() + 8);
     for (i, paragraph) in text.split('\n').enumerate() {
         if i > 0 {
